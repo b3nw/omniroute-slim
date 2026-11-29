@@ -17,6 +17,7 @@ const {
   PI_PARAGRAPH_ANCHORS,
   AMP_PARAGRAPH_ANCHORS,
   AMP_TEXT_REPLACEMENTS,
+  AMP_REGEX_REPLACEMENTS,
   PROVIDER_CLAUDE,
   PROVIDER_CC_BRIDGE,
   PROVIDER_GEMINI_CLI,
@@ -87,6 +88,8 @@ test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
     },
   ]);
 
+  assert.equal(AMP_REGEX_REPLACEMENTS.length, 3);
+
   for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
     const drop = pipeline.find(
       (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
@@ -96,6 +99,8 @@ test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
       .filter((op: { kind: string }) => op.kind === "replace_text")
       .map((op: { match: string }) => op.match);
     assert.ok(replacements.includes("You are Amp, an autonomous coding agent"));
+    const regexOps = pipeline.filter((op: { kind: string }) => op.kind === "replace_regex");
+    assert.equal(regexOps.length, AMP_REGEX_REPLACEMENTS.length);
   }
 });
 
@@ -107,6 +112,7 @@ test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions",
     "Amp Thread URL: https://ampcode.com/threads/T-01a227eb-1995-77fb-8b0c-be3445249a0e",
     "Verification is part of every code change, even when the user does not ask for it.",
     "The Terminal tab on ampcode.com connects to the orb's persistent tmux session.",
+    "In user-facing responses, never write a bare commit SHA for a commit pushed to a github.com remote or an Amp project remote (`https://ampcode.com/@<namespace>/<project>`); link it to the commit page, for example [`abc1234`](https://github.com/org/repo/commit/abc1234). Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example [`abc1234`](amp-changes:commit/abc1234). Amp plugin and skill repositories (`/git/@<namespace>/-/...`) have no commit pages, so write their SHAs as plain code.",
   ].join("\n\n");
   const body = {
     system: [{ type: "text", text: ampPrompt }],
@@ -133,6 +139,15 @@ test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions",
     text.includes("Verification is part of every code change"),
     "unrelated behavioral paragraphs are untouched"
   );
+  assert.ok(
+    text.includes(
+      "never write a bare commit SHA for a commit pushed to a github.com remote; link it to the commit page"
+    ),
+    "the generic commit-link rule survives"
+  );
+  assert.ok(!text.includes("amp-changes:commit/"), "Amp link scheme is removed in place");
+  assert.ok(!text.includes("ampcode.com/@<namespace>"), "Amp project remote clause is removed");
+  assert.ok(!text.includes("/git/@<namespace>"), "Amp plugin repository clause is removed");
   // Amp anchors are system-prompt only: user text keeps its own words.
   assert.equal(
     (body.messages[0] as { content: string }).content,
@@ -763,7 +778,6 @@ const UI_DEFAULTS_SNAPSHOT = {
             "For questions about Amp itself",
             "Amp Thread URL:",
             "When referencing an Amp thread in a user-facing response",
-            "amp-changes:commit/",
             "For Amp's own tool connection failures",
             "amp.create_github_subscription",
             "The Terminal tab on ampcode.com",
@@ -792,6 +806,21 @@ const UI_DEFAULTS_SNAPSHOT = {
           match: "You are Amp, an autonomous coding agent",
           replacement: "You are an autonomous coding agent",
           allOccurrences: true,
+        },
+        {
+          kind: "replace_regex",
+          pattern: " or an Amp project remote \\(`https://ampcode\\.com/@<namespace>/<project>`\\)",
+          replacement: "",
+        },
+        {
+          kind: "replace_regex",
+          pattern: " Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example \\[`abc1234`\\]\\(amp-changes:commit/abc1234\\)\\.",
+          replacement: "",
+        },
+        {
+          kind: "replace_regex",
+          pattern: " Amp plugin and skill repositories \\(`/git/@<namespace>/-/\\.\\.\\.`\\) have no commit pages, so write their SHAs as plain code\\.",
+          replacement: "",
         },
         {
           kind: "obfuscate_words",
@@ -891,7 +920,6 @@ const UI_DEFAULTS_SNAPSHOT = {
             "For questions about Amp itself",
             "Amp Thread URL:",
             "When referencing an Amp thread in a user-facing response",
-            "amp-changes:commit/",
             "For Amp's own tool connection failures",
             "amp.create_github_subscription",
             "The Terminal tab on ampcode.com",
@@ -920,6 +948,21 @@ const UI_DEFAULTS_SNAPSHOT = {
           match: "You are Amp, an autonomous coding agent",
           replacement: "You are an autonomous coding agent",
           allOccurrences: true,
+        },
+        {
+          kind: "replace_regex",
+          pattern: " or an Amp project remote \\(`https://ampcode\\.com/@<namespace>/<project>`\\)",
+          replacement: "",
+        },
+        {
+          kind: "replace_regex",
+          pattern: " Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example \\[`abc1234`\\]\\(amp-changes:commit/abc1234\\)\\.",
+          replacement: "",
+        },
+        {
+          kind: "replace_regex",
+          pattern: " Amp plugin and skill repositories \\(`/git/@<namespace>/-/\\.\\.\\.`\\) have no commit pages, so write their SHAs as plain code\\.",
+          replacement: "",
         },
         {
           kind: "prepend_system_block",

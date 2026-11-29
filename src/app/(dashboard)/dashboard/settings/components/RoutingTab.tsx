@@ -115,6 +115,11 @@ const DEFAULT_SYSTEM_TRANSFORMS_CLIENT = {
           replacement: r.replacement,
           allOccurrences: true,
         })),
+        ...AMP.regexReplacements.map((r) => ({
+          kind: "replace_regex" as const,
+          pattern: r.pattern,
+          replacement: r.replacement,
+        })),
         {
           kind: "obfuscate_words",
           words: [...DEFAULT_OBFUSCATE_WORDS],
@@ -200,6 +205,11 @@ const DEFAULT_SYSTEM_TRANSFORMS_CLIENT = {
           match: r.match,
           replacement: r.replacement,
           allOccurrences: true,
+        })),
+        ...AMP.regexReplacements.map((r) => ({
+          kind: "replace_regex" as const,
+          pattern: r.pattern,
+          replacement: r.replacement,
         })),
         {
           kind: "prepend_system_block",

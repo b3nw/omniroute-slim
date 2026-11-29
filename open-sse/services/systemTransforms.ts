@@ -144,7 +144,6 @@ export const AMP_PARAGRAPH_ANCHORS = [
   "For questions about Amp itself",
   "Amp Thread URL:",
   "When referencing an Amp thread in a user-facing response",
-  "amp-changes:commit/",
   "For Amp's own tool connection failures",
   "amp.create_github_subscription",
   "The Terminal tab on ampcode.com",
@@ -160,6 +159,32 @@ export const AMP_TEXT_REPLACEMENTS: Array<{ match: string; replacement: string }
   {
     match: "You are Amp, an autonomous coding agent",
     replacement: "You are an autonomous coding agent",
+  },
+];
+
+/**
+ * Amp sentence removals for paragraphs that also carry behavior worth keeping.
+ *
+ * The commit-link paragraph is generic guidance plus three Amp-only clauses
+ * (`ampcode.com/@<namespace>`, the `amp-changes:commit/` scheme, and
+ * `/git/@<namespace>` repositories). Dropping the paragraph would lose the
+ * generic rule, so the clauses are removed in place instead.
+ */
+export const AMP_REGEX_REPLACEMENTS: Array<{ pattern: string; replacement: string }> = [
+  {
+    pattern:
+      " or an Amp project remote \\(`https://ampcode\\.com/@<namespace>/<project>`\\)",
+    replacement: "",
+  },
+  {
+    pattern:
+      " Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example \\[`abc1234`\\]\\(amp-changes:commit/abc1234\\)\\.",
+    replacement: "",
+  },
+  {
+    pattern:
+      " Amp plugin and skill repositories \\(`/git/@<namespace>/-/\\.\\.\\.`\\) have no commit pages, so write their SHAs as plain code\\.",
+    replacement: "",
   },
 ];
 
@@ -259,6 +284,11 @@ export const DEFAULT_CLAUDE_PIPELINE: TransformOp[] = [
     replacement: r.replacement,
     allOccurrences: true,
   })),
+  ...AMP_REGEX_REPLACEMENTS.map<TransformOp>((r) => ({
+    kind: "replace_regex" as const,
+    pattern: r.pattern,
+    replacement: r.replacement,
+  })),
   // ZWJ obfuscation of sensitive client words (opencode, cline, cursor, …,
   // openwebui). Layers on top of the legacy `obfuscateInBody` pass at
   // `executors/base.ts:622` (which only covers `DEFAULT_SENSITIVE_WORDS`).
@@ -329,6 +359,11 @@ export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
     match: r.match,
     replacement: r.replacement,
     allOccurrences: true,
+  })),
+  ...AMP_REGEX_REPLACEMENTS.map<TransformOp>((r) => ({
+    kind: "replace_regex" as const,
+    pattern: r.pattern,
+    replacement: r.replacement,
   })),
   {
     kind: "prepend_system_block",
