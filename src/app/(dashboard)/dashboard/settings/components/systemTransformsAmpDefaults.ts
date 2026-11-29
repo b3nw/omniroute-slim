@@ -9,7 +9,7 @@
  */
 export const AMP = {
   anchors: [
-    "ampcode.com/docs",
+    "For questions about Amp itself",
     "Amp Thread URL:",
     "When referencing an Amp thread in a user-facing response",
     "amp-changes:commit/",

@@ -135,9 +135,13 @@ export const PI_PARAGRAPH_ANCHORS = [
  * terminal plumbing. Amp's identity paragraph is rewritten instead of dropped
  * (see AMP_TEXT_REPLACEMENTS), because Amp fuses its identity with its core
  * autonomy instructions in one paragraph.
+ *
+ * The docs anchor is the pointer paragraph's phrase, not `ampcode.com/docs`:
+ * the orb missing-tool paragraph also links `ampcode.com/docs/orbs` and still
+ * tells the agent how to prepare an orb, so it must survive.
  */
 export const AMP_PARAGRAPH_ANCHORS = [
-  "ampcode.com/docs",
+  "For questions about Amp itself",
   "Amp Thread URL:",
   "When referencing an Amp thread in a user-facing response",
   "amp-changes:commit/",

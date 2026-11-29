@@ -78,7 +78,7 @@ test("defaults: Pi anchors include package documentation paths", () => {
 });
 
 test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
-  assert.ok(AMP_PARAGRAPH_ANCHORS.includes("ampcode.com/docs"));
+  assert.ok(AMP_PARAGRAPH_ANCHORS.includes("For questions about Amp itself"));
   assert.ok(AMP_PARAGRAPH_ANCHORS.includes("Amp Thread URL:"));
   assert.deepEqual(AMP_TEXT_REPLACEMENTS, [
     {
@@ -91,7 +91,7 @@ test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
     const drop = pipeline.find(
       (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
     ) as { needles: string[] };
-    assert.ok(drop.needles.includes("ampcode.com/docs"));
+    assert.ok(drop.needles.includes("For questions about Amp itself"));
     const replacements = pipeline
       .filter((op: { kind: string }) => op.kind === "replace_text")
       .map((op: { match: string }) => op.match);
@@ -103,6 +103,7 @@ test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions",
   const ampPrompt = [
     "You are Amp, an autonomous coding agent. You and the user share one workspace. Deliver the full outcome they ask for with a senior engineer's judgment.",
     "For questions about Amp itself, see https://ampcode.com/docs; about Amp plugins, see https://ampcode.com/docs/plugin-api; about orbs, which are Amp's sandboxed execution environments, see https://ampcode.com/docs/orbs.",
+    "When a required system tool is missing, check https://ampcode.com/docs/orbs for orb-specific setup guidance. Commit project setup to `.agents/setup`.",
     "Amp Thread URL: https://ampcode.com/threads/T-01a227eb-1995-77fb-8b0c-be3445249a0e",
     "Verification is part of every code change, even when the user does not ask for it.",
     "The Terminal tab on ampcode.com connects to the orb's persistent tmux session.",
@@ -115,7 +116,11 @@ test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions",
   applyTransformPipeline(body, DEFAULT_CLAUDE_PIPELINE);
 
   const text = (body.system[0] as { text: string }).text;
-  assert.ok(!text.includes("ampcode.com/docs"), "Amp doc pointers are dropped");
+  assert.ok(!text.includes("For questions about Amp itself"), "Amp doc pointers are dropped");
+  assert.ok(
+    text.includes("check https://ampcode.com/docs/orbs for orb-specific setup guidance"),
+    "the orb missing-tool paragraph keeps its doc pointer"
+  );
   assert.ok(!text.includes("Amp Thread URL:"), "Amp thread URL line is dropped");
   assert.ok(!text.includes("The Terminal tab on ampcode.com"), "orb terminal plumbing is dropped");
   assert.ok(!text.includes("You are Amp,"), "Amp identity is rewritten");
@@ -755,7 +760,7 @@ const UI_DEFAULTS_SNAPSHOT = {
             "@earendil-works/pi-coding-agent",
             "/.pi/",
             "Pi documentation (read only when the user asks about pi itself",
-            "ampcode.com/docs",
+            "For questions about Amp itself",
             "Amp Thread URL:",
             "When referencing an Amp thread in a user-facing response",
             "amp-changes:commit/",
@@ -883,7 +888,7 @@ const UI_DEFAULTS_SNAPSHOT = {
             "@earendil-works/pi-coding-agent",
             "/.pi/",
             "Pi documentation (read only when the user asks about pi itself",
-            "ampcode.com/docs",
+            "For questions about Amp itself",
             "Amp Thread URL:",
             "When referencing an Amp thread in a user-facing response",
             "amp-changes:commit/",
