@@ -126,6 +126,40 @@ export const PI_PARAGRAPH_ANCHORS = [
 ];
 
 /**
+ * Amp (ampcode.com) paragraph anchors — harness documentation and plumbing
+ * paragraphs from Amp's system prompt. Verified paragraph-by-paragraph against
+ * a captured `claude-opus-5-5` request on the native `claude` provider.
+ *
+ * Every anchor matches only paragraphs that carry no coding behavior: doc
+ * pointers, thread-link formatting, Amp-only server tool names, and orb
+ * terminal plumbing. Amp's identity paragraph is rewritten instead of dropped
+ * (see AMP_TEXT_REPLACEMENTS), because Amp fuses its identity with its core
+ * autonomy instructions in one paragraph.
+ */
+export const AMP_PARAGRAPH_ANCHORS = [
+  "ampcode.com/docs",
+  "Amp Thread URL:",
+  "When referencing an Amp thread in a user-facing response",
+  "amp-changes:commit/",
+  "For Amp's own tool connection failures",
+  "amp.create_github_subscription",
+  "The Terminal tab on ampcode.com",
+];
+
+/**
+ * Amp identity rewrites. Amp's first paragraph opens with
+ * "You are Amp, an autonomous coding agent." followed by instructions the
+ * request still needs, so the harness name is rewritten in place rather than
+ * dropping the paragraph.
+ */
+export const AMP_TEXT_REPLACEMENTS: Array<{ match: string; replacement: string }> = [
+  {
+    match: "You are Amp, an autonomous coding agent",
+    replacement: "You are an autonomous coding agent",
+  },
+];
+
+/**
  * Hermes (NousResearch/hermes-agent) paragraph anchors — the doc-link
  * paragraph injected by `agent/prompt_builder.py` on the upstream CLI.
  * Added on top of the other anchor lists for #8350.
@@ -189,13 +223,15 @@ export const GEMINI_CLI_SYSTEM_PREAMBLE =
  */
 export const DEFAULT_CLAUDE_PIPELINE: TransformOp[] = [
   // Drop paragraphs containing 3rd-party-agent anchors (anomalyco/opencode,
-  // opencode.ai/docs, cline, getcursor/cursor, continue.dev, Open WebUI, Pi docs).
+  // opencode.ai/docs, cline, getcursor/cursor, continue.dev, Open WebUI, Pi docs,
+  // Amp docs/thread plumbing).
   {
     kind: "drop_paragraph_if_contains",
     needles: [
       ...DEFAULT_PARAGRAPH_REMOVAL_ANCHORS,
       ...OPENWEBUI_PARAGRAPH_ANCHORS,
       ...PI_PARAGRAPH_ANCHORS,
+      ...AMP_PARAGRAPH_ANCHORS,
       ...HERMES_PARAGRAPH_ANCHORS,
     ],
   },
@@ -211,8 +247,9 @@ export const DEFAULT_CLAUDE_PIPELINE: TransformOp[] = [
   },
   // Replace the "Here is some useful information about the environment you are
   // running in:" billing-gate trigger phrase + the "if OpenCode honestly"
-  // phrase-shape filter (DEFAULT_TEXT_REPLACEMENTS from ccBridgeTransforms.ts).
-  ...DEFAULT_TEXT_REPLACEMENTS.map<ReplaceTextOp>((r) => ({
+  // phrase-shape filter (DEFAULT_TEXT_REPLACEMENTS from ccBridgeTransforms.ts),
+  // plus the Amp harness identity (AMP_TEXT_REPLACEMENTS).
+  ...DEFAULT_TEXT_REPLACEMENTS.concat(AMP_TEXT_REPLACEMENTS).map<ReplaceTextOp>((r) => ({
     kind: "replace_text" as const,
     match: r.match,
     replacement: r.replacement,
@@ -261,7 +298,7 @@ export const DEFAULT_CC_BRIDGE_PROVIDER_PIPELINE: TransformOp[] = [
  * Default pipeline for `gemini-cli` (`gemini_cli`).
  *
  * Drops third-party client anchor and identity paragraphs (OpenCode, Open WebUI,
- * Pi, Hermes Agent), applies standard phrase replacements, and prepends the
+ * Pi, Amp, Hermes Agent), applies standard phrase replacements, and prepends the
  * authentic Gemini CLI preamble unless `"You are Gemini CLI"` is already present.
  */
 export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
@@ -271,6 +308,7 @@ export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
       ...DEFAULT_PARAGRAPH_REMOVAL_ANCHORS,
       ...OPENWEBUI_PARAGRAPH_ANCHORS,
       ...PI_PARAGRAPH_ANCHORS,
+      ...AMP_PARAGRAPH_ANCHORS,
       ...HERMES_PARAGRAPH_ANCHORS,
     ],
   },
@@ -282,7 +320,7 @@ export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
       ...HERMES_IDENTITY_PREFIXES,
     ],
   },
-  ...DEFAULT_TEXT_REPLACEMENTS.map<ReplaceTextOp>((r) => ({
+  ...DEFAULT_TEXT_REPLACEMENTS.concat(AMP_TEXT_REPLACEMENTS).map<ReplaceTextOp>((r) => ({
     kind: "replace_text" as const,
     match: r.match,
     replacement: r.replacement,

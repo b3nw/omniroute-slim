@@ -1,0 +1,26 @@
+/**
+ * Amp (ampcode.com) system-transform anchors — client-side mirror constant
+ * shared by RoutingTab.tsx and the defaults-parity snapshot in
+ * tests/unit/system-transforms.test.ts. Extracted to a standalone module to keep
+ * RoutingTab.tsx under its frozen file-size baseline.
+ *
+ * Server source of truth: open-sse/services/systemTransforms.ts
+ * (AMP_PARAGRAPH_ANCHORS / AMP_TEXT_REPLACEMENTS).
+ */
+export const AMP = {
+  anchors: [
+    "ampcode.com/docs",
+    "Amp Thread URL:",
+    "When referencing an Amp thread in a user-facing response",
+    "amp-changes:commit/",
+    "For Amp's own tool connection failures",
+    "amp.create_github_subscription",
+    "The Terminal tab on ampcode.com",
+  ],
+  replacements: [
+    {
+      match: "You are Amp, an autonomous coding agent",
+      replacement: "You are an autonomous coding agent",
+    },
+  ],
+};

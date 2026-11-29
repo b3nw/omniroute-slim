@@ -15,6 +15,8 @@ const {
   OPENWEBUI_PARAGRAPH_ANCHORS,
   OPENWEBUI_IDENTITY_PREFIXES,
   PI_PARAGRAPH_ANCHORS,
+  AMP_PARAGRAPH_ANCHORS,
+  AMP_TEXT_REPLACEMENTS,
   PROVIDER_CLAUDE,
   PROVIDER_CC_BRIDGE,
   PROVIDER_GEMINI_CLI,
@@ -73,6 +75,64 @@ test("defaults: OpenWebUI anchors include canonical URLs", () => {
 
 test("defaults: Pi anchors include package documentation paths", () => {
   assert.ok(PI_PARAGRAPH_ANCHORS.includes("@earendil-works/pi-coding-agent"));
+});
+
+test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
+  assert.ok(AMP_PARAGRAPH_ANCHORS.includes("ampcode.com/docs"));
+  assert.ok(AMP_PARAGRAPH_ANCHORS.includes("Amp Thread URL:"));
+  assert.deepEqual(AMP_TEXT_REPLACEMENTS, [
+    {
+      match: "You are Amp, an autonomous coding agent",
+      replacement: "You are an autonomous coding agent",
+    },
+  ]);
+
+  for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
+    const drop = pipeline.find(
+      (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
+    ) as { needles: string[] };
+    assert.ok(drop.needles.includes("ampcode.com/docs"));
+    const replacements = pipeline
+      .filter((op: { kind: string }) => op.kind === "replace_text")
+      .map((op: { match: string }) => op.match);
+    assert.ok(replacements.includes("You are Amp, an autonomous coding agent"));
+  }
+});
+
+test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions", () => {
+  const ampPrompt = [
+    "You are Amp, an autonomous coding agent. You and the user share one workspace. Deliver the full outcome they ask for with a senior engineer's judgment.",
+    "For questions about Amp itself, see https://ampcode.com/docs; about Amp plugins, see https://ampcode.com/docs/plugin-api; about orbs, which are Amp's sandboxed execution environments, see https://ampcode.com/docs/orbs.",
+    "Amp Thread URL: https://ampcode.com/threads/T-01a227eb-1995-77fb-8b0c-be3445249a0e",
+    "Verification is part of every code change, even when the user does not ask for it.",
+    "The Terminal tab on ampcode.com connects to the orb's persistent tmux session.",
+  ].join("\n\n");
+  const body = {
+    system: [{ type: "text", text: ampPrompt }],
+    messages: [{ role: "user", content: "keep ampcode.com/docs in this user text" }],
+  };
+
+  applyTransformPipeline(body, DEFAULT_CLAUDE_PIPELINE);
+
+  const text = (body.system[0] as { text: string }).text;
+  assert.ok(!text.includes("ampcode.com/docs"), "Amp doc pointers are dropped");
+  assert.ok(!text.includes("Amp Thread URL:"), "Amp thread URL line is dropped");
+  assert.ok(!text.includes("The Terminal tab on ampcode.com"), "orb terminal plumbing is dropped");
+  assert.ok(!text.includes("You are Amp,"), "Amp identity is rewritten");
+  assert.ok(text.includes("You are an autonomous coding agent."));
+  assert.ok(
+    text.includes("Deliver the full outcome they ask for"),
+    "Amp's core instructions survive the identity rewrite"
+  );
+  assert.ok(
+    text.includes("Verification is part of every code change"),
+    "unrelated behavioral paragraphs are untouched"
+  );
+  // Amp anchors are system-prompt only: user text keeps its own words.
+  assert.equal(
+    (body.messages[0] as { content: string }).content,
+    "keep ampcode.com/docs in this user text"
+  );
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -695,6 +755,13 @@ const UI_DEFAULTS_SNAPSHOT = {
             "@earendil-works/pi-coding-agent",
             "/.pi/",
             "Pi documentation (read only when the user asks about pi itself",
+            "ampcode.com/docs",
+            "Amp Thread URL:",
+            "When referencing an Amp thread in a user-facing response",
+            "amp-changes:commit/",
+            "For Amp's own tool connection failures",
+            "amp.create_github_subscription",
+            "The Terminal tab on ampcode.com",
             "hermes-agent.nousresearch.com",
             "github.com/NousResearch/hermes-agent",
           ],
@@ -713,6 +780,12 @@ const UI_DEFAULTS_SNAPSHOT = {
           kind: "replace_text",
           match: "Here is some useful information about the environment you are running in:",
           replacement: "Environment context you are running in:",
+          allOccurrences: true,
+        },
+        {
+          kind: "replace_text",
+          match: "You are Amp, an autonomous coding agent",
+          replacement: "You are an autonomous coding agent",
           allOccurrences: true,
         },
         {
@@ -810,6 +883,13 @@ const UI_DEFAULTS_SNAPSHOT = {
             "@earendil-works/pi-coding-agent",
             "/.pi/",
             "Pi documentation (read only when the user asks about pi itself",
+            "ampcode.com/docs",
+            "Amp Thread URL:",
+            "When referencing an Amp thread in a user-facing response",
+            "amp-changes:commit/",
+            "For Amp's own tool connection failures",
+            "amp.create_github_subscription",
+            "The Terminal tab on ampcode.com",
             "hermes-agent.nousresearch.com",
             "github.com/NousResearch/hermes-agent",
           ],
@@ -828,6 +908,12 @@ const UI_DEFAULTS_SNAPSHOT = {
           kind: "replace_text",
           match: "Here is some useful information about the environment you are running in:",
           replacement: "Environment context you are running in:",
+          allOccurrences: true,
+        },
+        {
+          kind: "replace_text",
+          match: "You are Amp, an autonomous coding agent",
+          replacement: "You are an autonomous coding agent",
           allOccurrences: true,
         },
         {
