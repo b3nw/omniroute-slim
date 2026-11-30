@@ -12,7 +12,6 @@ export const AMP = {
     "For questions about Amp itself",
     "Amp Thread URL:",
     "When referencing an Amp thread in a user-facing response",
-    "For Amp's own tool connection failures",
     "amp.create_github_subscription",
     "The Terminal tab on ampcode.com",
   ],
@@ -28,6 +27,10 @@ export const AMP = {
     {
       match: "Use manage_amp to manage Amp settings, projects, and other account configuration.",
       replacement: "",
+    },
+    {
+      match: "For Amp's own tool connection failures",
+      replacement: "When one of your own tools fails to connect",
     },
     {
       match: "A thread is a persistent Amp conversation",

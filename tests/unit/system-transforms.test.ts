@@ -94,10 +94,7 @@ test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
   assert.equal(AMP_REGEX_REPLACEMENTS.length, 3);
 
   // The strict anchors stay out of the defaults: each one carries capability.
-  assert.deepEqual(AMP_STRICT_PARAGRAPH_ANCHORS, [
-    "You are running inside a secure E2B sandbox",
-    "Sandbox portal URLs:",
-  ]);
+  assert.deepEqual(AMP_STRICT_PARAGRAPH_ANCHORS, ["Sandbox portal URLs:"]);
   for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
     const drop = pipeline.find(
       (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
@@ -127,6 +124,8 @@ test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions",
     "For questions about Amp itself, see https://ampcode.com/docs; about Amp plugins, see https://ampcode.com/docs/plugin-api; about orbs, which are Amp's sandboxed execution environments, see https://ampcode.com/docs/orbs.",
     "When a required system tool is missing, check https://ampcode.com/docs/orbs for orb-specific setup guidance. Commit project setup to `.agents/setup`.",
     "Amp Thread URL: https://ampcode.com/threads/T-01a227eb-1995-77fb-8b0c-be3445249a0e",
+    "For Amp's own tool connection failures, do not assume the tool did not run. The outcome may be unknown and the tool may still execute. Wait for executor connectivity to stabilize, then inspect the relevant state before deciding whether to retry. Never blindly retry non-idempotent tools. Explain the connection issue to the user without repeating the internal error message.",
+    "- You are running inside a secure E2B sandbox.\n- Run dev servers and other long-lived services with `amp orb service start <name> --command '<command>'` so they survive Amp CLI updates and orb pause/resume.\n- Do NOT rely on `nohup`, `setsid`, `&`, or tmux to keep servers alive: every process started from the Amp CLI shares its service cgroup and is killed when the Amp CLI updates or restarts.\n- Prefer `amp orb services ensure` when `.amp/services.yaml` declares the repository's services.\n- Use tmux session `dev` for interactive background work you will attach to.\n- Save visual artifacts under `.amp/in/artifacts/`.",
     "Verification is part of every code change, even when the user does not ask for it.",
     "The Terminal tab on ampcode.com connects to the orb's persistent tmux session.",
     "In user-facing responses, never write a bare commit SHA for a commit pushed to a github.com remote or an Amp project remote (`https://ampcode.com/@<namespace>/<project>`); link it to the commit page, for example [`abc1234`](https://github.com/org/repo/commit/abc1234). Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example [`abc1234`](amp-changes:commit/abc1234). Amp plugin and skill repositories (`/git/@<namespace>/-/...`) have no commit pages, so write their SHAs as plain code.",
@@ -151,6 +150,31 @@ test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions",
   assert.ok(
     text.includes("Deliver the full outcome they ask for"),
     "Amp's core instructions survive the identity rewrite"
+  );
+  assert.ok(
+    text.includes(
+      "When one of your own tools fails to connect, do not assume the tool did not run."
+    ),
+    "the tool-connection rule survives with neutral wording"
+  );
+  assert.ok(
+    text.includes("Never blindly retry non-idempotent tools."),
+    "the tool-connection rule keeps its guidance"
+  );
+  assert.ok(
+    text.includes("so they survive CLI updates and orb pause/resume"),
+    "the orb service rule survives with neutral wording"
+  );
+  assert.ok(
+    text.includes("started from the CLI shares its service cgroup"),
+    "the service-cgroup warning survives with neutral wording"
+  );
+  assert.ok(!text.includes("Amp CLI"), "no Amp CLI wording is left");
+  assert.ok(
+    text.includes("`amp orb services ensure`") &&
+      text.includes("tmux session `dev`") &&
+      text.includes("`.amp/in/artifacts/`"),
+    "the orb command names, tmux session and artifact path stay verbatim"
   );
   assert.ok(
     text.includes("Verification is part of every code change"),
@@ -795,7 +819,6 @@ const UI_DEFAULTS_SNAPSHOT = {
             "For questions about Amp itself",
             "Amp Thread URL:",
             "When referencing an Amp thread in a user-facing response",
-            "For Amp's own tool connection failures",
             "amp.create_github_subscription",
             "The Terminal tab on ampcode.com",
             "hermes-agent.nousresearch.com",
@@ -838,6 +861,12 @@ const UI_DEFAULTS_SNAPSHOT = {
           "kind": "replace_text",
           "match": "Use manage_amp to manage Amp settings, projects, and other account configuration.",
           "replacement": "",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "For Amp's own tool connection failures",
+          "replacement": "When one of your own tools fails to connect",
           "allOccurrences": true
         },
         {
@@ -920,7 +949,7 @@ const UI_DEFAULTS_SNAPSHOT = {
         },
         {
           "kind": "replace_text",
-          "match": "get Amp’s review widget injected",
+          "match": "get Amp\u2019s review widget injected",
           "replacement": "get a review widget injected",
           "allOccurrences": true
         },
@@ -1074,7 +1103,6 @@ const UI_DEFAULTS_SNAPSHOT = {
             "For questions about Amp itself",
             "Amp Thread URL:",
             "When referencing an Amp thread in a user-facing response",
-            "For Amp's own tool connection failures",
             "amp.create_github_subscription",
             "The Terminal tab on ampcode.com",
             "hermes-agent.nousresearch.com",
@@ -1117,6 +1145,12 @@ const UI_DEFAULTS_SNAPSHOT = {
           "kind": "replace_text",
           "match": "Use manage_amp to manage Amp settings, projects, and other account configuration.",
           "replacement": "",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "For Amp's own tool connection failures",
+          "replacement": "When one of your own tools fails to connect",
           "allOccurrences": true
         },
         {
@@ -1199,7 +1233,7 @@ const UI_DEFAULTS_SNAPSHOT = {
         },
         {
           "kind": "replace_text",
-          "match": "get Amp’s review widget injected",
+          "match": "get Amp\u2019s review widget injected",
           "replacement": "get a review widget injected",
           "allOccurrences": true
         },

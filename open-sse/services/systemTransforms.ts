@@ -132,9 +132,10 @@ export const PI_PARAGRAPH_ANCHORS = [
  *
  * Every anchor matches only paragraphs that carry no coding behavior: doc
  * pointers, thread-link formatting, Amp-only server tool names, and orb
- * terminal plumbing. Amp's identity paragraph is rewritten instead of dropped
- * (see AMP_TEXT_REPLACEMENTS), because Amp fuses its identity with its core
- * autonomy instructions in one paragraph.
+ * terminal plumbing. Paragraphs that mix Amp naming with guidance the request
+ * needs are rewritten instead of dropped (see AMP_TEXT_REPLACEMENTS): the
+ * identity paragraph, the tool-connection-failure rule, and the orb service
+ * rules.
  *
  * The docs anchor is the pointer paragraph's phrase, not `ampcode.com/docs`:
  * the orb missing-tool paragraph also links `ampcode.com/docs/orbs` and still
@@ -144,7 +145,6 @@ export const AMP_PARAGRAPH_ANCHORS = [
   "For questions about Amp itself",
   "Amp Thread URL:",
   "When referencing an Amp thread in a user-facing response",
-  "For Amp's own tool connection failures",
   "amp.create_github_subscription",
   "The Terminal tab on ampcode.com",
 ];
@@ -174,6 +174,10 @@ export const AMP_TEXT_REPLACEMENTS: Array<{ match: string; replacement: string }
   {
     match: "Use manage_amp to manage Amp settings, projects, and other account configuration.",
     replacement: "",
+  },
+  {
+    match: "For Amp's own tool connection failures",
+    replacement: "When one of your own tools fails to connect",
   },
   {
     match: "A thread is a persistent Amp conversation",
@@ -254,26 +258,22 @@ export const AMP_TEXT_REPLACEMENTS: Array<{ match: string; replacement: string }
  * generic rule, so the clauses are removed in place instead.
  */
 /**
- * Amp paragraphs that only a stricter profile would drop, kept out of the
- * default pipeline because each one carries capability:
+ * Amp paragraph that only a stricter profile would drop.
  *
- * - `You are running inside a secure E2B sandbox` is the body of the orb's
- *   generated `~/.config/amp/AGENTS.md`: supervised services
- *   (`amp orb service start`), the shared tmux session, and the
- *   `.amp/in/artifacts` and `.amp/in/orb-backup` conventions.
- * - `Sandbox portal URLs:` is the orb portal/terminal/desktop guidance: portal
- *   URLs, the review widget, `amp-terminal`, and `amp-desktop-run`.
+ * `Sandbox portal URLs:` is the orb portal/terminal/desktop paragraph: portal
+ * URL mechanics, the review widget, `amp-terminal`, `amp-desktop-run`, and the
+ * `onamp.dev` examples. Every sentence names Amp or an Amp-only mechanism, so
+ * nothing survives a rewrite, but dropping it also removes the portal and
+ * terminal workflow. It therefore stays out of the default pipeline; users who
+ * prefer fewer fingerprints add this needle in
+ * Settings -> Routing -> System-block Transform Pipeline.
  *
- * Dropping both removes a further 7,527 chars and takes the remaining Amp
- * mentions from 45 to 17, at the cost of every orb workflow instruction. Add
- * these to the provider pipeline in
- * Settings -> Routing -> System-block Transform Pipeline when that trade is
- * wanted; the defaults leave them in place.
+ * The orb's generated `~/.config/amp/AGENTS.md` body is not in this list: its
+ * Amp mentions are the `Amp CLI` wording rewritten by
+ * AMP_TEXT_REPLACEMENTS, and its service, tmux and artifact rules are
+ * harness-neutral.
  */
-export const AMP_STRICT_PARAGRAPH_ANCHORS = [
-  "You are running inside a secure E2B sandbox",
-  "Sandbox portal URLs:",
-];
+export const AMP_STRICT_PARAGRAPH_ANCHORS = ["Sandbox portal URLs:"];
 
 export const AMP_REGEX_REPLACEMENTS: Array<{ pattern: string; replacement: string }> = [
   {
