@@ -18,6 +18,7 @@ const {
   AMP_PARAGRAPH_ANCHORS,
   AMP_TEXT_REPLACEMENTS,
   AMP_REGEX_REPLACEMENTS,
+  AMP_STRICT_PARAGRAPH_ANCHORS,
   PROVIDER_CLAUDE,
   PROVIDER_CC_BRIDGE,
   PROVIDER_GEMINI_CLI,
@@ -91,6 +92,20 @@ test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
   );
 
   assert.equal(AMP_REGEX_REPLACEMENTS.length, 3);
+
+  // The strict anchors stay out of the defaults: each one carries capability.
+  assert.deepEqual(AMP_STRICT_PARAGRAPH_ANCHORS, [
+    "You are running inside a secure E2B sandbox",
+    "Sandbox portal URLs:",
+  ]);
+  for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
+    const drop = pipeline.find(
+      (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
+    ) as { needles: string[] };
+    for (const needle of AMP_STRICT_PARAGRAPH_ANCHORS) {
+      assert.ok(!drop.needles.includes(needle), needle + " must stay opt-in");
+    }
+  }
 
   for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
     const drop = pipeline.find(

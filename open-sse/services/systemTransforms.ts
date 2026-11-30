@@ -253,6 +253,28 @@ export const AMP_TEXT_REPLACEMENTS: Array<{ match: string; replacement: string }
  * `/git/@<namespace>` repositories). Dropping the paragraph would lose the
  * generic rule, so the clauses are removed in place instead.
  */
+/**
+ * Amp paragraphs that only a stricter profile would drop, kept out of the
+ * default pipeline because each one carries capability:
+ *
+ * - `You are running inside a secure E2B sandbox` is the body of the orb's
+ *   generated `~/.config/amp/AGENTS.md`: supervised services
+ *   (`amp orb service start`), the shared tmux session, and the
+ *   `.amp/in/artifacts` and `.amp/in/orb-backup` conventions.
+ * - `Sandbox portal URLs:` is the orb portal/terminal/desktop guidance: portal
+ *   URLs, the review widget, `amp-terminal`, and `amp-desktop-run`.
+ *
+ * Dropping both removes a further 7,527 chars and takes the remaining Amp
+ * mentions from 45 to 17, at the cost of every orb workflow instruction. Add
+ * these to the provider pipeline in
+ * Settings -> Routing -> System-block Transform Pipeline when that trade is
+ * wanted; the defaults leave them in place.
+ */
+export const AMP_STRICT_PARAGRAPH_ANCHORS = [
+  "You are running inside a secure E2B sandbox",
+  "Sandbox portal URLs:",
+];
+
 export const AMP_REGEX_REPLACEMENTS: Array<{ pattern: string; replacement: string }> = [
   {
     pattern:
