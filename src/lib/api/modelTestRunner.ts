@@ -2,17 +2,27 @@ import { randomUUID } from "node:crypto";
 import { POST as postChatCompletion } from "@/app/api/v1/chat/completions/route";
 import { POST as postAudioTranscription } from "@/app/api/v1/audio/transcriptions/route";
 import { POST as postRerank } from "@/app/api/v1/rerank/route";
+import { POST as postDecisions } from "@/app/api/v1/decisions/route";
+import { decisionProbeBody, decisionProbeText, isGeminiDecisionProbe } from "./geminiDecisionProbe";
 import { createEmbeddingResponse, type ValidatedEmbeddingBody } from "@/lib/embeddings/service";
 import {
   buildComboTestRequestBody,
   extractComboTestResponseText,
   extractComboTestStreamResult,
 } from "@/lib/combos/testHealth";
-import { getCustomModels } from "@/lib/db/models";
+import {
+  getCustomModels,
+  getSyncedAvailableModels,
+  getSyncedAvailableModelsForConnection,
+} from "@/lib/db/models";
+import { getAllActiveSyncedModels } from "@/lib/db/models/activeSyncedCatalog";
+import { qualifyModelIdForProvider } from "@/lib/providerModels/localModelCandidates";
 import { getProviderNodeById } from "@/lib/db/providers";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 import { isImageOnlyModel } from "@omniroute/open-sse/config/imageRegistry";
 import { withRateLimit } from "@omniroute/open-sse/services/rateLimitManager";
+import { classifyModelTestEndpoints } from "@omniroute/open-sse/services/modelEndpointPolicy";
+import { isDecisionsOnlyProvider } from "@omniroute/open-sse/config/decisionsProviders";
 import {
   isCreditsExhausted,
   isDailyQuotaExhausted,
@@ -20,6 +30,10 @@ import {
 import { looksLikeQuotaExhausted } from "@/shared/utils/classify429";
 import { getTrustedLocalRateLimitError } from "@omniroute/open-sse/services/rateLimitManager/errors";
 import { runAsProbe } from "@/shared/utils/probeOrigin";
+import {
+  INTERNAL_REQUEST_TYPE_MODEL_TEST,
+  runWithCallLogRequestType,
+} from "@/lib/usage/callLogRequestTypeContext";
 import { isConnectionUnavailableToAuxiliaryActivity } from "@/lib/exclusiveLeaseIsolation";
 import { resolveSelfLoopBearer } from "@/shared/middleware/chatAdmissionIdentity";
 
@@ -122,21 +136,64 @@ export function resolveModelTestTimeoutMs(
   return requestedTimeoutMs;
 }
 
-async function findCustomModelMetadata(providerId: string, modelId: string) {
-  try {
-    const customModels = await getCustomModels(providerId);
-    if (!Array.isArray(customModels)) return null;
+function findModelById(
+  models: unknown,
+  candidates: ReadonlySet<string>
+): Record<string, unknown> | null {
+  if (!Array.isArray(models)) return null;
+  for (const model of models) {
+    const record = asRecord(model);
+    if (typeof record.id === "string" && candidates.has(record.id)) return record;
+  }
+  return null;
+}
 
+/** Non-empty endpoint metadata only: `supportedEndpoints: []` / `apiFormat: ""` say nothing. */
+function hasEndpointMetadata(model: Record<string, unknown> | null): boolean {
+  return (
+    (Array.isArray(model?.supportedEndpoints) && model.supportedEndpoints.length > 0) ||
+    (typeof model?.apiFormat === "string" && model.apiFormat.trim().length > 0)
+  );
+}
+
+// Synced rows of the tested host only — its own connection when pinned, else active ones
+// (provider nodes have no connection rows) — so a sibling/disabled host never reroutes it.
+async function getScopedSyncedModels(providerId: string, connectionId?: string, isNode = false) {
+  const pinnedId = connectionId?.trim();
+  if (pinnedId) return getSyncedAvailableModelsForConnection(providerId, pinnedId);
+  const active = (await getAllActiveSyncedModels())[providerId];
+  if (active?.length) return active;
+  return isNode ? getSyncedAvailableModels(providerId) : [];
+}
+
+/**
+ * Custom-model metadata, falling back to the synced catalog: synced-only models
+ * (e.g. Ollama `nomic-embed-text:latest`) carry their endpoints only there, and
+ * must not be probed as chat (and auto-hidden on the resulting 400).
+ */
+async function findCustomModelMetadata(
+  providerId: string,
+  modelId: string,
+  connectionId?: string,
+  hasProviderNode = false
+) {
+  try {
     const candidates = new Set([modelId]);
     const stripped = stripFirstSegment(modelId);
     if (stripped) candidates.add(stripped);
     if (modelId.startsWith(`${providerId}/`)) candidates.add(modelId.slice(providerId.length + 1));
 
-    return (
-      customModels.find(
-        (model: any) => typeof model?.id === "string" && candidates.has(model.id)
-      ) || null
-    );
+    const custom = findModelById(await getCustomModels(providerId), candidates);
+    // A pinned test reads its host's own synced tags before provider-wide imported rows.
+    const pinned = Boolean(connectionId?.trim());
+    if (hasEndpointMetadata(custom) && (!pinned || custom?.source !== "imported")) return custom;
+    const syncedModels = await getScopedSyncedModels(providerId, connectionId, hasProviderNode);
+    const synced = findModelById(syncedModels, candidates);
+    if (!synced) return custom;
+    // The custom row carries no usable endpoints here, so its empty `[]` / `""` must
+    // not clobber the synced ones.
+    const { supportedEndpoints, apiFormat } = synced;
+    return { ...synced, ...custom, supportedEndpoints, apiFormat };
   } catch {
     return null;
   }
@@ -145,12 +202,13 @@ async function findCustomModelMetadata(providerId: string, modelId: string) {
 // The apiType configured on the provider node ("the account"), used as the fallback
 // signal in detectTestKind. Non-node providers (e.g. "openai") simply have no row —
 // resolve to undefined and let the model-level heuristics decide.
-async function findProviderNodeApiType(providerId: string): Promise<string | undefined> {
+async function findProviderNodeInfo(providerId: string) {
   try {
     const node = (await getProviderNodeById(providerId)) as { apiType?: unknown } | null;
-    return typeof node?.apiType === "string" ? node.apiType : undefined;
+    const apiType = typeof node?.apiType === "string" ? node.apiType : undefined;
+    return { exists: Boolean(node), apiType };
   } catch {
-    return undefined;
+    return { exists: false };
   }
 }
 
@@ -204,6 +262,22 @@ export function buildInternalRerankRequest(
   });
 }
 
+/** Gemini Decision 1 probe (#20648) on the native POST /v1/decisions route, never chat. */
+export function buildInternalDecisionRequest(signal: AbortSignal, connectionId?: string) {
+  return new Request(`${INTERNAL_ORIGIN}/v1/decisions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      // In-process call (see buildInternalChatRequest): the self-loop bearer authenticates.
+      Authorization: `Bearer ${resolveSelfLoopBearer()}`,
+      "X-Request-Id": `model-test-${randomUUID()}`,
+      ...(connectionId ? { "X-OmniRoute-Connection": connectionId } : {}),
+    },
+    body: JSON.stringify(decisionProbeBody()),
+    signal,
+  });
+}
+
 function buildTinyWavFile(): File {
   return new File(
     [
@@ -242,9 +316,7 @@ export function buildInternalAudioTranscriptionRequest(
 }
 
 export function detectTestKind(modelStr: string, customModel: any, nodeApiType?: string) {
-  const supportedEndpoints = Array.isArray(customModel?.supportedEndpoints)
-    ? customModel.supportedEndpoints
-    : [];
+  const endpointFlags = classifyModelTestEndpoints(customModel?.supportedEndpoints);
   const apiFormat = typeof customModel?.apiFormat === "string" ? customModel.apiFormat : "";
   // Imported/synced models carry no per-model metadata — they come straight from the
   // upstream /models list and are often opaque ids. The provider node's configured
@@ -256,19 +328,19 @@ export function detectTestKind(modelStr: string, customModel: any, nodeApiType?:
   const isAudioTranscription =
     apiFormat === "audio-transcriptions" ||
     nodeType === "audio-transcriptions" ||
-    supportedEndpoints.includes("audio-transcriptions");
+    endpointFlags.hasAudioTranscription;
   const isRerank =
     !isAudioTranscription &&
     (apiFormat === "rerank" ||
       nodeType === "rerank" ||
-      supportedEndpoints.includes("rerank") ||
+      endpointFlags.hasRerank ||
       lowerModel.includes("rerank"));
   const isEmbedding =
     !isAudioTranscription &&
     !isRerank &&
     (apiFormat === "embeddings" ||
       nodeType === "embeddings" ||
-      supportedEndpoints.includes("embeddings") ||
+      endpointFlags.hasEmbedding ||
       lowerModel.includes("embedding") ||
       lowerModel.includes("bge-") ||
       lowerModel.includes("text-embed") ||
@@ -280,26 +352,29 @@ export function detectTestKind(modelStr: string, customModel: any, nodeApiType?:
     !isAudioTranscription &&
     !isRerank &&
     !isEmbedding &&
-    (apiFormat === "responses" ||
-      nodeType === "responses" ||
-      supportedEndpoints.includes("responses"));
+    (apiFormat === "responses" || nodeType === "responses" || endpointFlags.hasResponses);
   // Non-chat generation endpoints (image, music, video) should NOT be dispatched
   // as chat completions — they incur billable generation costs (#13376). An explicit
   // generation apiFormat, or an image-only registry model that chat.ts rejects
   // (#6457), wins over the add-model form's default "chat" tick (#17071).
   const isGenerationFormat = apiFormat === "images-generations" || apiFormat === "video";
-  const isGenerationOnlyTag =
-    !supportedEndpoints.includes("chat") &&
-    ["images", "images-generations", "music", "videos"].some((endpoint) =>
-      supportedEndpoints.includes(endpoint)
-    );
   const isNonChatGeneration =
     !isAudioTranscription &&
     !isRerank &&
     !isEmbedding &&
     !isResponses &&
-    (isGenerationFormat || isGenerationOnlyTag || isImageOnlyModel(modelStr));
-  return { isRerank, isEmbedding, isAudioTranscription, isResponses, isNonChatGeneration };
+    (isGenerationFormat || endpointFlags.hasNonChatGeneration || isImageOnlyModel(modelStr));
+  // Typed-decision models (#39) answer questions, not chat: never probed as chat.
+  const isDecisions =
+    apiFormat === "decisions" || nodeType === "decisions" || endpointFlags.hasDecisions;
+  return {
+    isRerank,
+    isEmbedding,
+    isAudioTranscription,
+    isResponses,
+    isNonChatGeneration,
+    isDecisions,
+  };
 }
 
 /**
@@ -325,6 +400,8 @@ export function parseRetryAfterHeader(value: string | null | undefined): number 
 }
 
 export interface RunSingleModelTestOptions {
+  /** false = bypass the per-connection limiter while keeping a pinned connection (#20648). */
+  respectRateLimit?: boolean;
   providerId: string;
   modelId: string;
   connectionId?: string;
@@ -427,7 +504,17 @@ export function classifyTestErrorQuota(errorText: string): {
  * `SingleModelTestResult` (not an HTTP Response) so the single-test and
  * batch-test endpoints can format it differently.
  */
-export async function runSingleModelTest(
+export function runSingleModelTest(
+  options: RunSingleModelTestOptions
+): Promise<SingleModelTestResult> {
+  // Tag every call log / pending row emitted by this test as internal "model-test" so the
+  // /dashboard/logs "Hide internal" filter drops it (in-process, nothing to spoof).
+  return runWithCallLogRequestType(INTERNAL_REQUEST_TYPE_MODEL_TEST, () =>
+    runSingleModelTestUntagged(options)
+  );
+}
+
+async function runSingleModelTestUntagged(
   options: RunSingleModelTestOptions
 ): Promise<SingleModelTestResult> {
   const {
@@ -439,7 +526,7 @@ export async function runSingleModelTest(
   } = options;
 
   if (connectionId && (await isConnectionUnavailableToAuxiliaryActivity(connectionId))) {
-    const fullModelId = modelId.includes("/") ? modelId : `${providerId}/${modelId}`;
+    const fullModelId = qualifyModelIdForProvider(providerId, modelId);
     return {
       modelId: fullModelId,
       status: "error",
@@ -449,26 +536,31 @@ export async function runSingleModelTest(
     };
   }
 
-  let fullModelStr = modelId;
-  if (!fullModelStr.includes("/")) {
-    fullModelStr = `${providerId}/${modelId}`;
-  }
+  const fullModelStr = qualifyModelIdForProvider(providerId, modelId);
   const effectiveTimeoutMs = resolveModelTestTimeoutMs(providerId, fullModelStr, timeoutMs);
 
   const startTime = Date.now();
-  const [customModel, nodeApiType] = await Promise.all([
-    findCustomModelMetadata(providerId, fullModelStr),
-    findProviderNodeApiType(providerId),
-  ]);
-  const { isRerank, isEmbedding, isAudioTranscription, isNonChatGeneration } = detectTestKind(
-    fullModelStr,
-    customModel,
-    nodeApiType
-  );
+  const { exists: isNode, apiType: nodeApiType } = await findProviderNodeInfo(providerId);
+  const customModel = await findCustomModelMetadata(providerId, fullModelStr, connectionId, isNode);
+  const { isRerank, isEmbedding, isAudioTranscription, isNonChatGeneration, isDecisions } =
+    detectTestKind(fullModelStr, customModel, nodeApiType);
+  // #20648: Gemini Decision 1 is probed on POST /v1/decisions, never as a chat completion.
+  const decision = isGeminiDecisionProbe(providerId, fullModelStr);
+
+  if ((isDecisions || isDecisionsOnlyProvider(providerId)) && !decision) {
+    return {
+      modelId: fullModelStr,
+      status: "error",
+      latencyMs: 0,
+      httpStatus: 422,
+      skipped: true,
+      error: "Skipped: typed-decision model — use POST /v1/systemone or POST /v1/decisions instead",
+    };
+  }
 
   // #13376: Skip image/music/video generation models — dispatching them as
   // chat completions incurs real billable generations the operator never asked for.
-  if (isNonChatGeneration) {
+  if (!decision && isNonChatGeneration) {
     return {
       modelId: fullModelStr,
       status: "error",
@@ -512,6 +604,7 @@ export async function runSingleModelTest(
   }, effectiveTimeoutMs);
 
   const runInner = async (signal: AbortSignal): Promise<Response> => {
+    if (decision) return postDecisions(buildInternalDecisionRequest(signal, connectionId));
     if (isEmbedding) {
       return createEmbeddingResponse(testBody as ValidatedEmbeddingBody, {
         clientRawRequest: null,
@@ -534,7 +627,7 @@ export async function runSingleModelTest(
 
   let res: Response;
   try {
-    if (connectionId) {
+    if (connectionId && options.respectRateLimit !== false) {
       res = await withRateLimit(
         providerId,
         connectionId,
@@ -542,7 +635,14 @@ export async function runSingleModelTest(
         // T-PROBE: wrap the scheduled fn, not the withRateLimit call — a
         // queued Bottleneck job executes from its own async resource and
         // would otherwise run outside the probe context below.
-        (signal) => runAsProbe(() => runInner(signal)),
+        // The internal request-type tag is re-entered for the same reason.
+        // withRateLimit invokes the job WITHOUT arguments (direct call when the limiter is
+        // disabled, Bottleneck schedule otherwise), so the probe's own timeout signal is
+        // closed over here — a callback parameter would be undefined (#20648).
+        () =>
+          runWithCallLogRequestType(INTERNAL_REQUEST_TYPE_MODEL_TEST, () =>
+            runAsProbe(() => runInner(controller.signal))
+          ),
         controller.signal
       );
     } else {
@@ -632,9 +732,11 @@ export async function runSingleModelTest(
       // error frame inside a 200 stream (Sentinel blocks, "account
       // deactivated") would run outside runAsProbe and could still reach
       // markAccountUnavailable (#9817).
-      const parsedResponse = await runAsProbe(() =>
-        extractModelTestResponseText(res, !isEmbedding && !isRerank && streamChat)
-      );
+      const parsedResponse: ModelTestResponseText = decision
+        ? { text: decisionProbeText(await res.json()) }
+        : await runAsProbe(() =>
+            extractModelTestResponseText(res, !isEmbedding && !isRerank && streamChat)
+          );
       responseText = parsedResponse.text;
       streamError = parsedResponse.error;
     } catch {
@@ -664,7 +766,12 @@ export async function runSingleModelTest(
         ...(quotaFlags.isQuota ? { isQuota: true } : {}),
       };
     }
-    const outputState = classifyModelTestOutput(timedOut, responseText, isEmbedding || isRerank);
+    // A decision probe always needs its typed answer, even on a row tagged embeddings/rerank.
+    const outputState = classifyModelTestOutput(
+      timedOut,
+      responseText,
+      !decision && (isEmbedding || isRerank)
+    );
     // A streaming response can yield partial text just as the test timeout
     // aborts the underlying request. Partial output does not make an aborted
     // request healthy: the call log correctly records that race as 499, so
@@ -679,7 +786,7 @@ export async function runSingleModelTest(
         isTimeout: true,
       };
     }
-    if (isRerank) {
+    if (isRerank && !decision) {
       return {
         modelId: fullModelStr,
         status: "ok",
@@ -695,7 +802,9 @@ export async function runSingleModelTest(
         latencyMs,
         statusCode: res.status,
         httpStatus: 400,
-        error: "Provider returned HTTP 200 but no text content.",
+        error: decision
+          ? "Gemini returned no valid decision answer."
+          : "Provider returned HTTP 200 but no text content.",
       };
     }
     return {

@@ -660,6 +660,7 @@ export const CODEX_ACCOUNT_SERVICE_TIER_VALUES: CodexServiceTier[] = [
   "default",
   "priority",
   "flex",
+  "ultrafast",
 ];
 
 export const CODEX_FINGERPRINT_MODE_VALUES = ["off", "device", "session", "full"] as const;

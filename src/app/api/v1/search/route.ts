@@ -38,6 +38,10 @@ import {
 } from "@/app/api/v1/_shared/rateLimit";
 import { getSettings } from "@/lib/db/settings";
 import { isProviderBlockedByIdOrAlias } from "@/shared/utils/noAuthProviders";
+import {
+  orderAutoSearchFallbacks,
+  selectUnbackedOffSearchCredentials,
+} from "@/lib/search/codexSearchAutoFallback";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -76,28 +80,71 @@ export async function GET() {
 type SearchCredentials = Record<string, any>;
 type SearchCredentialLookup = SearchCredentials | RateLimitedCredentials | null;
 
-async function resolveSearchCredentials(providerId: string): Promise<SearchCredentialLookup> {
-  const credentials = await getProviderCredentialsWithQuotaPreflight(providerId).catch(() => null);
-  if (credentials && !isAllRateLimitedCredentials(credentials)) return credentials;
+async function resolveSearchCredentials(
+  providerId: string,
+  allowedConnections: string[] | null = null,
+  blockedProviders: unknown = []
+): Promise<SearchCredentialLookup> {
+  if (isProviderBlockedByIdOrAlias(providerId, blockedProviders)) {
+    return null;
+  }
+  if (Array.isArray(allowedConnections) && allowedConnections.length === 0) {
+    return null;
+  }
+  const normalizedAllowed =
+    allowedConnections && allowedConnections.length > 0 ? allowedConnections : null;
+  const credentials = await selectUnbackedOffSearchCredentials(
+    providerId,
+    (excludeConnectionIds) =>
+      getProviderCredentialsWithQuotaPreflight(
+        providerId,
+        null,
+        normalizedAllowed,
+        null,
+        excludeConnectionIds.length > 0 ? { excludeConnectionIds } : {}
+      ).catch(() => null),
+    isAllRateLimitedCredentials
+  );
+  if (credentials && !isAllRateLimitedCredentials(credentials)) {
+    return credentials;
+  }
 
   for (const fallbackId of getSearchCredentialFallbacks(providerId)) {
-    const fallbackCredentials = await getProviderCredentialsWithQuotaPreflight(fallbackId).catch(
-      () => null
+    if (isProviderBlockedByIdOrAlias(fallbackId, blockedProviders)) continue;
+    const fallbackCredentials = await selectUnbackedOffSearchCredentials(
+      providerId,
+      (excludeConnectionIds) =>
+        getProviderCredentialsWithQuotaPreflight(
+          fallbackId,
+          null,
+          normalizedAllowed,
+          null,
+          excludeConnectionIds.length > 0 ? { excludeConnectionIds } : {}
+        ).catch(() => null),
+      isAllRateLimitedCredentials
     );
-    if (fallbackCredentials && !isAllRateLimitedCredentials(fallbackCredentials)) {
-      return fallbackCredentials;
-    }
     if (fallbackCredentials) return fallbackCredentials;
   }
 
   return credentials;
 }
 
-async function resolveSearchExecutionCredentials(providerConfig: {
-  id: string;
-  authType: string;
-}): Promise<SearchCredentialLookup> {
-  const credentials = await resolveSearchCredentials(providerConfig.id);
+async function resolveSearchExecutionCredentials(
+  providerConfig: {
+    id: string;
+    authType: string;
+  },
+  allowedConnections: string[] | null = null,
+  blockedProviders: unknown = []
+): Promise<SearchCredentialLookup> {
+  if (isProviderBlockedByIdOrAlias(providerConfig.id, blockedProviders)) {
+    return null;
+  }
+  const credentials = await resolveSearchCredentials(
+    providerConfig.id,
+    allowedConnections,
+    blockedProviders
+  );
   if (credentials) return credentials;
   return providerConfig.authType === "none" ? {} : null;
 }
@@ -137,6 +184,10 @@ async function postHandler(request: Request, context: unknown) {
   // Enforce API key policies — use "search" as model identifier for consistent policy config
   const policy = await enforceApiKeyPolicy(request, "search");
   if (policy.rejection) return policy.rejection;
+  const allowedConnections =
+    policy.apiKeyInfo?.allowedConnections && policy.apiKeyInfo.allowedConnections.length > 0
+      ? policy.apiKeyInfo.allowedConnections
+      : null;
 
   const settings = await getSettings().catch(() => ({}) as any);
   const blockedProviders = settings?.blockedProviders || [];
@@ -152,6 +203,12 @@ async function postHandler(request: Request, context: unknown) {
     const explicitProvider = resolveSearchProvider(body.provider);
     if (!explicitProvider) {
       return errorResponse(HTTP_STATUS.BAD_REQUEST, `Unknown search provider: ${body.provider}`);
+    }
+    if (isProviderBlockedByIdOrAlias(explicitProvider.id, blockedProviders)) {
+      return errorResponse(
+        HTTP_STATUS.FORBIDDEN,
+        `Search provider ${explicitProvider.id} is blocked by security policy`
+      );
     }
     if (!supportsSearchType(explicitProvider, body.search_type)) {
       return errorResponse(
@@ -194,7 +251,11 @@ async function postHandler(request: Request, context: unknown) {
 
   if (body.provider) {
     // Explicit provider — single credential lookup (with fallback)
-    const explicitCredentials = await resolveSearchExecutionCredentials(providerConfig);
+    const explicitCredentials = await resolveSearchExecutionCredentials(
+      providerConfig,
+      allowedConnections,
+      blockedProviders
+    );
     if (isAllRateLimitedCredentials(explicitCredentials)) {
       return rateLimitedProviderResponse(providerConfig.id, explicitCredentials);
     }
@@ -207,7 +268,11 @@ async function postHandler(request: Request, context: unknown) {
     }
   } else {
     // Auto-select — try the resolved provider first, then iterate others by cost
-    const selectedCredentials = await resolveSearchExecutionCredentials(providerConfig);
+    const selectedCredentials = await resolveSearchExecutionCredentials(
+      providerConfig,
+      allowedConnections,
+      blockedProviders
+    );
     if (isAllRateLimitedCredentials(selectedCredentials)) {
       firstRateLimitedCredentials = {
         providerId: providerConfig.id,
@@ -233,7 +298,9 @@ async function postHandler(request: Request, context: unknown) {
       for (const pid of sortedIds) {
         if (pid === providerConfig.id) continue;
         const altConfig = getSearchProvider(pid);
-        const altCreds = altConfig ? await resolveSearchExecutionCredentials(altConfig) : null;
+        const altCreds = altConfig
+          ? await resolveSearchExecutionCredentials(altConfig, allowedConnections, blockedProviders)
+          : null;
         if (isAllRateLimitedCredentials(altCreds)) {
           firstRateLimitedCredentials ??= { providerId: pid, credentials: altCreds };
           continue;
@@ -250,24 +317,31 @@ async function postHandler(request: Request, context: unknown) {
     // duckduckgo-free) to the primary pick so out-of-the-box search works when
     // no credentialed provider is configured at all.
     if (!credentials) {
-      const fallbackProviders = Object.values(SEARCH_PROVIDERS)
-        .filter(
+      // Cost order; Codex's subscription fallback only when opted in (#17933).
+      const fallbackProviders = orderAutoSearchFallbacks(
+        Object.values(SEARCH_PROVIDERS).filter(
           (provider) =>
             provider.fallbackOnly &&
             supportsSearchType(provider, body.search_type) &&
             !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
-        )
-        .sort((a, b) => a.costPerQuery - b.costPerQuery);
+        ),
+        (a, b) => a.costPerQuery - b.costPerQuery
+      );
 
       for (const fallbackProvider of fallbackProviders) {
-        providerConfig = fallbackProvider;
         if (fallbackProvider.id === "duckduckgo-free") {
+          providerConfig = fallbackProvider;
           credentials = {};
           break;
         }
-        const fallbackCreds = await resolveSearchCredentials(fallbackProvider.id);
+        const fallbackCreds = await resolveSearchCredentials(
+          fallbackProvider.id,
+          allowedConnections,
+          blockedProviders
+        );
         if (isAllRateLimitedCredentials(fallbackCreds)) continue;
         if (fallbackCreds) {
+          providerConfig = fallbackProvider;
           credentials = fallbackCreds;
           break;
         }
@@ -291,7 +365,10 @@ async function postHandler(request: Request, context: unknown) {
     // Exclude fallback-only providers; they are only used by the last-resort step.
     const otherIds = Object.values(SEARCH_PROVIDERS)
       .filter(
-        (provider) => !provider.fallbackOnly && supportsSearchType(provider, body.search_type)
+        (provider) =>
+          !provider.fallbackOnly &&
+          supportsSearchType(provider, body.search_type) &&
+          !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
       )
       .sort((a, b) => a.costPerQuery - b.costPerQuery)
       .map((p) => p.id)
@@ -299,7 +376,9 @@ async function postHandler(request: Request, context: unknown) {
 
     for (const pid of otherIds) {
       const altConfig = getSearchProvider(pid);
-      const creds = altConfig ? await resolveSearchExecutionCredentials(altConfig) : null;
+      const creds = altConfig
+        ? await resolveSearchExecutionCredentials(altConfig, allowedConnections, blockedProviders)
+        : null;
       if (isAllRateLimitedCredentials(creds)) continue;
       if (creds) {
         alternateProviderId = pid;
@@ -312,11 +391,16 @@ async function postHandler(request: Request, context: unknown) {
     // failover so out-of-the-box search still works when no credentialed provider
     // is configured. Only used when no real alternate was found above.
     if (!alternateProviderId) {
-      for (const provider of Object.values(SEARCH_PROVIDERS)) {
+      for (const provider of orderAutoSearchFallbacks(Object.values(SEARCH_PROVIDERS))) {
         if (!provider.fallbackOnly || provider.id === providerConfig.id) continue;
+        if (isProviderBlockedByIdOrAlias(provider.id, blockedProviders)) continue;
         if (isUnconfiguredLoopbackSearchProvider(provider)) continue;
         if (!supportsSearchType(provider, body.search_type)) continue;
-        const fallbackCreds = await resolveSearchExecutionCredentials(provider);
+        const fallbackCreds = await resolveSearchExecutionCredentials(
+          provider,
+          allowedConnections,
+          blockedProviders
+        );
         if (fallbackCreds && !isAllRateLimitedCredentials(fallbackCreds)) {
           alternateProviderId = provider.id;
           alternateCredentials = fallbackCreds;
@@ -342,7 +426,14 @@ async function postHandler(request: Request, context: unknown) {
       offset: body.offset,
       time_range: body.time_range,
       content: body.content,
+      strict_filters: body.strict_filters,
       provider_options: body.provider_options,
+    },
+    {
+      allowedConnections,
+      connectionId: credentials?.connectionId ?? null,
+      alternateProvider: alternateProviderId ?? null,
+      alternateConnectionId: alternateCredentials?.connectionId ?? null,
     }
   );
 

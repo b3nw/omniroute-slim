@@ -52,11 +52,12 @@ import {
 import type { KeyHealth } from "../services/apiKeyRotator.ts";
 import { getOpenAICompatibleType, isClaudeCodeCompatible } from "../services/provider.ts";
 import { usesCcWireImage } from "../services/ccWireImageBuiltins.ts";
+import { runWithOnPersist, getRefreshLeadMs } from "../services/tokenRefresh.ts";
 import {
-  runWithOnPersist,
-  getRefreshLeadMs,
-  isUnrecoverableRefreshError,
-} from "../services/tokenRefresh.ts";
+  createRefreshGuardContext,
+  handleProactiveRefreshFallback,
+  runWithOptionalCasGuard,
+} from "./base/refreshGuard.ts";
 import type { ProviderRequestDefaults } from "../services/providerRequestDefaults.ts";
 import { signRequestBody } from "../services/claudeCodeCCH.ts";
 import { normalizeCacheControlTtl } from "../services/claudeCodeConstraints.ts";
@@ -218,7 +219,20 @@ export type ExecuteInput = {
    * `context_management.clear_tool_uses` strategy so the provider clears stale
    * tool-use blocks server-side. Honored only on the genuine `claude` path. */
   contextEditing?: { enabled: boolean } | null;
+  /** Invoked immediately before each upstream `fetch()` call after pre-send
+   * steps (proactive OAuth refresh, transformRequest, outbound URL guard, and
+   * abort checks) have succeeded. */
+  onBeforeFetch?: (info: { url: string }) => void;
 };
+
+function throwIfSignalAborted(signal?: AbortSignal | null): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
+  err.name = "AbortError";
+  throw err;
+}
 
 export type CountTokensInput = {
   body: Record<string, unknown>;
@@ -578,7 +592,12 @@ export class BaseExecutor {
       const cloned = { ...body } as Record<string, unknown>;
 
       if (Array.isArray(cloned.input)) {
-        cloned.input = sanitizeResponsesInputItems(cloned.input, false);
+        // #17834: native openai-compatible Responses passthrough keeps assistant commentary
+        // history, like the native Codex path (#3107). Other bodies keep the default drop.
+        cloned.input = sanitizeResponsesInputItems(cloned.input, false, {
+          dropInternalAssistantMessages:
+            cloned._nativeOpenAICompatibleResponsesPassthrough !== true,
+        });
       }
 
       if (Array.isArray(cloned.tools)) {
@@ -746,6 +765,7 @@ export class BaseExecutor {
       skipUpstreamRetry = false,
       onCredentialsRefreshed,
       contextEditing,
+      onBeforeFetch,
     } = input;
     const fallbackCount = this.getFallbackCount();
     let lastError: unknown = null;
@@ -754,11 +774,14 @@ export class BaseExecutor {
     // Track per-URL intra-retry attempts to avoid infinite loops
     const retryAttemptsByUrl: Record<number, number> = {};
 
+    throwIfSignalAborted(signal);
+
     // Probe-origin dispatches must not consume a refresh-token rotation —
     // routing state untouched; the reactive 401/403 path is probe-guarded
     // in chatCore (#9817).
     if (!isProbeContext() && this.needsRefresh(credentials)) {
       try {
+        const refreshCtx = createRefreshGuardContext(credentials);
         // Fix A: wire onCredentialsRefreshed through runWithOnPersist so it runs
         // INSIDE the per-connection mutex inside getAccessToken. Not every
         // executor routes through getAccessToken (e.g. github.ts), so use a flag
@@ -776,8 +799,10 @@ export class BaseExecutor {
             }
           : null;
 
-        const refreshed = await runWithOnPersist(proactiveOnPersist, () =>
-          this.refreshCredentials(credentials, log || null)
+        const refreshed = await runWithOptionalCasGuard(refreshCtx, () =>
+          runWithOnPersist(proactiveOnPersist, () =>
+            this.refreshCredentials(credentials, log || null)
+          )
         );
 
         if (refreshed && !proactivePersistRan) {
@@ -807,30 +832,22 @@ export class BaseExecutor {
           //     upstream confirmed the auth failure. By then the rotation
           //     map (tokenRefresh.ts:~1541) and the DB-staleness check have
           //     already had their chance to recover the request.
+          //   - Never call onCredentialsRefreshed for superseded or errored
+          //     refresh results, and guard non-getAccessToken fallback writes
+          //     through runSerializedConnectionWrite + generation/CAS checks.
           //
           // If a future review/agent thinks the expired-flip is "missing"
           // here, STOP — flipping it here re-introduces the multi-account
           // Codex regression. Discuss with the operator before touching.
           // ─────────────────────────────────────────────────────────────────────
-          if (isUnrecoverableRefreshError(refreshed)) {
-            const refreshCode = (refreshed as Record<string, unknown>).code;
-            log?.warn?.(
-              "TOKEN",
-              `${this.provider.toUpperCase()} | proactive refresh returned unrecoverable sentinel (code=${String(refreshCode ?? "unknown")}); keeping stale credentials, deferring to reactive path.`
-            );
-            // Intentionally NOT spreading the sentinel and NOT persisting
-            // expired status. The next upstream call either succeeds (rotation
-            // map / DB-staleness saved us) or fails — chatCore.ts then marks
-            // the account expired with confidence.
-          } else {
-            activeCredentials = {
-              ...credentials,
-              ...refreshed,
-            };
-            if (onCredentialsRefreshed) {
-              await onCredentialsRefreshed(refreshed);
-            }
-          }
+          activeCredentials = await handleProactiveRefreshFallback({
+            provider: this.provider,
+            credentials,
+            refreshed: refreshed as Partial<ProviderCredentials> & Record<string, unknown>,
+            ctx: refreshCtx,
+            onCredentialsRefreshed,
+            log,
+          });
         }
       } catch (error) {
         // tokenRefresh.ts:1352 documents that onPersist throws are re-thrown so
@@ -844,6 +861,8 @@ export class BaseExecutor {
         );
       }
     }
+
+    throwIfSignalAborted(signal);
 
     // Set by the Context Editing 400-fallback below: once an upstream rejects the
     // `context_management` param, suppress its re-injection on every later
@@ -913,6 +932,7 @@ export class BaseExecutor {
         stream,
         requestCredentials
       );
+      throwIfSignalAborted(signal);
       let transformedBody = sanitizeReasoningEffortForProvider(
         rawTransformedBody,
         this.provider,
@@ -971,11 +991,16 @@ export class BaseExecutor {
             signal && timeoutSignal
               ? mergeAbortSignals(signal, timeoutSignal)
               : signal || timeoutSignal;
+          if (combinedSignal?.aborted) {
+            if (timeoutId) clearTimeout(timeoutId);
+            throwIfSignalAborted(combinedSignal);
+          }
           const optionsWithSignal = combinedSignal
             ? { ...requestOptions, signal: combinedSignal }
             : requestOptions;
 
           try {
+            onBeforeFetch?.({ url: requestUrl });
             return await fetch(requestUrl, optionsWithSignal);
           } finally {
             if (timeoutId) clearTimeout(timeoutId);
@@ -1753,6 +1778,9 @@ export class BaseExecutor {
           log?.warn?.("TIMEOUT", `Fetch timeout after ${fetchStartTimeoutMs}ms on ${url}`);
         }
         lastError = err;
+        if (signal?.aborted || err.name === "GeminiPreDispatchLimitError") {
+          throw err;
+        }
         if (!skipUpstreamRetry && urlIndex + 1 < fallbackCount) {
           log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);
           continue;

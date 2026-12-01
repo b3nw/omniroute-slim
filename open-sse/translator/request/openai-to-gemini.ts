@@ -56,6 +56,7 @@ import {
   ensureHistoryDoesNotOpenWithFunctionCall,
   sanitizeFunctionResponseData,
 } from "./openai-to-gemini/helpers.ts";
+import * as v1beta from "./openai-to-gemini/v1betaParity.ts";
 
 export {
   mergeConsecutiveSameRoleContents,
@@ -120,7 +121,10 @@ type GeminiRequest = {
 // the model is always free to just talk instead of act. tool_choice: "required" (->
 // ANY) is the lever a caller has to prevent that, but it was silently ignored until
 // this fix — body.tool_choice was never read anywhere in this file.
-function convertOpenAIToolChoiceToGemini(choice: unknown): GeminiFunctionCallingConfig {
+function convertOpenAIToolChoiceToGemini(
+  choice: unknown,
+  sanitizeName: (name: string) => string = (name) => name
+): GeminiFunctionCallingConfig {
   if (!choice) return { mode: "VALIDATED" };
   if (typeof choice === "string") {
     if (choice === "none") return { mode: "NONE" };
@@ -130,7 +134,7 @@ function convertOpenAIToolChoiceToGemini(choice: unknown): GeminiFunctionCalling
   if (typeof choice === "object") {
     const c = choice as { type?: string; function?: { name?: string } };
     if (c.type === "function" && c.function?.name) {
-      return { mode: "ANY", allowedFunctionNames: [c.function.name] };
+      return { mode: "ANY", allowedFunctionNames: [sanitizeName(c.function.name)] };
     }
     if (c.type === "none") return { mode: "NONE" };
     if (c.type === "required" || c.type === "any") return { mode: "ANY" };
@@ -253,14 +257,23 @@ function openaiToGeminiBase(
   if (maxOutputTokens !== null) {
     result.generationConfig.maxOutputTokens = maxOutputTokens;
   }
+  // /v1beta: exact topK hint + candidateCount/seed/penalties.
+  v1beta.applyV1betaGenerationConfig(result.generationConfig, body);
 
   // Thinking / Reasoning support (Google Gemini 2.0+ Thinking models)
   // gemma-4 models return - 400: Thinking budget is not supported for this model.
   // Mirrors the same guard in claude-to-gemini.ts. Port of the thinkingConfig
   // guard half of decolua/9router#2480 (the signature-replay half of that PR
   // is out of scope and not ported here).
-  if (model.startsWith("gemma-4")) {
-    // gemma-4 models returns - 400: Thinking budget is not supported for this model
+  // /v1beta: the client's exact thinkingConfig wins over the derived reasoning_effort
+  // (an operator-supplied explicit thinkingLevel still wins over both).
+  const v1betaThinking = explicitThinkingLevel
+    ? null
+    : v1beta.resolveV1betaThinkingConfig(model, body);
+  if (v1beta.isNonThinkingGeminiModel(model)) {
+    // gemma-4 / Gemini 1.x / 2.0 return 400 on any thinkingConfig, even from reasoning_effort
+  } else if (v1betaThinking) {
+    result.generationConfig.thinkingConfig = v1betaThinking;
   } else {
     // 1. OpenAI format: reasoning_effort (none/low/medium/high/auto/max/xhigh)
     // "auto", "max", and "xhigh" are clamped to the high-tier budget because Gemini
@@ -445,19 +458,12 @@ function openaiToGeminiBase(
                 : { text: wrapUnsignedThinkingAsText(String(msg.reasoning_content)) }
             );
           } else {
-            parts.push({
-              thought: true,
-              text: msg.reasoning_content,
-            });
+            const signature = v1beta.reasoningSignatureField(model, msg);
+            parts.push({ thought: true, text: msg.reasoning_content, ...signature });
           }
         }
 
-        if (content) {
-          const text = typeof content === "string" ? content : extractTextContent(content);
-          if (text) {
-            parts.push({ text });
-          }
-        }
+        parts.push(...v1beta.buildAssistantContentParts(content));
 
         const toolCalls = msg.tool_calls as Array<Record<string, unknown>> | undefined;
         if (toolCalls && Array.isArray(toolCalls)) {
@@ -663,7 +669,7 @@ function openaiToGeminiBase(
   }
 
   // Collapse any consecutive same-role contents Gemini would reject (9router#2191).
-  result.contents = mergeConsecutiveSameRoleContents(result.contents ?? []);
+  result.contents = mergeConsecutiveSameRoleContents(result.contents ?? [], model);
   // Guard the one alternation violation the merge above cannot reach: history
   // that opens with a functionCall-bearing turn instead of a user turn.
   result.contents = ensureHistoryDoesNotOpenWithFunctionCall(result.contents);
@@ -673,6 +679,7 @@ function openaiToGeminiBase(
   const geminiTools = buildGeminiTools(bodyTools, {
     ...toolNameOptions,
     toolNameMap,
+    preserveNullable: v1beta.hasGeminiV1betaToolsHint(body),
   });
 
   // Support for Google Search grounding if requested via 'google_search' tool
@@ -688,8 +695,9 @@ function openaiToGeminiBase(
     if (hasGoogleSearch) {
       result.tools.push({ googleSearch: {} });
     }
-    result.toolConfig = {
-      functionCallingConfig: convertOpenAIToolChoiceToGemini(body.tool_choice),
+    result.toolConfig = (v1beta.readGeminiToolConfigHint(body, sanitizeToolName) as
+      GeminiRequest["toolConfig"] | null) ?? {
+      functionCallingConfig: convertOpenAIToolChoiceToGemini(body.tool_choice, sanitizeToolName),
     };
   } else if (hasGoogleSearch) {
     result.tools = [{ googleSearch: {} }];
@@ -702,7 +710,8 @@ function openaiToGeminiBase(
         json_schema?: { schema?: unknown; [key: string]: unknown };
       }
     | undefined;
-  if (responseFormat) {
+  const hasV1betaFormat = v1beta.applyV1betaResponseFormat(result.generationConfig, body);
+  if (responseFormat && !hasV1betaFormat) {
     if (responseFormat.type === "json_schema" && responseFormat.json_schema) {
       result.generationConfig.responseMimeType = "application/json";
       // Extract the schema (may be nested under .schema key)
@@ -925,6 +934,8 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
       body,
       model
     );
+    v1beta.stripAntigravityClaudeUnsupportedSampling(cloudCodeRequest.generationConfig);
+    v1beta.stripMediaThoughtSignatures(cloudCodeRequest.contents);
   }
   // Claude 5.5 is steered by thinkingLevel (1/2/3), never thinkingBudget. An explicit
   // tier suffix wins; a bare id takes its tier from reasoning_effort (default medium).

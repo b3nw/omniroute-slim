@@ -5,7 +5,7 @@ import { getSettings } from "@/lib/db/settings";
 import { getUserDatabaseSettings } from "@/lib/db/databaseSettings";
 import { createLazyConnectionView } from "@/lib/db/providers/lazyConnectionView";
 import { extractAliasBackedModels } from "./aliasBackedModels";
-import { isHiddenModelMatch } from "@/shared/utils/hiddenModelMatch";
+import * as catalogSnapshot from "./catalogSnapshot";
 import {
   buildSyncedModelIdsByCanonicalProvider,
   shouldSuppressStaticModelForExclusiveListing,
@@ -46,6 +46,7 @@ import {
   getAllCustomModels,
   getModelAliases,
   getHiddenModelsByProvider,
+  getExplicitHiddenModelsByProvider,
 } from "@/lib/db/models";
 import { getAllActiveSyncedModels } from "@/lib/db/models/activeSyncedCatalog";
 import {
@@ -56,6 +57,7 @@ import {
 import { getCompatibleFallbackModels } from "@/lib/providers/managedAvailableModels";
 import {
   providerUsesCuratedModelsOnly,
+  providerIsCursor,
   providerUsesExclusiveSyncedListing,
 } from "@/lib/providers/modelListingCapability";
 import { ensureCursorAutoCatalogEntry } from "@/lib/providerModels/cursorAutoCatalog";
@@ -87,7 +89,11 @@ import {
   isNoAuthRawProviderPrefix,
   normalizeBlockedProviderSet,
 } from "@/shared/utils/noAuthProviders";
-import { getSourcedTokenLimit, getTokenLimit } from "@omniroute/open-sse/services/contextManager";
+import {
+  getSourcedTokenLimit,
+  getTokenLimit,
+  hasContextLengthEnvOverride,
+} from "@omniroute/open-sse/services/contextManager";
 import { extractApiKey } from "@/sse/services/auth";
 import type { ComboModelStep } from "@/lib/combos/steps";
 import {
@@ -278,7 +284,8 @@ async function buildCatalogPayload(
  */
 async function buildUnifiedModelsResponseCore(
   request: Request,
-  corsHeaders: Record<string, string> = {}
+  corsHeaders: Record<string, string> = {},
+  retryAttempt = 0
 ) {
   const diagnosticHeaders = getCatalogDiagnosticsHeaders({ request });
   // #9147: this builder walks connections + model registries at catalog scale with no
@@ -304,7 +311,10 @@ async function buildUnifiedModelsResponseCore(
     // Response instead of a rejected promise — hoisting this bulk read above the
     // try would let a crash here propagate as an unhandled rejection instead
     // (catalogCache.ts's in-flight coalescing does not fully consume rejections).
+    const startCatalogVersion = getModelCatalogCacheVersion();
     const hiddenModelsByProvider = getHiddenModelsByProvider();
+    // Operator hides only (no discovery defaults) for cross-provider suppression.
+    const explicitHiddenModelsByProvider = getExplicitHiddenModelsByProvider();
     let settings: Record<string, any> = {};
     try {
       settings = await getSettings();
@@ -449,24 +459,13 @@ async function buildUnifiedModelsResponseCore(
     // diverged. Check every key a model could plausibly have been hidden under:
     // the raw key passed in, its resolved canonical provider id, that canonical id's
     // alias, and the compatible-provider-node prefix for either.
-    const isModelHiddenBulk = (
-      providerKey: string | null | undefined,
-      modelId: string,
-      canonicalProviderId?: string | null
-    ): boolean => {
-      if (!providerKey || !modelId) return false;
-      const canonical = canonicalProviderId || resolveCanonicalProviderId(providerKey);
-      const alias = providerIdToAlias[canonical] || providerIdToAlias[providerKey] || undefined;
-      const nodePrefix = providerIdToPrefix[providerKey] || providerIdToPrefix[canonical];
-      const keysToCheck = [providerKey, canonical, alias, nodePrefix].filter((k): k is string =>
-        Boolean(k)
-      );
-      for (const key of keysToCheck) {
-        // Vendor-slug aware: `anthropic/x` ↔ bare `x` (alias-backed rows strip the vendor).
-        if (isHiddenModelMatch(hiddenModelsByProvider.get(key), modelId)) return true;
-      }
-      return false;
-    };
+    const isModelHiddenBulk = catalogSnapshot.createBulkHiddenModelChecker({
+      hiddenModelsByProvider,
+      explicitHiddenModelsByProvider,
+      resolveCanonicalProviderId,
+      providerIdToAlias,
+      providerIdToPrefix,
+    });
 
     // Get combos
     let combos = [];
@@ -671,11 +670,21 @@ async function buildUnifiedModelsResponseCore(
       const syncedInputModalities = parseJsonStringArray(synced?.modalities_input);
       const syncedOutputModalities = parseJsonStringArray(synced?.modalities_output);
 
-      const contextLength = getSourcedTokenLimit(
-        providerId,
-        modelId,
-        canonical.limits.contextWindow
-      );
+      // #18609: a connection's synced listing proves the member exists, not its window. With
+      // no registry/spec/synced-capability row and no persisted override, the provider
+      // `defaultContextLength` is a guess, so leave the limits unknown — the same outcome
+      // this member gets when no connection lists it (the gate above). An unknown member
+      // then drops out of the combo `min()` instead of clamping confirmed siblings to it.
+      const hasLimitEvidence =
+        source.providerRegistry ||
+        source.staticSpec ||
+        source.syncedCapability ||
+        isPositiveFiniteNumber(canonical.limits.contextWindow) ||
+        // The operator's CONTEXT_LENGTH_<PROVIDER> / _DEFAULT cap is a declared limit.
+        hasContextLengthEnvOverride(providerId);
+      const contextLength = hasLimitEvidence
+        ? getSourcedTokenLimit(providerId, modelId, canonical.limits.contextWindow)
+        : undefined;
       const maxInputTokens = isPositiveFiniteNumber(canonical.limits.maxInputTokens)
         ? canonical.limits.maxInputTokens
         : contextLength;
@@ -818,6 +827,15 @@ async function buildUnifiedModelsResponseCore(
     const models = [];
     const timestamp = Math.floor(Date.now() / 1000);
     const listedIds = new Set<string>();
+    const responseHeaders = { ...corsHeaders, ...diagnosticHeaders };
+    const guardSnapshot = (finalize: () => Response | Promise<Response>) =>
+      catalogSnapshot.finalizeWithCatalogSnapshotGuard(
+        startCatalogVersion,
+        retryAttempt,
+        responseHeaders,
+        () => buildUnifiedModelsResponseCore(request, corsHeaders, retryAttempt + 1),
+        finalize
+      );
 
     // #8770 follow-up: a quota-exclusive key (allowedQuotas non-empty) only ever
     // receives the pool's `qtSd/*` combos — the key-permission step further down
@@ -845,10 +863,9 @@ async function buildUnifiedModelsResponseCore(
           aliasToProviderId,
           hideNoThinkVariants: settings.hideNoThinkVariants === true,
         });
-        return finalizeCatalogResponse(request, quotaFinal, () => undefined, {
-          ...corsHeaders,
-          ...diagnosticHeaders,
-        });
+        return guardSnapshot(() =>
+          finalizeCatalogResponse(request, quotaFinal, () => undefined, responseHeaders)
+        );
       }
     }
 
@@ -1133,8 +1150,14 @@ async function buildUnifiedModelsResponseCore(
       // #11300: a codex-native unprefixed model can also be hidden via the
       // `openai` provider page (codex runs on the openai-compatible connection)
       // or via the `cx` alias — check all three so a hide from any of them
-      // suppresses the bare model id here.
-      if (isModelHiddenBulk("codex", modelId) || isModelHiddenBulk("openai", modelId)) continue;
+      // suppresses the bare model id here. An OpenAI discovery default (defaultHidden)
+      // hides only the OpenAI listing, never an existing Codex one.
+      if (
+        isModelHiddenBulk("codex", modelId) ||
+        isModelHiddenBulk("openai", modelId, undefined, { explicitOnly: true })
+      ) {
+        continue;
+      }
 
       const alias = providerIdToAlias.codex || "cx";
       const aliasId = `${alias}/${modelId}`;
@@ -1189,11 +1212,10 @@ async function buildUnifiedModelsResponseCore(
           continue;
         }
 
-        for (const sm of providerUsesExclusiveSyncedListing(providerId)
+        for (const sm of providerIsCursor(providerId)
           ? ensureCursorAutoCatalogEntry(
               syncedModels.map((row) => ({
                 ...row,
-                id: row.id,
                 name: row.name || row.id,
                 owned_by: "cursor",
               }))
@@ -1334,11 +1356,10 @@ async function buildUnifiedModelsResponseCore(
       console.error("[catalog] Error fetching synced provider models:", err);
     }
 
-    if (
-      activeAliases.has("openrouter") &&
-      !blockedProviders.has("openrouter") &&
-      !providersWithSyncedModels.has("openrouter")
-    ) {
+    // #21302: synced OpenRouter rows come from the default listing, which hides decisions
+    // models — with a sync, only those are still taken from the catalog.
+    const openRouterSynced = providersWithSyncedModels.has("openrouter");
+    if (activeAliases.has("openrouter") && !blockedProviders.has("openrouter")) {
       try {
         const openRouterCatalog = await getOpenRouterCatalog();
         for (const openRouterModel of openRouterCatalog.data || []) {
@@ -1353,11 +1374,14 @@ async function buildUnifiedModelsResponseCore(
             openRouterModel.architecture?.output_modalities
           );
           const modelType = getOpenRouterModelType(inputModalities, outputModalities);
+          if (openRouterSynced && modelType !== "decisions") continue;
           const isFree = isOpenRouterFreeModel(openRouterModel);
           if (hidePaid && !isFree) continue;
           // #9293: respect per-model hidden flags (e.g. operator hid google/chirp-3
           // from the OpenRouter provider, so it should not appear in the live catalog).
           if (isModelHiddenBulk("openrouter", openRouterModel.id)) continue;
+          if (isExcludedByProviderConnections("openrouter", openRouterModel.id)) continue;
+          if (shouldHideByExposure("openrouter", openRouterModel.id)) continue;
           const supportedParameters = Array.isArray(openRouterModel.supported_parameters)
             ? openRouterModel.supported_parameters
             : [];
@@ -1626,7 +1650,6 @@ async function buildUnifiedModelsResponseCore(
           if (!modelId) continue;
           if (!isUnifiedChatSourceModelSelectable(canonicalProviderId, { ...model, id: modelId }))
             continue;
-          if (model.isHidden === true) continue;
           if (isModelHiddenBulk(providerId, modelId, canonicalProviderId)) continue;
           if (isExcludedByProviderConnections(canonicalProviderId, modelId)) continue;
           // #6328: apply hidePaidModels to user-defined custom rows too.
@@ -2010,15 +2033,14 @@ async function buildUnifiedModelsResponseCore(
       await yieldCatalogBuildTurn();
     }
 
-    return finalizeCatalogResponse(
-      request,
-      finalModels,
-      getDefaultContextFallback,
-      {
-        ...corsHeaders,
-        ...diagnosticHeaders,
-      },
-      enrichmentSnapshot
+    return guardSnapshot(() =>
+      finalizeCatalogResponse(
+        request,
+        finalModels,
+        getDefaultContextFallback,
+        responseHeaders,
+        enrichmentSnapshot
+      )
     );
   } catch (error) {
     console.log("Error fetching models:", error);
@@ -2030,13 +2052,7 @@ async function buildUnifiedModelsResponseCore(
         type: "server_error",
         code: INTERNAL_PROXY_ERROR,
       }),
-      {
-        status: 500,
-        headers: {
-          ...corsHeaders,
-          ...diagnosticHeaders,
-        },
-      }
+      { status: 500, headers: { ...corsHeaders, ...diagnosticHeaders } }
     );
   }
 }

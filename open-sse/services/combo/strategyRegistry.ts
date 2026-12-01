@@ -57,8 +57,9 @@ export interface StrategyTraits {
   /** `fallbackOnlyOnQuotaExhaustion` targets are protected (only tried on quota exhaustion). */
   honorsFallbackOnlyTargets: boolean;
   /**
-   * Session stickiness must not reorder the operator-declared failover order (#15241).
-   * Declarative only in this fork — applySessionStickiness has no respectDeclaredOrder option yet.
+   * Session stickiness must not reorder the operator-declared failover order (#15241, #46).
+   * Consumed by `resolveComboTargetPipeline` (`applyContinuityFilters`) and passed to
+   * `applySessionStickiness` via `{ respectDeclaredOrder }`.
    */
   stickinessRespectsDeclaredOrder: boolean;
   /** Parallel provider-profile / availability pre-screen before the attempt loop. */

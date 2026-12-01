@@ -30,6 +30,7 @@ import {
 import {
   STANDARD_HEADERS,
   ANTHROPIC_HEADERS,
+  getRateLimitHeaderValue,
   parseResetTime,
   toPlainHeaders,
 } from "./rateLimitManager/headers";
@@ -40,6 +41,7 @@ import {
   RATE_LIMIT_QUEUE_WEDGED_CODE,
 } from "./rateLimitManager/errors";
 import { LimiterWedgeWatchdog, WATCHDOG_INTERVAL_MS } from "./rateLimitManager/wedgeWatchdog";
+import { registerMemoryStoreInspector } from "../utils/heapPressure.ts";
 import { toNumber } from "@/shared/utils/numeric";
 import { boundedMap } from "../../src/lib/quota/boundedMap.ts";
 import { resolveProviderLogLabel } from "../../src/lib/display/providerLogLabel.ts";
@@ -90,6 +92,7 @@ function errorRateLimit(...args: unknown[]): void {
 
 // Store limiters keyed by "provider:connectionId" (and optionally ":model")
 const limiters = new Map<string, Bottleneck>();
+registerMemoryStoreInspector("rateLimitManager.limiters", () => ({ entries: limiters.size }));
 
 // Store connections that have rate limit protection enabled
 const enabledConnections = new Set<string>();
@@ -809,8 +812,9 @@ export function updateFromHeaders(provider, connectionId, headers, status, model
     return plainHeaders[name.toLowerCase()] || null;
   };
 
-  const limit = parseInt(getHeader(headerMap.limit));
-  const remaining = parseInt(getHeader(headerMap.remaining));
+  // Request limit/remaining fall back to the Kong per-minute aliases (Mistral).
+  const limit = parseInt(getRateLimitHeaderValue(plainHeaders, headerMap, "limit"));
+  const remaining = parseInt(getRateLimitHeaderValue(plainHeaders, headerMap, "remaining"));
   const resetStr = getHeader(headerMap.reset);
   const retryAfterStr = getHeader(headerMap.retryAfter);
   const overLimit = getHeader(STANDARD_HEADERS.overLimit);

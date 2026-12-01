@@ -15,6 +15,8 @@ import {
 import { createLazyRowProxy } from "./providers/lazyConnectionView";
 import { invalidateDbCache, getCachedRawProviderConnections } from "./readCache";
 import { reorderConnections } from "./providers/deletion";
+import { findChatGptConnectionByRegistration } from "./chatgpt";
+import { sanitizeMergedConnectionOverrides } from "./providers/connectionUpdateSanitize";
 import {
   removeConnectionHealth,
   removeConnectionIndex,
@@ -462,7 +464,9 @@ export async function createProviderConnection(data: JsonRecord) {
   const workspaceId = toStringOrNull(providerSpecificData.workspaceId);
   const chatgptUserId = toStringOrNull(providerSpecificData.chatgptUserId);
 
-  if (data.authType === "oauth" && data.provider === "codex" && chatgptUserId) {
+  if (data.authType === "oauth" && data.provider === "chatgpt") {
+    existing = findChatGptConnectionByRegistration(providerSpecificData);
+  } else if (data.authType === "oauth" && data.provider === "codex" && chatgptUserId) {
     const strongSql = workspaceId
       ? "SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth' AND json_extract(provider_specific_data, '$.workspaceId') = ? AND json_extract(provider_specific_data, '$.chatgptUserId') = ?"
       : "SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth' AND (json_extract(provider_specific_data, '$.workspaceId') IS NULL OR json_extract(provider_specific_data, '$.workspaceId') = '') AND json_extract(provider_specific_data, '$.chatgptUserId') = ?";
@@ -504,25 +508,22 @@ export async function createProviderConnection(data: JsonRecord) {
       }
     } else {
       // For other providers (or Codex without workspaceId), match on email —
-      // disambiguated by providerSpecificData.username and/or
-      // providerSpecificData.profileArn when present on both sides. Two
-      // different IdPs (or two distinct Kiro/AWS profiles authenticated via
-      // the same email-carrying IdP) can share the same email address;
-      // matching on email alone would silently overwrite the other
-      // account's connection on the second login. Only fall back to the
-      // bare email-only match when neither side carries a username/profileArn
-      // (legacy rows created before this disambiguation existed).
-      const incomingUsername = toStringOrNull(providerSpecificData.username);
-      const incomingProfileArn = toStringOrNull(providerSpecificData.profileArn);
+      // disambiguated by providerSpecificData.username,
+      // providerSpecificData.profileArn, and Anthropic organizationUUID /
+      // accountUUID when present on either side. Two different IdPs, two
+      // distinct Kiro/AWS profiles, or two Anthropic organizations/accounts
+      // can share the same email address; matching on email alone would
+      // silently overwrite the other account's connection on the second
+      // login. Only fall back to the bare email-only match when neither side
+      // carries those disambiguators (legacy rows created before this
+      // disambiguation existed).
       const emailMatches = db
         .prepare(
           "SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth' AND email = ?"
         )
         .all(data.provider, data.email) as JsonRecord[];
       existing =
-        emailMatches.find((row) =>
-          isMatchingOauthIdentity(row, incomingUsername, incomingProfileArn)
-        ) || null;
+        emailMatches.find((row) => isMatchingOauthIdentity(row, providerSpecificData)) || null;
     }
   } else if (data.authType === "apikey") {
     // Name-based upsert (existing behavior): same provider + same name → update.
@@ -575,11 +576,19 @@ export async function createProviderConnection(data: JsonRecord) {
     const rawExisting = toRecord(rowToCamel(existing));
     const decryptedExisting = decryptConnectionFields({ ...rawExisting });
     const merged: JsonRecord = { ...decryptedExisting, ...data, updatedAt: now };
-    merged.providerSpecificData = normalizeConnectionProviderSpecificData(
-      toStringOrNull(merged.provider),
-      merged.providerSpecificData,
-      merged,
-      decryptedExisting.providerSpecificData
+    // Re-adding an existing credential must not disable it: POST /api/providers
+    // creates rows inactive pending their first test, and an unconditional merge
+    // took a working connection out of /v1/models and combo routing whenever the
+    // follow-up probe was skipped. Only an explicit reactivation (OAuth re-login,
+    // imports) changes the state of an existing row.
+    merged.isActive = data.isActive === true ? true : decryptedExisting.isActive;
+    merged.providerSpecificData = stripOnboardingToken(
+      normalizeConnectionProviderSpecificData(
+        toStringOrNull(merged.provider),
+        merged.providerSpecificData,
+        merged,
+        decryptedExisting.providerSpecificData
+      )
     );
     const persistence: JsonRecord = { ...merged };
     for (const field of CONNECTION_CREDENTIAL_FIELDS) {
@@ -698,8 +707,16 @@ export async function createProviderConnection(data: JsonRecord) {
       connection[field] = data[field];
     }
   }
-  if (normalizedProviderSpecificData && Object.keys(normalizedProviderSpecificData).length > 0) {
-    connection.providerSpecificData = normalizedProviderSpecificData;
+  // Single-use creation provenance for rows created inactive pending their first
+  // test (POST /api/providers): lets the creating request's auto-test activate
+  // the row on a skipped probe (activateInitialConnectionIfUnchanged), while any
+  // later write to the row revokes it (updateProviderConnection). Rows created
+  // active have nothing to activate and carry no token.
+  const onboardingToken = connection.isActive === false ? crypto.randomUUID() : null;
+  const creationProviderSpecificData = stripOnboardingToken(normalizedProviderSpecificData);
+  if (onboardingToken) creationProviderSpecificData.onboardingToken = onboardingToken;
+  if (Object.keys(creationProviderSpecificData).length > 0) {
+    connection.providerSpecificData = creationProviderSpecificData;
   }
   // Sanitize the window-thresholds map up front so the in-memory `connection`
   // matches the row we're about to insert. The serialize path runs the same
@@ -750,10 +767,71 @@ export async function createProviderConnection(data: JsonRecord) {
     isRuntimeRetiredProviderId(providerId) ||
     isCommonChatGptWebRetiredProviderId(providerId)
   ) {
-    return (await getProviderConnectionById(String(connection.id))) ?? returnedConnection;
+    const persisted = await getProviderConnectionById(String(connection.id));
+    if (persisted) return onboardingToken ? { ...persisted, onboardingToken } : persisted;
   }
 
-  return returnedConnection;
+  return onboardingToken ? { ...returnedConnection, onboardingToken } : returnedConnection;
+}
+
+function stripOnboardingToken(providerSpecificData: unknown): Record<string, unknown> {
+  const stripped = { ...toRecord(providerSpecificData) };
+  delete stripped.onboardingToken;
+  return stripped;
+}
+
+/**
+ * Atomic activation of a connection POST /api/providers just created, for a
+ * probe that was skipped (unsupported provider, remote-refused local CLI) and so
+ * could not verify the credential either way.
+ *
+ * Check and write are one UPDATE, so an operator disable racing the probe can
+ * never be overwritten. The CAS token is the single-use `onboardingToken` minted
+ * at creation: every updateProviderConnection write strips it, so an edit or
+ * disable landing in the same millisecond as creation (equal timestamps) still
+ * revokes activation. `updatedAt` additionally rejects out-of-band writers that
+ * bypass updateProviderConnection. Returns false when nothing was activated.
+ */
+export async function activateInitialConnectionIfUnchanged(
+  id: string,
+  expected: {
+    onboardingToken: string;
+    createdAt?: string;
+    updatedAt?: string;
+    testStatus?: string;
+  }
+): Promise<boolean> {
+  const db = getDbInstance() as unknown as DbLike;
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      `
+    UPDATE provider_connections SET
+      is_active = 1,
+      updated_at = @now,
+      provider_specific_data = json_remove(provider_specific_data, '$.onboardingToken')
+    WHERE id = @id
+      AND is_active = 0
+      AND json_extract(provider_specific_data, '$.onboardingToken') = @onboardingToken
+      AND last_tested IS NULL
+      AND last_error IS NULL
+      AND (@updatedAt IS NULL OR updated_at = @updatedAt)
+    `
+    )
+    .run({
+      id,
+      now,
+      onboardingToken: expected.onboardingToken,
+      updatedAt: expected.updatedAt ?? null,
+    });
+
+  const applied = (result.changes ?? 0) > 0;
+  if (applied) {
+    backupDbFile("pre-write");
+    invalidateDbCache("connections");
+    bumpProxyConfigGeneration();
+  }
+  return applied;
 }
 
 function _insertConnectionRow(db: DbLike, conn: JsonRecord) {
@@ -926,8 +1004,6 @@ function _updateConnectionRow(db: DbLike, id: string, data: JsonRecord) {
 
 export async function updateProviderConnection(id: string, data: JsonRecord) {
   const db = getDbInstance() as unknown as DbLike;
-  const existing = db.prepare("SELECT * FROM provider_connections WHERE id = ?").get(id);
-  if (!existing) return null;
 
   // The incoming value only. A connection that already holds the password has
   // to stay editable, or an operator cannot repair the one this guard exists
@@ -935,50 +1011,42 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
   // on every unrelated field edit.
   await assertApiKeyIsNotManagementPassword(data.apiKey);
 
-  const existingCamel = toRecord(rowToCamel(existing));
-  const merged: JsonRecord = {
-    ...existingCamel,
-    ...data,
-    updatedAt: new Date().toISOString(),
-  };
-  merged.providerSpecificData = normalizeConnectionProviderSpecificData(
-    toStringOrNull(merged.provider),
-    merged.providerSpecificData,
-    merged,
-    existingCamel.providerSpecificData
-  );
-  // Mirror the sanitization the create path applies — keep the returned
-  // object in lockstep with what we persist.
-  if ("quotaWindowThresholds" in merged) {
-    const result = sanitizeQuotaWindowThresholds(merged.quotaWindowThresholds);
-    if (result.rejected.length > 0) {
-      throw new Error(
-        `Refusing to persist quotaWindowThresholds with rejected keys: ${result.rejected.join(", ")}`
-      );
-    }
-    // For updates we always carry the key forward (even as null) so the read
-    // path surfaces the cleared state to callers that merged it.
-    merged.quotaWindowThresholds = result.sanitized;
-  }
-  if ("rateLimitOverrides" in merged) {
-    const result = sanitizeRateLimitOverrides(merged.rateLimitOverrides);
-    if (result.rejected.length > 0) {
-      throw new Error(
-        `Refusing to persist rateLimitOverrides with rejected keys: ${result.rejected.join(", ")}`
-      );
-    }
-    merged.rateLimitOverrides = result.sanitized;
-  }
-  const existingRecord = toRecord(existing);
+  // Read only after asynchronous validation, inside the write transaction.
+  // Otherwise a metadata update can snapshot old credentials, yield to a rotation,
+  // and then write the consumed refresh token back over its replacement.
+  const persisted = db.transaction(() => {
+    const existing = db.prepare("SELECT * FROM provider_connections WHERE id = ?").get(id);
+    if (!existing) return null;
+    const existingCamel = toRecord(rowToCamel(existing));
+    const merged: JsonRecord = {
+      ...existingCamel,
+      ...data,
+      updatedAt: new Date().toISOString(),
+    };
+    // Any write — an operator disable or edit included, even one landing in the
+    // same millisecond as creation — revokes the creation activation token, so a
+    // skipped initial probe can no longer reactivate the row.
+    merged.providerSpecificData = stripOnboardingToken(
+      normalizeConnectionProviderSpecificData(
+        toStringOrNull(merged.provider),
+        merged.providerSpecificData,
+        merged,
+        existingCamel.providerSpecificData
+      )
+    );
+    sanitizeMergedConnectionOverrides(merged);
+    const existingRecord = toRecord(existing);
 
-  db.transaction(() => {
     reconcileCodexUsageHistory(db, {
       connectionId: id,
       existing: existingRecord,
       merged,
     });
     _updateConnectionRow(db, id, encryptConnectionFields({ ...merged }));
+    return { existing, merged };
   })();
+  if (!persisted) return null;
+  const { existing, merged } = persisted;
   backupDbFile("pre-write");
   invalidateDbCache("connections"); // Bust connections read cache
   bumpProxyConfigGeneration();

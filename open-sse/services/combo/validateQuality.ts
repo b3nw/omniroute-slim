@@ -17,6 +17,8 @@ import { getReasoningTokens } from "../../../src/lib/usage/tokenAccounting.ts";
 import type { ComboRetryAfter } from "./types.ts";
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { normalizeStreamFailurePayload } from "../../utils/streamErrorFormat.ts";
+import { inheritTrustedGeminiPreDispatchResponse } from "../geminiQuotaSelfHeal.ts";
+import { inheritTrustedLocalRateLimitResponse } from "../rateLimitManager/errors.ts";
 
 export function toRetryAfterDisplayValue(value: ComboRetryAfter): string | Date {
   if (typeof value !== "number") return value;
@@ -896,7 +898,11 @@ export async function drainErrorResponse(
   }
   try {
     const { status, statusText, headers } = res;
-    return { response: new Response(text, { status, statusText, headers }), text };
+    const nextResponse = inheritTrustedGeminiPreDispatchResponse(
+      res,
+      inheritTrustedLocalRateLimitResponse(res, new Response(text, { status, statusText, headers }))
+    );
+    return { response: nextResponse, text };
   } catch {
     return { response: res, text };
   }

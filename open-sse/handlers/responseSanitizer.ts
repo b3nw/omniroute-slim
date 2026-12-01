@@ -38,11 +38,13 @@ const ALLOWED_USAGE_FIELDS = new Set([
   "completion_tokens_details",
   "cache_read_input_tokens",
   "cache_creation_input_tokens",
+  "cache_creation",
   // Keep through sanitize → applyClientUsageBuffer so heuristic web usage is
   // not inflated by the default USAGE_TOKEN_BUFFER (2000).
   "estimated",
 ]);
 const ALLOWED_RESPONSES_USAGE_FIELDS = new Set([
+  "cache_creation",
   "input_tokens",
   "output_tokens",
   "total_tokens",
@@ -1106,12 +1108,12 @@ export function sanitizeStreamingChunk(parsed: unknown): unknown {
 
   // Sanitize choices with delta
   if (Array.isArray(parsedRecord.choices)) {
-    sanitized.choices = parsedRecord.choices.map((choice) => {
-      const c: JsonRecord = { index: 0 };
+    sanitized.choices = parsedRecord.choices.map((choice, idx) => {
+      const c: JsonRecord = { index: idx };
       const choiceRecord = toRecord(choice);
       if (!choiceRecord) return c;
 
-      c.index = toNumber(choiceRecord.index) ?? 0;
+      c.index = toNumber(choiceRecord.index) ?? idx;
 
       if (choiceRecord.delta !== undefined) {
         const deltaRecord = toRecord(choiceRecord.delta);

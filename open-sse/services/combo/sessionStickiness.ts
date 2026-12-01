@@ -52,6 +52,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { isResponsesEndpointPath } from "../../utils/responsesEndpoint.ts";
 import { computeHeadroom, type HeadroomSaturation } from "./headroomRanking.ts";
 import type { ResolvedComboTarget } from "./types.ts";
 
@@ -65,7 +66,10 @@ import type { ResolvedComboTarget } from "./types.ts";
  */
 export const STICKINESS_HEADROOM_THRESHOLD = 0.15;
 
-/** TTL aligned with sessionManager.ts SESSION_TTL_MS (15 min). */
+/**
+ * TTL matching the sessionManager.ts SESSION_TTL_MS default (15 min). Fixed here:
+ * OMNIROUTE_SESSION_TTL_MIN only changes the sessionManager map, not combo bindings.
+ */
 const TTL_MS = 15 * 60 * 1000;
 
 /** Cap to prevent unbounded memory growth. */
@@ -253,8 +257,42 @@ const stickyMap = new Map<string, StickyEntry>();
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/** Normalize an endpoint path (strip query, trim, lowercase, strip trailing slashes). */
+function normalizeEndpointPath(endpointPath?: string | null): string {
+  if (!endpointPath) return "";
+  let normalized = String(endpointPath).split("?", 1)[0].trim().toLowerCase();
+  while (normalized.endsWith("/")) normalized = normalized.slice(0, -1);
+  return normalized;
+}
+
 /**
- * #7270: Normalize a request body's user turns into a `{role, content}[]` view for
+ * Return true when `endpointPath` targets an embeddings endpoint (e.g.
+ * `/v1/embeddings`, `/v1/embeddings/`, `/v1/providers/<p>/embeddings`, `embeddings`).
+ * Embeddings requests are stateless and carry `.input` arrays that must never
+ * participate in conversation session stickiness (#46).
+ */
+export function isEmbeddingsEndpointPath(endpointPath?: string | null): boolean {
+  const normalized = normalizeEndpointPath(endpointPath);
+  if (!normalized) return false;
+  return normalized.split("/").includes("embeddings");
+}
+
+/**
+ * Return true when a normalized endpoint path is the `/codex` Responses alias.
+ * `next.config.mjs` rewrites `/codex/:path*` to `/api/v1/responses`, but the original
+ * pathname (`/codex`, `/codex/v1`, …) is what reaches handleComboChat as `endpointPath`.
+ */
+function isCodexResponsesAliasPath(normalized: string): boolean {
+  return (
+    normalized === "/codex" ||
+    normalized.startsWith("/codex/") ||
+    normalized === "codex" ||
+    normalized.startsWith("codex/")
+  );
+}
+
+/**
+ * #7270 / #46: Normalize a request body's user turns into a `{role, content}[]` view for
  * stickiness-key derivation, covering both wire formats:
  *   - Chat Completions (`/v1/chat/completions`) → turns live in `.messages`.
  *   - OpenAI Responses API (`/v1/responses`) → turns live in `.input`, which may be a
@@ -262,19 +300,28 @@ const stickyMap = new Map<string, StickyEntry>();
  *     items may themselves be bare strings (shorthand for a user message) — the same
  *     shape `responsesInputNormalization.ts`'s `normalizeCodexResponsesInputItem`
  *     already special-cases — so those are mapped to `{role: "user", content: item}`.
- * Combo target ordering runs BEFORE per-target format translation, so without this
- * the Responses-API key resolved to null and stickiness silently no-oped for the
- * entire surface (round-robin/random/strict-random all re-ordered every turn).
- * `.messages` takes precedence when present (Chat Completions), then `.input`.
+ *   - Embeddings (`/v1/embeddings`) → always returns null (exempt from stickiness).
+ * `.messages` takes precedence when present (Chat Completions), and `.input` coercion
+ * is strictly scoped to `/v1/responses` (and its `/codex` alias) so non-Responses payloads
+ * (such as `/v1/embeddings` `{"input": ["healthcheck"]}`) never synthesize conversation turns.
  * Returns null when neither carrier yields turns (fail-open, same as deriveMessageHash).
  */
 export function normalizeStickinessMessages(
-  body: { messages?: unknown; input?: unknown } | null | undefined
+  body: { messages?: unknown; input?: unknown } | null | undefined,
+  endpointPath?: string | null
 ): Array<{ role?: string; content?: unknown }> | null {
   if (!body || typeof body !== "object") return null;
+  if (isEmbeddingsEndpointPath(endpointPath)) return null;
   const { messages, input } = body as { messages?: unknown; input?: unknown };
   if (Array.isArray(messages) && messages.length > 0) {
     return messages as Array<{ role?: string; content?: unknown }>;
+  }
+  const normalizedEndpoint = normalizeEndpointPath(endpointPath);
+  if (
+    !isResponsesEndpointPath(normalizedEndpoint) &&
+    !isCodexResponsesAliasPath(normalizedEndpoint)
+  ) {
+    return null;
   }
   if (typeof input === "string" && input.length > 0) {
     return [{ role: "user", content: input }];
@@ -437,6 +484,15 @@ export function resolveDisableSessionStickiness(
 
 // ─── Core: apply stickiness to an ordered target list ────────────────────────
 
+export interface ApplyStickinessOptions {
+  /**
+   * When true (e.g. `priority` combos), stickiness must not promote a
+   * lower-priority fallback target (`stickyIdx > 0`) ahead of higher-priority
+   * declared targets (#15241, #46).
+   */
+  respectDeclaredOrder?: boolean;
+}
+
 export interface ApplyStickinessResult {
   /** Reordered targets (sticky first when applicable). */
   targets: ResolvedComboTarget[];
@@ -452,11 +508,14 @@ export interface ApplyStickinessResult {
  * Algorithm:
  * 1. Derive the message hash from the first user message.
  * 2. Look up the sticky binding for that hash.
- * 3. If found, fetch saturation AND connection health for that connection.
- * 4. If headroom > threshold AND the connection is not durably unhealthy
+ * 3. If `options?.respectDeclaredOrder && stickyIdx > 0`, preserve declared
+ *    target order without promoting the lower-priority fallback or refreshing
+ *    `lastUsedAt` (#15241, #46).
+ * 4. Otherwise fetch saturation AND connection health for that connection.
+ * 5. If headroom > threshold AND the connection is not durably unhealthy
  *    (#6692: terminal testStatus / still rate-limited) → move the matching
  *    target to index 0. Otherwise → clear the binding (rebind on next success).
- * 5. On any error → fall through unchanged (fail-open).
+ * 6. On any error → fall through unchanged (fail-open).
  *
  * In production the saturation fetcher is resolved via dynamic import of
  * src/lib/quota/saturationSignals (same pattern as orderTargetsByHeadroom).
@@ -465,12 +524,14 @@ export interface ApplyStickinessResult {
  * @param orderedTargets  Targets already ordered by the combo strategy.
  * @param messages        Request body.messages.
  * @param namespace       Combo identity that owns this sticky binding.
+ * @param options         Optional stickiness behavior controls.
  * @returns               Result with (possibly reordered) targets.
  */
 export async function applySessionStickiness(
   orderedTargets: ResolvedComboTarget[],
   messages: Array<{ role?: string; content?: unknown }> | null | undefined,
-  namespace?: string
+  namespace?: string,
+  options?: ApplyStickinessOptions
 ): Promise<ApplyStickinessResult> {
   const noOp: ApplyStickinessResult = { targets: orderedTargets, messageHash: null, stuck: false };
 
@@ -501,6 +562,13 @@ export async function applySessionStickiness(
     if (stickyIdx === -1) {
       // Connection gone from pool — clear binding, fall through
       clearStickyBinding(messageHash);
+      return { targets: orderedTargets, messageHash, stuck: false };
+    }
+
+    // #15241 / #46: For declared-order strategies (priority), never promote a
+    // lower-priority fallback ahead of higher-priority targets, and do not
+    // refresh `lastUsedAt`.
+    if (options?.respectDeclaredOrder && stickyIdx > 0) {
       return { targets: orderedTargets, messageHash, stuck: false };
     }
 

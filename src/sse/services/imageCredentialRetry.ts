@@ -23,6 +23,8 @@ interface ImageCredentialRetryOptions {
   provider: string;
   requestedModel: string | null;
   credentials: any;
+  // GHSA-3w2r: account fallback must stay inside the API key's connection scope.
+  allowedConnections?: string[] | null;
   execute: (credentials: any) => Promise<ImageGenerationResult>;
   // Injectable so unit tests can drive multi-account fallback deterministically
   // without a live DB-backed credential store; production always uses the real
@@ -30,7 +32,8 @@ interface ImageCredentialRetryOptions {
   selectNextCredentials?: (
     provider: string,
     requestedModel: string | null,
-    excludedConnectionIds: Set<string>
+    excludedConnectionIds: Set<string>,
+    allowedConnections?: string[] | null
   ) => Promise<any>;
 }
 
@@ -53,11 +56,19 @@ function isCredentialSentinel(credentials: any): boolean {
 async function defaultSelectNextCredentials(
   provider: string,
   requestedModel: string | null,
-  excludedConnectionIds: Set<string>
+  excludedConnectionIds: Set<string>,
+  allowedConnections?: string[] | null
 ) {
-  return getProviderCredentialsWithQuotaPreflight(provider, null, null, requestedModel, {
-    excludeConnectionIds: Array.from(excludedConnectionIds),
-  });
+  return getProviderCredentialsWithQuotaPreflight(
+    provider,
+    null,
+    allowedConnections,
+    requestedModel,
+    {
+      excludeConnectionIds: Array.from(excludedConnectionIds),
+      surface: "images",
+    }
+  );
 }
 
 /**
@@ -71,6 +82,7 @@ export async function executeImageWithCredentialFallback({
   provider,
   requestedModel,
   credentials,
+  allowedConnections = null,
   execute,
   selectNextCredentials = defaultSelectNextCredentials,
 }: ImageCredentialRetryOptions): Promise<ImageCredentialRetryResult> {
@@ -103,7 +115,8 @@ export async function executeImageWithCredentialFallback({
       currentCredentials = await selectNextCredentials(
         provider,
         requestedModel,
-        excludedConnectionIds
+        excludedConnectionIds,
+        allowedConnections
       );
       continue;
     }
@@ -122,7 +135,8 @@ export async function executeImageWithCredentialFallback({
     currentCredentials = await selectNextCredentials(
       provider,
       requestedModel,
-      excludedConnectionIds
+      excludedConnectionIds,
+      allowedConnections
     );
   }
 

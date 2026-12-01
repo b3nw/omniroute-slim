@@ -63,6 +63,7 @@ jobs:
       # up space on the root volume, leaving only ~14 GB free. Clearing those
       # gives 40+ GB of headroom for multi-stage Docker builds and layers.
       - name: Free runner disk space
+        if: ${{ env.ACT != 'true' }}
         run: |
           set -eux
           df -h
@@ -79,6 +80,7 @@ jobs:
       # RAM; allocating 4 GB of swap on the freed root volume gives 20 GB of total
       # virtual memory headroom without exhausting the root disk.
       - name: Expand virtual memory (4 GB Swap)
+        if: ${{ env.ACT != 'true' }}
         run: |
           set -eux
           sudo swapoff -a || true

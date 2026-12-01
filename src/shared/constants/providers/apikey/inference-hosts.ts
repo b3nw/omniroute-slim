@@ -45,6 +45,19 @@ export const APIKEY_PROVIDERS_INFERENCE = {
     hasFree: true,
     freeNote: "Free plan: 3-day trial with open-source models — no credit card required",
   },
+  // InferX — OpenAI-compatible serverless inference host (https://model.inferx.net).
+  // Credit balance is monitored via open-sse/services/usage/inferx.ts.
+  inferx: {
+    id: "inferx",
+    alias: "inferx",
+    name: "InferX",
+    icon: "server",
+    color: "#4F46E5",
+    textIcon: "IX",
+    website: "https://model.inferx.net",
+    hasFree: true,
+    freeNote: "Fast inference hosting and serverless models",
+  },
   poolside: {
     id: "poolside",
     alias: "poolside",

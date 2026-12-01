@@ -22,10 +22,12 @@ import {
   checkGeminiWebUnsupportedControls,
   GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
 } from "./gemini-web/capabilities.ts";
+import { describeModeSelectionFailure, selectGeminiModel } from "./gemini-web/modeSelection.ts";
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 const GEMINI_URL = "https://gemini.google.com/app";
+const DEFAULT_MODEL_ID = "gemini-2.5-pro";
 
 /**
  * Whether an error came from Playwright failing to launch because the browser binary is not
@@ -474,6 +476,8 @@ export class GeminiWebExecutor extends BaseExecutor {
       };
     }
 
+    const modelId = model || DEFAULT_MODEL_ID;
+
     let browser: any = null;
     let abortBrowser: (() => void) | null = null;
     try {
@@ -530,6 +534,41 @@ export class GeminiWebExecutor extends BaseExecutor {
       }
       await page.waitForTimeout(3000);
 
+      // #16573 / #13381: verify the requested Gemini UI mode is active before
+      // typing anything. `gemini-3.1-pro` is the default mode (no interaction
+      // attempted); other advertised models (including opt-in `gemini-4-argon`
+      // when OMNIROUTE_GEMINI_WEB_ARGON_ENABLED is on) are switched and read back,
+      // failing closed with 400 when unknown or unconfirmed.
+      if (model) {
+        const modelSelection = await selectGeminiModel(page, modelId);
+        if (!modelSelection.confirmed) {
+          log?.warn?.(
+            "GEMINI-WEB",
+            `Rejected request: could not confirm Gemini UI mode for "${modelId}" ` +
+              `(${modelSelection.reason})`
+          );
+          return {
+            response: new Response(
+              JSON.stringify(
+                buildErrorBody(
+                  400,
+                  describeModeSelectionFailure(modelId, modelSelection.reason),
+                  null,
+                  {
+                    type: "invalid_request_error",
+                    code: GEMINI_WEB_UNSUPPORTED_CONTROL_CODE,
+                  }
+                )
+              ),
+              { status: 400, headers: { "Content-Type": "application/json" } }
+            ),
+            url: GEMINI_URL,
+            headers: {},
+            transformedBody: body,
+          };
+        }
+      }
+
       // Type and send message
       const inputEl = await page.waitForSelector(".ql-editor, [contenteditable='true']", {
         timeout: 10000,
@@ -557,8 +596,6 @@ export class GeminiWebExecutor extends BaseExecutor {
       }
 
       await this.persistRotatedCookies(context, cookie, credentials, onCredentialsRefreshed, log);
-
-      const modelId = model || "gemini-2.5-pro";
 
       if (hasTools) {
         const cid = `chatcmpl-gwe-${crypto.randomUUID().slice(0, 12)}`;

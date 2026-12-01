@@ -3,8 +3,19 @@
  * Pure data literal; re-exported by the providers.ts barrel. No behavior change.
  */
 import { GITLAB_DUO_OAUTH_SETUP_MESSAGE } from "@/shared/constants/gitlabDuoSetupMessage";
+import { privateOAuthMetadata } from "@/extensions/oauthMetadata";
 
-export const OAUTH_PROVIDERS = {
+const BUILTIN_OAUTH_PROVIDERS = {
+  chatgpt: {
+    id: "chatgpt",
+    alias: "chatgpt",
+    name: "ChatGPT",
+    serviceKinds: ["llm"],
+    icon: "chat",
+    color: "#10A37F",
+    authHint:
+      "Sign in with ChatGPT to authorize eligible requests using your ChatGPT plan. Separate from Codex and ChatGPT Web. Preview limitations apply.",
+  },
   "ghe-copilot": {
     id: "ghe-copilot",
     alias: "ghe-copilot",
@@ -44,6 +55,18 @@ export const OAUTH_PROVIDERS = {
     freeNote: "Free plan: 3-day trial with open-source models — no credit card required",
     authHint:
       "Sign in with your Openference account to route requests through api.openference.com. An active plan is required for inference — OAuth may authenticate but return 402 without one.",
+  },
+  renderhour: {
+    id: "renderhour",
+    alias: "renderhour",
+    serviceKinds: ["image", "video", "tts"],
+    name: "RenderHour",
+    icon: "movie",
+    color: "#FF5A1F",
+    textIcon: "RH",
+    website: "https://renderhour.com",
+    authHint:
+      "Sign in with your RenderHour account to spend its subscription credits on images (Nano Banana Pro, GPT Image 2, Seedream), video (Seedance, Kling, Veo) and speech, or paste an rh_… API key from renderhour.com/developers to pay from the API's dollar balance. Address models as renderhour/<model>.",
   },
   "grok-cli": {
     id: "grok-cli",
@@ -291,3 +314,30 @@ export const OAUTH_PROVIDERS = {
       "Tencent CodeBuddy CN (copilot.tencent.com). Sign in via the official CLI device-code flow, or paste a direct API key (sent as Authorization: Bearer). Catalog: GLM / Kimi / MiniMax / DeepSeek / Hunyuan.",
   },
 };
+
+// Extension metadata (empty in public builds) is merged at runtime only; the
+// static type stays the built-in catalog's so AiProviderDefinition keeps its shape.
+export const OAUTH_PROVIDERS: typeof BUILTIN_OAUTH_PROVIDERS = {
+  ...BUILTIN_OAUTH_PROVIDERS,
+  ...privateOAuthMetadata,
+};
+
+/** Optional browser-callback flags an OAuth catalog entry (e.g. extension metadata) may set. */
+export type OAuthCallbackMetadata = {
+  /**
+   * The OAuth client only accepts a loopback redirect, so OAuthModal sends
+   * `http://127.0.0.1:<dashboard port>/auth/callback` from every origin.
+   */
+  requiresLoopbackCallback?: boolean;
+  /** Google OAuth client: redirect_uri_mismatch guidance and the LAN loopback hint. */
+  googleOAuth?: boolean;
+};
+
+export function getOAuthCallbackMetadata(provider: string): OAuthCallbackMetadata {
+  if (!Object.hasOwn(OAUTH_PROVIDERS, provider)) return {};
+  const entry = (OAUTH_PROVIDERS as Record<string, OAuthCallbackMetadata>)[provider];
+  return {
+    requiresLoopbackCallback: entry?.requiresLoopbackCallback === true,
+    googleOAuth: entry?.googleOAuth === true,
+  };
+}

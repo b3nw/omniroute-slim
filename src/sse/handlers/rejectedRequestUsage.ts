@@ -53,6 +53,10 @@ export interface RejectedRequestUsageInput {
    */
   sourceFormat?: string | null;
   targetFormat?: string | null;
+  /** `call_logs.request_type` (e.g. "embeddings"); chat callers leave it unset. */
+  requestType?: string | null;
+  /** `usage_history.combo_strategy`; defaults to the combo name for chat callers. */
+  comboStrategy?: string | null;
 }
 
 function inferSourceFormat(
@@ -115,6 +119,7 @@ export async function recordRejectedRequestUsage(input: RejectedRequestUsageInpu
     sessionTag,
     sourceFormat,
     targetFormat,
+    requestType: input.requestType ?? null,
   }).catch(() => {});
 
   // 2. usage_history — so the per-api-key usage counter reflects rejected
@@ -130,7 +135,7 @@ export async function recordRejectedRequestUsage(input: RejectedRequestUsageInpu
     status: String(status),
     success: false,
     latencyMs: duration,
-    comboStrategy: comboName || null,
+    comboStrategy: input.comboStrategy ?? (comboName || null),
     endpoint: endpoint || "/v1/chat/completions",
   }).catch(() => {});
 }

@@ -43,7 +43,7 @@ export function supportsApiKeyOnFreeProvider(providerId: unknown): boolean {
 
 // Providers presented as one dashboard card with OAuth as the primary action
 // and a direct API-key alternative. Keep these out of FREE_APIKEY_PROVIDER_IDS.
-const DUAL_AUTH_PROVIDER_IDS = new Set(["clinepass", "codebuddy-cn", "xai"]);
+const DUAL_AUTH_PROVIDER_IDS = new Set(["clinepass", "codebuddy-cn", "xai", "renderhour"]);
 
 export function supportsDualAuthProvider(providerId: unknown): boolean {
   return typeof providerId === "string" && DUAL_AUTH_PROVIDER_IDS.has(providerId);
@@ -541,6 +541,19 @@ export const USAGE_SUPPORTED_PROVIDERS = [
   "qwen-cloud-token-plan",
   // AgentRouter (New-API) console balance quota (consoleApiKey + newApiUserId)
   "agentrouter",
+  // InferX tenant billing summary (session cookie + tenant ID) — informational only.
+  // Compatible nodes pointed at InferX are matched by isInferxUsageConnection().
+  "inferx",
+  // Kilo Code OAuth credit balance (GET api.kilo.ai/api/profile/balance) — informational
+  // only. Kilo also serves free/anonymous models, so the balance never gates routing.
+  "kilocode",
+  // Mistral Vibe Code + API Studio monthly budget (GET api.mistral.ai/v1/billing/budget)
+  // — informational only; never gates routing.
+  "mistral",
+  // Mistral (Vibe) API key → same /v1/billing/budget card (isMistralUsageConnection())
+  "mistral-vibe",
+  // Google AI Studio self-tracked RPM/TPM/RPD usage card (local usage_history)
+  "gemini",
 ];
 
 // ── Zod validation, lazily on first AI_PROVIDERS access (perf: skips the walk

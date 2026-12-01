@@ -249,6 +249,9 @@ export async function checkAndRefreshToken(provider: string, credentials: any) {
             : newCredentials.expiresIn
               ? new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString()
               : updatedCredentials.expiresAt,
+          ...(newCredentials.providerSpecificData
+            ? { providerSpecificData: newCredentials.providerSpecificData }
+            : {}),
         };
       }
     }
@@ -259,11 +262,18 @@ export async function checkAndRefreshToken(provider: string, credentials: any) {
   // sub-token separate from the OAuth access token, stored the same way in
   // providerSpecificData.copilotTokenExpiresAt — only the token endpoint host
   // differs (resolveCopilotTokenBaseUrl picks it via providerSpecificData.gheUrl).
-  if (
-    (provider === "github" || provider === "ghe-copilot") &&
-    updatedCredentials.providerSpecificData?.copilotTokenExpiresAt
-  ) {
-    const copilotExpiresAt = updatedCredentials.providerSpecificData.copilotTokenExpiresAt * 1000;
+  // The expiry may be Unix seconds, Unix ms or ISO-8601, nested or top-level;
+  // an unparseable value (0) counts as expired rather than as never expiring.
+  const nestedCopilotExpiry = updatedCredentials.providerSpecificData?.copilotTokenExpiresAt;
+  const topCopilotExpiry = updatedCredentials.copilotTokenExpiresAt;
+  const copilotExpiresAtRaw =
+    nestedCopilotExpiry !== undefined && nestedCopilotExpiry !== null && nestedCopilotExpiry !== ""
+      ? nestedCopilotExpiry
+      : topCopilotExpiry !== undefined && topCopilotExpiry !== null && topCopilotExpiry !== ""
+        ? topCopilotExpiry
+        : undefined;
+  if ((provider === "github" || provider === "ghe-copilot") && copilotExpiresAtRaw !== undefined) {
+    const copilotExpiresAt = parseTokenExpiryMs(copilotExpiresAtRaw);
     const now = Date.now();
 
     if (copilotExpiresAt - now < TOKEN_EXPIRY_BUFFER_MS) {
@@ -278,21 +288,24 @@ export async function checkAndRefreshToken(provider: string, credentials: any) {
         resolveCopilotTokenBaseUrl(provider, updatedCredentials)
       );
       if (copilotToken?.token) {
-        await updateProviderCredentials(updatedCredentials.connectionId, {
-          providerSpecificData: {
-            ...updatedCredentials.providerSpecificData,
-            copilotToken: copilotToken.token,
-            copilotTokenExpiresAt: copilotToken.expiresAt,
-          },
-        });
+        if (updatedCredentials.connectionId) {
+          await updateProviderCredentials(updatedCredentials.connectionId, {
+            providerSpecificData: {
+              ...updatedCredentials.providerSpecificData,
+              copilotToken: copilotToken.token,
+              copilotTokenExpiresAt: copilotToken.expiresAt,
+            },
+          });
+        }
 
         updatedCredentials.providerSpecificData = {
           ...updatedCredentials.providerSpecificData,
           copilotToken: copilotToken.token,
           copilotTokenExpiresAt: copilotToken.expiresAt,
         };
-        // Sync to top-level so buildHeaders() picks up the fresh token
+        // Sync to top-level so buildHeaders() and GithubExecutor see the fresh token + expiry
         updatedCredentials.copilotToken = copilotToken.token;
+        updatedCredentials.copilotTokenExpiresAt = copilotToken.expiresAt;
       }
     }
   }

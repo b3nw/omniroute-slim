@@ -1,18 +1,25 @@
 import { NextResponse } from "next/server";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
-import { updateProviderConnection } from "@/lib/db/providers";
+import { getProviderConnectionById, updateProviderConnection } from "@/lib/db/providers";
 import {
   getAccessToken,
   updateProviderCredentials,
   refreshCopilotToken,
   resolveCopilotTokenBaseUrl,
 } from "@/sse/services/tokenRefresh";
+import {
+  runWithCasGuard,
+  getConnectionCredentialGeneration,
+  runSerializedConnectionWrite,
+} from "@omniroute/open-sse/services/tokenRefresh.ts";
 import { rotationGroupFor } from "@omniroute/open-sse/services/refreshSerializer.ts";
+import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 
 type RefreshResult = {
   accessToken?: string;
   expiresIn?: number;
   error?: string;
+  status?: number;
 };
 
 /**
@@ -149,13 +156,53 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
     // Pass onPersist so the DB write happens atomically INSIDE the per-connection
     // mutex — prevents the race where a concurrent request reads stale credentials
     // between the network call and the DB update.
+    const initialRefreshToken =
+      typeof credentials.refreshToken === "string" ? credentials.refreshToken : null;
+    const startGen = getConnectionCredentialGeneration(id);
+    const casGuard = initialRefreshToken
+      ? {
+          expectedRefreshToken: initialRefreshToken,
+          reread: async () => {
+            const latest = await getProviderConnectionById(id);
+            return typeof latest?.refreshToken === "string" ? latest.refreshToken : null;
+          },
+        }
+      : null;
+
     let persistedCredentials: RefreshResult | null = null;
-    const newCredentials = (await getAccessToken(provider, credentials, async (result) => {
-      await updateProviderCredentials(id, result);
-      persistedCredentials = result;
-    })) as RefreshResult | null;
+    const newCredentials = (await runWithCasGuard(casGuard, () =>
+      getAccessToken(provider, credentials, async (result) => {
+        await updateProviderCredentials(id, result);
+        if (provider === "chatgpt" && result.idToken) {
+          await updateProviderConnection(id, { idToken: result.idToken });
+        }
+        persistedCredentials = result;
+      })
+    )) as RefreshResult | null;
+
+    const hasCredentialsBeenSuperseded = async () => {
+      if (getConnectionCredentialGeneration(id) !== startGen) return true;
+      const expectedRefreshToken =
+        casGuard?.expectedRefreshToken ??
+        (typeof credentials.refreshToken === "string" ? credentials.refreshToken : null);
+      if (!expectedRefreshToken) return false;
+      const latest = await getProviderConnectionById(id);
+      const latestRefreshToken =
+        typeof latest?.refreshToken === "string" ? latest.refreshToken : null;
+      return Boolean(latestRefreshToken && latestRefreshToken !== expectedRefreshToken);
+    };
 
     if (newCredentials && typeof newCredentials === "object" && newCredentials.error) {
+      if (provider === "chatgpt" && newCredentials.error === "temporary_refresh_error") {
+        return NextResponse.json(
+          {
+            error: sanitizeErrorMessage(
+              "ChatGPT token renewal is temporarily unavailable. Your saved sign-in has been preserved. Try again later."
+            ),
+          },
+          { status: newCredentials.status === 429 ? 429 : 503 }
+        );
+      }
       if (
         newCredentials.error === "unrecoverable_refresh_error" ||
         newCredentials.error === "refresh_token_reused" ||
@@ -170,18 +217,26 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
           isDeprecated && typeof newCredentials.reason === "string"
             ? newCredentials.reason
             : "Refresh token expired. Please re-authenticate this account.";
-        await updateProviderConnection(id, {
-          testStatus: isDeprecated ? "expired" : "invalid",
-          lastError: reason,
-          ...(isDeprecated
-            ? { lastErrorType: "provider_deprecated", errorCode: "provider_deprecated" }
-            : {}),
+        await runSerializedConnectionWrite(id, async () => {
+          if (!(await hasCredentialsBeenSuperseded())) {
+            await updateProviderConnection(id, {
+              testStatus: isDeprecated ? "expired" : "invalid",
+              lastError: reason,
+              ...(isDeprecated
+                ? { lastErrorType: "provider_deprecated", errorCode: "provider_deprecated" }
+                : {}),
+            });
+          }
         });
         return NextResponse.json(
           {
             error: isDeprecated
               ? "This provider was deprecated and can no longer be refreshed"
-              : "Token refresh failed — provider returned no new token",
+              : provider === "chatgpt"
+                ? sanitizeErrorMessage(
+                    "ChatGPT could not renew this sign-in. Please sign in again using Continue with ChatGPT."
+                  )
+                : "Token refresh failed — provider returned no new token",
             requiresReauth: true,
             ...(isDeprecated ? { deprecated: true, migrateTo: newCredentials.migrateTo } : {}),
           },
@@ -197,9 +252,14 @@ export async function POST(_request: Request, { params }: { params: Promise<{ id
       );
     }
 
-    // If onPersist was not called (e.g. no connectionId in credentials path), persist now.
+    // If onPersist was not called (e.g. no connectionId in credentials path), persist now,
+    // unless credentials were superseded concurrently by reauthorization or another refresh.
     if (!persistedCredentials) {
-      await updateProviderCredentials(id, newCredentials);
+      await runSerializedConnectionWrite(id, async () => {
+        if (!(await hasCredentialsBeenSuperseded())) {
+          await updateProviderCredentials(id, newCredentials);
+        }
+      });
     }
 
     const resolvedCreds = persistedCredentials || newCredentials;

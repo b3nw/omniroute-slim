@@ -2,6 +2,7 @@
 
 import { Modal, Button } from "@/shared/components";
 import { useTranslations } from "next-intl";
+import { providerText, type ProviderMessageTranslator } from "../providerPageHelpers";
 
 type ExternalLinkModalProps = {
   isOpen: boolean;
@@ -11,6 +12,7 @@ type ExternalLinkModalProps = {
   url: string;
   copied: string | false;
   onCopy: (text: string, key: string) => void;
+  providerName?: string;
 };
 
 export default function ExternalLinkModal({
@@ -21,28 +23,32 @@ export default function ExternalLinkModal({
   url,
   copied,
   onCopy,
+  providerName,
 }: ExternalLinkModalProps) {
-  const t = useTranslations("providers");
+  const t = useTranslations("providers") as unknown as ProviderMessageTranslator;
   const tc = useTranslations("common");
-  const text = (key: string, fallback: string) =>
-    typeof t.has === "function" && t.has(key as never) ? t(key as never) : fallback;
+  const resolvedProviderName = providerName?.trim() || "OAuth";
 
   return (
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title={text("codexExternalLinkModalTitle", "External Codex link")}
+      title={providerText(t, "remoteAuthLinkModalTitle", "Generate {providerName} Auth Link", {
+        providerName: resolvedProviderName,
+      })}
     >
       <div className="space-y-4">
         <p className="text-sm text-text-muted">
-          {text(
-            "codexExternalLinkModalDescription",
-            "Share this single-use link with the person who will authenticate the Codex account. They open it in their own browser, complete the OpenAI login, and the connection is registered here. The link expires in 15 minutes."
+          {providerText(
+            t,
+            "remoteAuthLinkModalDescription",
+            "Share this single-use link with the person who will authenticate the {providerName} account. They open it in their own browser, complete the login, and the connection is registered here. The link expires in 24 hours.",
+            { providerName: resolvedProviderName }
           )}
         </p>
         {loading ? (
           <p className="text-sm text-text-muted">
-            {text("codexExternalLinkGenerating", "Generating link...")}
+            {providerText(t, "remoteAuthLinkGenerating", "Generating link...")}
           </p>
         ) : error ? (
           <p className="text-sm text-red-500">{error}</p>
@@ -55,7 +61,7 @@ export default function ExternalLinkModal({
               <Button
                 className="flex-1"
                 icon="open_in_new"
-                onClick={() => window.open(url, "_blank", "noopener")}
+                onClick={() => window.open(url, "_blank", "noopener,noreferrer")}
               >
                 {tc("open")}
               </Button>
@@ -69,8 +75,9 @@ export default function ExternalLinkModal({
             </div>
             <p className="flex items-center gap-2 text-xs text-text-muted">
               <span className="material-symbols-outlined animate-spin text-[16px]">sync</span>
-              {text(
-                "codexExternalLinkWaiting",
+              {providerText(
+                t,
+                "remoteAuthLinkWaiting",
                 "Waiting for browser authentication. This window refreshes automatically."
               )}
             </p>

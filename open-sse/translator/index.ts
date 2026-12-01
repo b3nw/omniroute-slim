@@ -2,13 +2,18 @@ import { FORMATS } from "./formats.ts";
 import {
   ensureToolCallIds,
   fixMissingToolResponses,
+  repairDisplacedToolResults,
   stripOrphanedToolResults,
 } from "./helpers/toolCallHelper.ts";
 import {
   NON_ANTHROPIC_THINKING_PLACEHOLDER,
   prepareClaudeRequest,
 } from "./helpers/claudeHelper.ts";
-import { filterToOpenAIFormat } from "./helpers/openaiHelper.ts";
+import { copyRequestBody, filterToOpenAIFormat } from "./helpers/openaiHelper.ts";
+import {
+  applyGeminiV1betaHintsForNonGemini,
+  isGeminiFamilyTargetFormat,
+} from "./helpers/geminiV1betaHints.ts";
 import {
   providerHonorsOpenAIFormatCacheControl,
   resolveConnectionCacheOverride,
@@ -375,11 +380,16 @@ export function translateRequest(
     allowLegacyFallback: false,
   });
   const preserveResponsesReasoning = sourceFormat === FORMATS.OPENAI_RESPONSES && isReasoner;
+  // Only reasoning_details-interleaved models accept `reasoning_details` on Chat input.
+  const preserveReasoningDetails =
+    typeof resolvedCapabilities?.interleavedField === "string" &&
+    resolvedCapabilities.interleavedField.trim().toLowerCase() === "reasoning_details";
 
   // Ensure tool_calls have id; optionally normalize to 9-char for providers like Mistral
   ensureToolCallIds(result, { use9CharId });
 
   // Fix missing tool responses (insert empty tool_result if needed)
+  repairDisplacedToolResults(result);
   fixMissingToolResponses(result);
 
   // Claude reconciliation preserves orphaned tool output as labelled user text.
@@ -387,6 +397,16 @@ export function translateRequest(
   // lossless conversion; other target formats retain the strict orphan filter.
   if (targetFormat !== FORMATS.CLAUDE) {
     stripOrphanedToolResults(result);
+  }
+
+  // /v1beta hints for non-Gemini targets add system guidance. Apply them before
+  // normalizeRoles() so models without a system role get it folded into the user turn.
+  // The per-target translators reapply them as a no-op. Kiro has no wire response_format,
+  // so it also gets any portable json_schema / json_object inlined as guidance.
+  if (!isGeminiFamilyTargetFormat(targetFormat)) {
+    result = applyGeminiV1betaHintsForNonGemini(result, {
+      inlinePortableResponseFormat: targetFormat === FORMATS.KIRO,
+    });
   }
 
   // Normalize roles: developer→system unless preserved, system→user for incompatible models.
@@ -499,6 +519,21 @@ export function translateRequest(
                 }
               : credentials;
           result = toOpenAI(model, result, stream, step1Credentials);
+          // Responses creates messages after the initial role pass; normalize before
+          // Gemini targets consume the pivot and discard unsupported developer turns.
+          if (
+            sourceFormat === FORMATS.OPENAI_RESPONSES &&
+            (targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY) &&
+            Array.isArray(result.messages)
+          ) {
+            result.messages = normalizeRoles(
+              result.messages,
+              provider || "",
+              model || "",
+              targetFormat,
+              preserveDeveloperRole
+            );
+          }
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
         }
@@ -562,11 +597,17 @@ export function translateRequest(
         providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride),
       // #4849 regression guard: keep client reasoning_content for replay providers.
       preserveReasoningContent: isReasoner,
+      preserveReasoningDetails,
       // Per-provider/model preserveVideoUrl flag from compat overrides.
       // Falls back to true for moonshot/kimi when unset (legacy behavior).
       preserveVideoUrl:
         getModelPreserveVideoUrl(normalizedProvider, normalizedModel) ??
         (normalizedProvider === "moonshot" || normalizedProvider === "kimi"),
+      // An explicit preserveDeveloperRole (per-model compat toggle / caller option) must
+      // survive this pass. The provider default is deliberately not applied here yet:
+      // upstream pairs that with allowlist changes (github, openai-compatible-*) not ported.
+      preserveDeveloperRole: preserveDeveloperRole === true,
+      preserveMistralVibeCallType: normalizedProvider === "mistral-vibe",
     });
   }
 
@@ -634,6 +675,7 @@ export function translateRequest(
 
   // Ensure unique tool_call ids on final payload (translators may have introduced duplicates)
   ensureToolCallIds(result, { use9CharId });
+  repairDisplacedToolResults(result);
   fixMissingToolResponses(result);
   stripOrphanedToolResults(result);
 
@@ -766,12 +808,20 @@ export function translateRequest(
     result.messages &&
     Array.isArray(result.messages)
   ) {
-    for (const msg of result.messages) {
-      for (const field of OPENAI_INCOMPATIBLE_ECHO_FIELDS) {
-        if (msg[field] !== undefined) {
-          delete msg[field];
-        }
-      }
+    // Non-mutating: messages may still be the caller's objects. `reasoning_details` is
+    // also an echo field unless the model interleaves it (filterToOpenAIFormat strips it too).
+    const echoFields = preserveReasoningDetails
+      ? OPENAI_INCOMPATIBLE_ECHO_FIELDS
+      : [...OPENAI_INCOMPATIBLE_ECHO_FIELDS, "reasoning_details"];
+    const messages = result.messages.map((msg) => {
+      if (!echoFields.some((field) => msg?.[field] !== undefined)) return msg;
+      const clean = { ...msg };
+      for (const field of echoFields) delete clean[field];
+      return clean;
+    });
+    if (messages.some((msg, i) => msg !== result.messages[i])) {
+      if (result === body) result = copyRequestBody(result);
+      result.messages = messages;
     }
   }
 

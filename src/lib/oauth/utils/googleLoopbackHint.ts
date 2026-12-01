@@ -54,13 +54,14 @@ export type GoogleLoopbackHint = {
 
 export function buildGoogleLoopbackHint(
   provider: string,
-  location: LoopbackLocation
+  location: LoopbackLocation,
+  callbackPath = "/callback"
 ): GoogleLoopbackHint {
   const dashboardPort = resolveDashboardPort(location);
 
   return {
     provider,
-    redirectUri: `http://127.0.0.1:${dashboardPort}/callback`,
+    redirectUri: `http://127.0.0.1:${dashboardPort}${callbackPath}`,
     dashboardHost: location.hostname,
     dashboardPort,
     // One forward only: the callback rides the dashboard port itself.

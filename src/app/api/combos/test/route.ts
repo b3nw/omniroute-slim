@@ -9,6 +9,10 @@ import { testComboSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
+import {
+  buildInternalRequestTagHeaders,
+  INTERNAL_REQUEST_TYPE_COMBO_TEST,
+} from "@/lib/usage/callLogRequestTypeContext";
 
 async function getInternalApiKey(): Promise<string | null> {
   // Combo health-check probes hit /v1/chat/completions, which enforces
@@ -68,6 +72,8 @@ async function testComboTarget(target, baseInternalUrl, internalApiKey: string |
           "X-OmniRoute-No-Cache": "true",
           ...(target.connectionId ? { "X-OmniRoute-Connection": target.connectionId } : {}),
           "X-Request-Id": `combo-test-${randomUUID()}`,
+          // Process-secret proof so /v1/* tags these call logs as internal "combo-test".
+          ...buildInternalRequestTagHeaders(INTERNAL_REQUEST_TYPE_COMBO_TEST),
         },
         body: JSON.stringify(testBody),
         signal: controller.signal,

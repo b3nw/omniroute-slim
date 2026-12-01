@@ -18,6 +18,14 @@ type GeminiToolSanitizationOptions = {
   toolNameMap?: Map<string, string> | null;
 };
 
+/**
+ * `preserveNullable` keeps a JSON Schema null union as Gemini `nullable: true`. Only native
+ * /v1beta declarations opt in; OpenAI tool schemas keep the default flattening (#12308).
+ */
+export type BuildGeminiToolsOptions = GeminiToolSanitizationOptions & {
+  preserveNullable?: boolean;
+};
+
 const MAX_GEMINI_TOOL_NAME_LENGTH = 64;
 const GEMINI_TOOL_HASH_LENGTH = 8;
 
@@ -179,11 +187,12 @@ function toGeminiGoogleSearchTool(tool: Record<string, unknown>): GeminiTool | n
 
 export function buildGeminiTools(
   tools: unknown,
-  options: GeminiToolSanitizationOptions = {}
+  options: BuildGeminiToolsOptions = {}
 ): GeminiTool[] | undefined {
   if (!Array.isArray(tools) || tools.length === 0) {
     return undefined;
   }
+  const schemaOptions = options.preserveNullable ? { preserveNullable: true } : undefined;
 
   const functionDeclarations: GeminiFunctionDeclaration[] = [];
   // Track sanitized names already added to prevent Gemini rejection from duplicate
@@ -215,7 +224,10 @@ export function buildGeminiTools(
         functionDeclarations.push({
           name: sanitizedName,
           description: typeof fn.description === "string" ? fn.description : "",
-          parameters: cleanJSONSchemaForAntigravity(toGeminiParametersSchema(fn.parameters)),
+          parameters: cleanJSONSchemaForAntigravity(
+            toGeminiParametersSchema(fn.parameters),
+            schemaOptions
+          ),
         });
       }
       continue;
@@ -228,7 +240,10 @@ export function buildGeminiTools(
         functionDeclarations.push({
           name: sanitizedName,
           description: typeof rawTool.description === "string" ? rawTool.description : "",
-          parameters: cleanJSONSchemaForAntigravity(toGeminiParametersSchema(rawTool.input_schema)),
+          parameters: cleanJSONSchemaForAntigravity(
+            toGeminiParametersSchema(rawTool.input_schema),
+            schemaOptions
+          ),
         });
       }
       continue;
@@ -246,7 +261,10 @@ export function buildGeminiTools(
         functionDeclarations.push({
           name: sanitizedName,
           description: typeof fn.description === "string" ? fn.description : "",
-          parameters: cleanJSONSchemaForAntigravity(toGeminiParametersSchema(fn.parameters)),
+          parameters: cleanJSONSchemaForAntigravity(
+            toGeminiParametersSchema(fn.parameters),
+            schemaOptions
+          ),
         });
       }
     }

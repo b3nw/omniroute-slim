@@ -16,7 +16,10 @@ import {
 import { getLearnedReasoningEffortForModel } from "@omniroute/open-sse/services/learnedReasoningEffortCaps.ts";
 import { REGISTRY } from "@omniroute/open-sse/config/providerRegistry.ts";
 import { getRegisteredProviderEffortBaseModelId } from "@omniroute/open-sse/utils/registeredEffortVariants.ts";
-import { getReservedProviderPrefixes } from "@/shared/constants/reservedProviderPrefixes";
+import {
+  getReservedProviderPrefixes,
+  isLegacyCompatibleNodePrefix,
+} from "@/shared/constants/reservedProviderPrefixes";
 import {
   assertMicrosoftDesignerWebProviderAvailable,
   isMicrosoftDesignerWebProviderRetiredError,
@@ -128,14 +131,19 @@ function isSyncedEffortSkippedProvider(providerId: string): boolean {
  * C1: effective tier set for suffix validation = learned ?? sync. The catalog
  * advertises variants from the learned set; validating the suffix against raw
  * synced metadata would strand learned-only tiers (dead-on-arrival ids).
+ * A candidate that declares no tiers is still worth consulting: its
+ * effective set may come from the learned store alone.
  */
-function effectiveKnownEfforts(
-  modelId: string,
-  syncedEfforts: readonly string[] | null | undefined
-): string[] {
-  const learned = getLearnedReasoningEffortForModel(modelId);
+function effectiveKnownEfforts(candidate: {
+  id?: unknown;
+  supportedThinkingEfforts?: unknown;
+}): string[] {
+  const id = typeof candidate?.id === "string" ? candidate.id : "";
+  const learned = id ? getLearnedReasoningEffortForModel(id) : null;
   if (learned) return [...learned];
-  return Array.isArray(syncedEfforts) ? [...syncedEfforts] : [];
+  return Array.isArray(candidate?.supportedThinkingEfforts)
+    ? [...(candidate.supportedThinkingEfforts as string[])]
+    : [];
 }
 
 /** Resolve a suffix against an explicitly tiered static registry model. */
@@ -152,11 +160,8 @@ function resolveRegistryModelIdAndEffort(
   }
 
   for (const candidate of registryModels) {
-    if (!Array.isArray(candidate?.supportedThinkingEfforts)) continue;
-    const attempt = splitSyncedEffortSuffix(
-      modelId,
-      effectiveKnownEfforts(candidate.id, candidate.supportedThinkingEfforts)
-    );
+    if (typeof candidate?.id !== "string" || !modelId.startsWith(candidate.id)) continue;
+    const attempt = splitSyncedEffortSuffix(modelId, effectiveKnownEfforts(candidate));
     if (attempt.effort && attempt.baseModel === candidate.id) {
       return { modelId: attempt.baseModel, effort: attempt.effort };
     }
@@ -195,13 +200,10 @@ function resolveSyncedModelIdAndEffort(
     id?: unknown;
     supportedThinkingEfforts?: unknown;
   }>) {
-    if (typeof candidate?.id !== "string" || !Array.isArray(candidate.supportedThinkingEfforts)) {
+    if (typeof candidate?.id !== "string" || !modelId.startsWith(candidate.id)) {
       continue;
     }
-    const attempt = splitSyncedEffortSuffix(
-      modelId,
-      effectiveKnownEfforts(candidate.id, candidate.supportedThinkingEfforts as string[])
-    );
+    const attempt = splitSyncedEffortSuffix(modelId, effectiveKnownEfforts(candidate));
     if (attempt.effort && attempt.baseModel === candidate.id) {
       return { modelId: attempt.baseModel, effort: attempt.effort };
     }
@@ -327,7 +329,8 @@ async function lookupModelMeta(
   try {
     const [customModels, liveCatalog, compatOverrides] = await Promise.all([
       getCustomModels(providerId),
-      getActiveSyncedCatalog(providerId),
+      // Chat dispatch metadata: a non-chat sibling host's formats/vision never bleed in.
+      getActiveSyncedCatalog(providerId, { surface: "chat" }),
       // #10898 / #7620: model-compat overrides (apiFormat/targetFormat/
       // supportsVision, isHidden, ...) are stored keyed on the id the operator
       // wrote them under. For a no-auth alias the model prefix resolves to the
@@ -500,8 +503,14 @@ export async function getModelInfo(modelStr) {
     // Ported from upstream 9router 047fdc89. Set shared with the write-path
     // validation guard (src/shared/constants/reservedProviderPrefixes.ts) so
     // both sides can never drift apart.
+    // Exception: legacy compatible-node prefixes (e.g. `inferx`, a built-in id
+    // added after operators had already created compatible nodes with it) keep
+    // resolving to an existing matching node; with no such node they fall
+    // through to the built-in provider exactly like any other reserved prefix.
     const isReservedPrefix =
-      typeof prefixToCheck === "string" && getReservedProviderPrefixes().has(prefixToCheck);
+      typeof prefixToCheck === "string" &&
+      getReservedProviderPrefixes().has(prefixToCheck) &&
+      !isLegacyCompatibleNodePrefix(prefixToCheck);
 
     if (!isReservedPrefix) {
       // Check OpenAI Compatible nodes

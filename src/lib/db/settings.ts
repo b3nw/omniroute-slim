@@ -4,7 +4,12 @@
 
 import { getDbInstance } from "./core";
 import { backupDbFile } from "./backup";
-import { invalidateDbCache } from "./readCache";
+import { invalidateDbCache, invalidateModelCatalogCache } from "./readCache";
+import { clearPendingOpenRouterSeenModelIdsSync } from "@/lib/catalog/openrouterCatalogCacheReader";
+import {
+  isOpenRouterDefaultHiddenSettingEnabledSync,
+  syncOpenRouterBaselineWithSettingsInTx,
+} from "./models/openrouterBaseline";
 import { readSettingsRevisionTag, tagSettingsRevision } from "./settingsRevisionTag";
 import { encrypt, decrypt } from "./encryption";
 import { getProxyRegistryGeneration, resolveProxyForScopeFromRegistry } from "./proxies";
@@ -132,6 +137,28 @@ export async function getSettingsRevision(): Promise<number> {
 }
 
 /**
+ * Pure read-only lookup for specific persisted `settings` rows in `key_value`.
+ * Performs zero writes and never triggers `INITIAL_PASSWORD` onboarding side effects.
+ */
+export function readPersistedSettingsKeysSync(keys: readonly string[]): Record<string, string> {
+  if (keys.length === 0) return {};
+  const db = getDbInstance();
+  const placeholders = keys.map(() => "?").join(", ");
+  const rows = db
+    .prepare(
+      `SELECT key, value FROM key_value WHERE namespace = 'settings' AND key IN (${placeholders})`
+    )
+    .all(...keys) as Array<{ key?: unknown; value?: unknown }>;
+  const result: Record<string, string> = {};
+  for (const row of rows) {
+    if (typeof row.key === "string" && typeof row.value === "string") {
+      result[row.key] = row.value;
+    }
+  }
+  return result;
+}
+
+/**
  * #7274: read-fallback for the codexSessionAffinityTtlMs -> sessionAffinityTtlMs
  * rename. Migration 124 already backfills the new key from any pre-existing
  * old-key row for the common case, but this covers callers reading settings
@@ -171,6 +198,9 @@ export async function getSettings() {
     // ProviderLimits/utils.tsx) — this is a personal view preference, not an
     // admin model-catalog edit. Ported from upstream decolua/9router#2371.
     quotaVisibility: {},
+    // Per-provider opt-in: canonical provider id → true marks newly discovered
+    // models `isHidden` (src/lib/providerModels/defaultHiddenModels.ts).
+    providerDefaultHiddenModels: {},
     requestRetry: 3,
     maxRetryIntervalSec: 30,
     antigravitySignatureCacheMode: "enabled",
@@ -341,21 +371,38 @@ export async function updateSettings(
     "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('settings', ?, ?)"
   );
   let committedRevision = 0;
+  let openRouterBaselineChanged = false;
   const tx = db.transaction(() => {
     const currentRevision = readSettingsRevision(db);
     if (options?.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
       throw new SettingsRevisionConflictError(currentRevision);
     }
+    const hasProviderDefaultHiddenUpdate =
+      Object.prototype.hasOwnProperty.call(updates, "providerDefaultHiddenModels") &&
+      updates.providerDefaultHiddenModels !== undefined;
+    const prevOpenRouterEnabled = hasProviderDefaultHiddenUpdate
+      ? isOpenRouterDefaultHiddenSettingEnabledSync()
+      : false;
     for (const [key, value] of Object.entries(updates)) {
       const toStore = key === "oidcClientSecret" ? encrypt(value as string) : value;
       insert.run(key, JSON.stringify(toStore));
     }
     committedRevision = currentRevision + 1;
     insert.run(SETTINGS_REVISION_KEY, JSON.stringify(committedRevision));
+    if (hasProviderDefaultHiddenUpdate) {
+      openRouterBaselineChanged = syncOpenRouterBaselineWithSettingsInTx(
+        prevOpenRouterEnabled,
+        updates.providerDefaultHiddenModels
+      );
+    }
   });
   tx();
   backupDbFile("pre-write");
   invalidateDbCache("settings"); // Bust the read cache immediately
+  if (openRouterBaselineChanged) {
+    clearPendingOpenRouterSeenModelIdsSync();
+    invalidateModelCatalogCache();
+  }
 
   // Bust proxy resolution cache when proxy toggle settings change
   const PROXY_TOGGLE_KEYS = ["proxyEnabled", "perKeyProxyEnabled"];

@@ -16,7 +16,25 @@ export type StructuredEmbeddingProtocol = "jina-v1" | "gemini-embed-content";
 export interface EmbeddingModel {
   id: string;
   name: string;
+  /** Default output vector size (what the model returns when no `dimensions` is requested). */
   dimensions?: number;
+  /**
+   * Largest output size the model can return when a `dimensions` override is requested
+   * (Gemini `outputDimensionality`, Matryoshka truncation). Defaults to `dimensions`.
+   */
+  maxDimensions?: number;
+  /** Discrete output sizes the model accepts, when only specific values are valid. */
+  supportedDimensions?: number[];
+  /**
+   * The model honours a requested `dimensions` override anywhere in
+   * [`minDimensions`, `maxDimensions`]. Models without this (or `supportsTruncation`)
+   * are treated as fixed-size: they only ever return their default `dimensions`.
+   */
+  supportsVariableDimensions?: boolean;
+  /** The model supports Matryoshka-style truncation to a smaller requested size. */
+  supportsTruncation?: boolean;
+  /** Smallest output size accepted by a variable-size model. Defaults to 1. */
+  minDimensions?: number;
   /** Structured input modalities explicitly supported by this registry model. */
   modalities?: EmbeddingModality[];
   /**
@@ -36,6 +54,17 @@ export interface EmbeddingProvider {
   models: EmbeddingModel[];
   /** Provider-native serializer required for canonical structured input. */
   structuredInputProtocol?: StructuredEmbeddingProtocol;
+  /**
+   * Credential field holding the bearer token, read from the credentials and then
+   * from `providerSpecificData` before `apiKey`/`accessToken`. GitHub Copilot
+   * rejects the raw OAuth token on its embeddings endpoint and needs the
+   * exchange-derived `copilotToken` instead.
+   */
+  tokenField?: "copilotToken";
+  /** Upstream identity headers sent with every request (the Copilot IDE headers). */
+  identityHeaders?: "github-copilot";
+  /** Wrap a bare string `input` into a one-element array (Copilot answers 400 on a string). */
+  requiresArrayInput?: boolean;
 }
 
 export interface EmbeddingProviderNodeRow {
@@ -96,9 +125,38 @@ export const EMBEDDING_PROVIDERS: Record<string, EmbeddingProvider> = {
     authType: "apikey",
     authHeader: "bearer",
     models: [
-      { id: "text-embedding-3-small", name: "Text Embedding 3 Small", dimensions: 1536 },
-      { id: "text-embedding-3-large", name: "Text Embedding 3 Large", dimensions: 3072 },
+      {
+        id: "text-embedding-3-small",
+        name: "Text Embedding 3 Small",
+        dimensions: 1536,
+        supportsVariableDimensions: true,
+      },
+      {
+        id: "text-embedding-3-large",
+        name: "Text Embedding 3 Large",
+        dimensions: 3072,
+        supportsVariableDimensions: true,
+      },
       { id: "text-embedding-ada-002", name: "Text Embedding Ada 002", dimensions: 1536 },
+    ],
+  },
+
+  // GitHub Copilot serves embeddings on the same host as its chat API. The
+  // request needs the exchanged copilotToken (refreshed by
+  // src/lib/embeddings/copilotToken.ts) and the chat executor's identity headers.
+  // Copilot's catalog serves text-embedding-3-small and ada-002 only:
+  // text-embedding-3-large answers 400 model_not_supported.
+  github: {
+    id: "github",
+    baseUrl: "https://api.githubcopilot.com/embeddings",
+    authType: "oauth",
+    authHeader: "bearer",
+    tokenField: "copilotToken",
+    identityHeaders: "github-copilot",
+    requiresArrayInput: true,
+    models: [
+      { id: "text-embedding-3-small", name: "Text Embedding 3 Small (GitHub)", dimensions: 1536 },
+      { id: "text-embedding-ada-002", name: "Text Embedding Ada 002 (GitHub)", dimensions: 1536 },
     ],
   },
 
@@ -108,8 +166,18 @@ export const EMBEDDING_PROVIDERS: Record<string, EmbeddingProvider> = {
     authType: "apikey",
     authHeader: "bearer",
     models: [
-      { id: "text-embedding-3-small", name: "Text Embedding 3 Small", dimensions: 1536 },
-      { id: "text-embedding-3-large", name: "Text Embedding 3 Large", dimensions: 3072 },
+      {
+        id: "text-embedding-3-small",
+        name: "Text Embedding 3 Small",
+        dimensions: 1536,
+        supportsVariableDimensions: true,
+      },
+      {
+        id: "text-embedding-3-large",
+        name: "Text Embedding 3 Large",
+        dimensions: 3072,
+        supportsVariableDimensions: true,
+      },
     ],
   },
 
@@ -212,11 +280,13 @@ export const EMBEDDING_PROVIDERS: Record<string, EmbeddingProvider> = {
         id: "openai/text-embedding-3-small",
         name: "Text Embedding 3 Small (OpenRouter)",
         dimensions: 1536,
+        supportsVariableDimensions: true,
       },
       {
         id: "openai/text-embedding-3-large",
         name: "Text Embedding 3 Large (OpenRouter)",
         dimensions: 3072,
+        supportsVariableDimensions: true,
       },
       {
         id: "qwen/qwen3-embedding-8b",
@@ -241,17 +311,23 @@ export const EMBEDDING_PROVIDERS: Record<string, EmbeddingProvider> = {
       {
         id: "google/gemini-embedding-001",
         name: "Gemini Embedding 001 (OpenRouter)",
-        dimensions: 768,
+        dimensions: 3072,
+        maxDimensions: 3072,
+        supportsVariableDimensions: true,
       },
       {
         id: "google/gemini-embedding-2",
         name: "Gemini Embedding 2 (OpenRouter)",
         dimensions: 3072,
+        maxDimensions: 3072,
+        supportsVariableDimensions: true,
       },
       {
         id: "google/gemini-embedding-2-preview",
         name: "Gemini Embedding 2 Preview (OpenRouter)",
         dimensions: 3072,
+        maxDimensions: 3072,
+        supportsVariableDimensions: true,
       },
     ],
   },
@@ -267,15 +343,27 @@ export const EMBEDDING_PROVIDERS: Record<string, EmbeddingProvider> = {
         id: "gemini-embedding-2",
         name: "Gemini Embedding 2",
         dimensions: 3072,
+        maxDimensions: 3072,
+        supportsVariableDimensions: true,
         modalities: ["text", "image", "audio", "video", "document"],
       },
       {
         id: "gemini-embedding-2-preview",
         name: "Gemini Embedding 2 Preview",
         dimensions: 3072,
+        maxDimensions: 3072,
+        supportsVariableDimensions: true,
         modalities: ["text", "image", "audio", "video", "document"],
       },
-      { id: "gemini-embedding-001", name: "Gemini Embedding 001", dimensions: 768 },
+      // The upstream endpoint defaults to 3072 (same as the OpenRouter entry);
+      // `outputDimensionality` reduces it.
+      {
+        id: "gemini-embedding-001",
+        name: "Gemini Embedding 001",
+        dimensions: 3072,
+        maxDimensions: 3072,
+        supportsVariableDimensions: true,
+      },
     ],
   },
 
@@ -402,16 +490,19 @@ export const EMBEDDING_PROVIDERS: Record<string, EmbeddingProvider> = {
         id: "text-embedding-3-small",
         name: "Text Embedding 3 Small",
         dimensions: 1536,
+        supportsVariableDimensions: true,
       },
       {
         id: "text-embedding-3-large",
         name: "Text Embedding 3 Large",
         dimensions: 3072,
+        supportsVariableDimensions: true,
       },
     ],
   },
 };
 
+/** Built-in provider aliases: resolved before (and never yield to) provider_node prefixes. */
 const EMBEDDING_PROVIDER_ALIASES: Record<string, string> = {
   jina: "jina-ai",
   voyage: "voyage-ai",
@@ -420,6 +511,14 @@ const EMBEDDING_PROVIDER_ALIASES: Record<string, string> = {
   // (#11233). Alias the dashboard id so "lm-studio/<model>" resolves instead
   // of failing with an unknown-provider 400.
   "lm-studio": "lmstudio",
+  gh: "github",
+};
+
+/** Dashboard aliases a configured provider_node with the same prefix overrides. */
+const DEFERRED_PROVIDER_ALIASES: Record<string, string> = {
+  // The dashboard alias for the ollama-local provider is "ollama", so
+  // "ollama/<model>" must reach the same keyless local embedding provider.
+  ollama: "ollama-local",
 };
 
 /** Family name used by clients; Jina's public SKU is omni-small. */
@@ -454,7 +553,9 @@ function applyEmbeddingModelAliases(modelStr: string): string {
 }
 
 function resolveEmbeddingProviderId(providerId: string): string {
-  return EMBEDDING_PROVIDER_ALIASES[providerId] || providerId;
+  return (
+    EMBEDDING_PROVIDER_ALIASES[providerId] || DEFERRED_PROVIDER_ALIASES[providerId] || providerId
+  );
 }
 
 function normalizeProviderScopedModelId(providerId: string, modelId: string): string {
@@ -481,6 +582,20 @@ export function getEmbeddingProvider(providerId: string): EmbeddingProvider | nu
   return EMBEDDING_PROVIDERS[resolveEmbeddingProviderId(providerId)] || null;
 }
 
+function parseAliasedProviderModel(
+  rawProvider: string,
+  modelId: string,
+  aliases: Record<string, string>
+): { provider: string; model: string } | null {
+  if (!Object.prototype.hasOwnProperty.call(aliases, rawProvider)) return null;
+  const resolvedProvider = aliases[rawProvider];
+  if (!Object.prototype.hasOwnProperty.call(EMBEDDING_PROVIDERS, resolvedProvider)) return null;
+  return {
+    provider: resolvedProvider,
+    model: normalizeProviderScopedModelId(resolvedProvider, modelId),
+  };
+}
+
 /**
  * Parse embedding model string (format: "provider/model" or just "model")
  * Returns { provider, model }
@@ -496,12 +611,11 @@ export function parseEmbeddingModel(
   const slashIdx = modelStr.indexOf("/");
   if (slashIdx > 0) {
     const rawProvider = modelStr.slice(0, slashIdx);
-    const resolvedProvider = resolveEmbeddingProviderId(rawProvider);
 
-    if (EMBEDDING_PROVIDERS[resolvedProvider]) {
+    if (Object.prototype.hasOwnProperty.call(EMBEDDING_PROVIDERS, rawProvider)) {
       return {
-        provider: resolvedProvider,
-        model: normalizeProviderScopedModelId(resolvedProvider, modelStr.slice(slashIdx + 1)),
+        provider: rawProvider,
+        model: normalizeProviderScopedModelId(rawProvider, modelStr.slice(slashIdx + 1)),
       };
     }
 
@@ -514,7 +628,12 @@ export function parseEmbeddingModel(
         };
       }
     }
-    // Phase 2: Try dynamic provider_nodes prefix
+    const modelId = modelStr.slice(slashIdx + 1);
+    // Phase 1b: Built-in aliases (jina, voyage, lm-studio) — never hijacked by a node.
+    const builtIn = parseAliasedProviderModel(rawProvider, modelId, EMBEDDING_PROVIDER_ALIASES);
+    if (builtIn) return builtIn;
+    // Phase 2: Try dynamic provider_nodes prefix — a configured node (e.g. prefix
+    // "ollama" on a LAN host) wins over the deferred dashboard aliases below.
     if (dynamicProviders) {
       for (const dp of dynamicProviders) {
         if (modelStr.startsWith(dp.id + "/")) {
@@ -522,6 +641,9 @@ export function parseEmbeddingModel(
         }
       }
     }
+    // Phase 2.5: Deferred dashboard aliases ("ollama" -> "ollama-local")
+    const aliased = parseAliasedProviderModel(rawProvider, modelId, DEFERRED_PROVIDER_ALIASES);
+    if (aliased) return aliased;
     // Phase 3: Fallback — first segment is provider
     const provider = modelStr.slice(0, slashIdx);
     const model = modelStr.slice(slashIdx + 1);
@@ -545,11 +667,28 @@ export function parseEmbeddingModel(
  * providers) — callers treat undefined as "can't assert", not "zero".
  */
 export function getEmbeddingDimension(modelStr: string): number | undefined {
+  return getEmbeddingModelEntry(modelStr)?.dimensions;
+}
+
+/**
+ * Resolve the registry entry for an embedding model string ("provider/model"), or
+ * undefined when the provider or model is not in the static registry.
+ */
+export function getEmbeddingModelEntry(modelStr: string): EmbeddingModel | undefined {
   const { provider, model } = parseEmbeddingModel(modelStr);
   if (!provider || !model) return undefined;
   const config = getEmbeddingProvider(provider);
   if (!config) return undefined;
-  return config.models.find((m) => m.id === model)?.dimensions;
+  return config.models.find((m) => m.id === model);
+}
+
+function supportsOutputDimensions(entry: EmbeddingModel, defaultDim: number, size: number) {
+  if (entry.supportedDimensions) return entry.supportedDimensions.includes(size);
+  if (entry.supportsVariableDimensions || entry.supportsTruncation) {
+    return size >= (entry.minDimensions ?? 1) && size <= (entry.maxDimensions ?? defaultDim);
+  }
+  // Fixed-size model: it ignores the override and returns its default size.
+  return size === defaultDim;
 }
 
 /**
@@ -559,15 +698,32 @@ export function getEmbeddingDimension(modelStr: string): number | undefined {
  * vector store built on top of the proxy. Models with an *unknown* dimension
  * are ignored (conservative: we never flag a conflict we can't prove).
  */
-export function detectEmbeddingDimensionConflict(modelStrs: string[]): {
+export function detectEmbeddingDimensionConflict(
+  modelStrs: string[],
+  pinnedDimensions?: number
+): {
   conflict: boolean;
   dimensions: Record<string, number>;
   distinct: number[];
 } {
+  const pinned =
+    typeof pinnedDimensions === "number" &&
+    Number.isInteger(pinnedDimensions) &&
+    pinnedDimensions > 0
+      ? pinnedDimensions
+      : undefined;
   const dimensions: Record<string, number> = {};
   for (const modelStr of modelStrs) {
-    const dim = getEmbeddingDimension(modelStr);
-    if (typeof dim === "number") dimensions[modelStr] = dim;
+    const entry = getEmbeddingModelEntry(modelStr);
+    const defaultDim = entry?.dimensions;
+    if (!entry || typeof defaultDim !== "number") continue;
+    // Every target receives the pinned `dimensions`. A model whose supported output sizes
+    // include it returns vectors of that size; one that cannot (e.g. above its maximum)
+    // keeps its default size, which then conflicts with the targets that honour the pin.
+    dimensions[modelStr] =
+      pinned !== undefined && supportsOutputDimensions(entry, defaultDim, pinned)
+        ? pinned
+        : defaultDim;
   }
   const distinct = [...new Set(Object.values(dimensions))].sort((a, b) => a - b);
   return { conflict: distinct.length > 1, dimensions, distinct };

@@ -1,22 +1,24 @@
 import {
-  getCustomModels,
-  getModelIsHidden,
   getSyncedAvailableModelsForConnection,
-  mergeModelCompatOverride,
-  replaceCustomModels,
-  replaceSyncedAvailableModelsForConnection,
-  pruneStaleSyncedAvailableModelsForProvider,
+  persistManagedModelImportSync,
   setMitmAliasAll,
   getSyncedAvailableModels,
-  type ModelCompatPatch,
   type SyncedAvailableModel,
 } from "@/lib/db/models";
+import { getSettings } from "@/lib/db/settings";
 import { getProviderConnections } from "@/lib/db/providers";
 import {
-  syncManagedAvailableModelAliases,
+  getProviderDisplayPrefix,
+  getProviderStoragePrefix,
   usesManagedAvailableModels,
 } from "@/lib/providerModels/managedAvailableModels";
 import { normalizeDiscoveredModels } from "@/lib/providerModels/modelDiscovery";
+import {
+  builtInCatalogModelIds,
+  getProviderStorageKeys,
+  getProviderStorageKeysRequestedFirst,
+  isProviderDefaultHiddenModelsEnabled,
+} from "@/lib/providerModels/defaultHiddenModels";
 import {
   ANTIGRAVITY_MODEL_ALIASES,
   ANTIGRAVITY_REVERSE_MODEL_ALIASES,
@@ -25,7 +27,7 @@ import {
 import { isDiscoverableAgyModelId } from "@omniroute/open-sse/config/agyModels.ts";
 import { filterChatSelectableModels } from "@omniroute/open-sse/services/modelEndpointPolicy.ts";
 import { filterSelectableModels } from "@omniroute/open-sse/services/modelLifecycle.ts";
-import { isSelfHostedChatProvider } from "@/shared/constants/providers";
+import { isSelfHostedChatProvider, resolveProviderId } from "@/shared/constants/providers";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -104,14 +106,6 @@ function normalizeImportedModels(
   discoveredModels: readonly SyncedAvailableModel[]
 ): ManagedImportedModel[] {
   return discoveredModels.map((model) => normalizeImportedModel(model as JsonRecord));
-}
-
-function isImportedSource(source: unknown): boolean {
-  return normalizeManagedSource(source) === "imported";
-}
-
-function getModelId(model: JsonRecord): string | null {
-  return toNonEmptyString(model.id);
 }
 
 function copyComparableModelMetadata(target: JsonRecord, model: JsonRecord): void {
@@ -207,55 +201,33 @@ function collectAddedImportedModels(
   return importedModels.filter((model) => !previousIds.has(model.id));
 }
 
-function getCompatPatchFromCustomModel(model: JsonRecord): ModelCompatPatch | null {
-  const patch: ModelCompatPatch = {};
-
-  if (typeof model.normalizeToolCallId === "boolean") {
-    patch.normalizeToolCallId = model.normalizeToolCallId;
-  }
-  if (typeof model.preserveOpenAIDeveloperRole === "boolean") {
-    patch.preserveOpenAIDeveloperRole = model.preserveOpenAIDeveloperRole;
-  }
-  if (typeof model.isHidden === "boolean") {
-    patch.isHidden = model.isHidden;
-  }
-  if (model.compatByProtocol && typeof model.compatByProtocol === "object") {
-    patch.compatByProtocol = model.compatByProtocol as ModelCompatPatch["compatByProtocol"];
-  }
-  if (model.upstreamHeaders && typeof model.upstreamHeaders === "object") {
-    patch.upstreamHeaders = model.upstreamHeaders as Record<string, string>;
-  }
-
-  return Object.keys(patch).length > 0 ? patch : null;
-}
-
-function preserveRemovedCustomModelCompat(providerId: string, removedModels: JsonRecord[]) {
-  for (const model of removedModels) {
-    const modelId = getModelId(model);
-    if (!modelId) continue;
-    const patch = getCompatPatchFromCustomModel(model);
-    if (!patch) continue;
-    mergeModelCompatOverride(providerId, modelId, patch);
-  }
-}
-
 export async function importManagedModels({
   providerId,
   connectionId,
   fetchedModels,
   mode,
   previousSyncedAvailableModels: previousSyncedAvailableModelsInput,
+  previousKnownModelIds: previousKnownModelIdsInput,
+  clearSyncedOnEmpty = Array.isArray(fetchedModels),
+  clearSyncedModelsOnEmpty = false,
 }: {
   providerId: string;
   connectionId: string;
   fetchedModels: unknown;
   mode: ManagedModelImportMode;
   previousSyncedAvailableModels?: SyncedAvailableModel[];
+  /** Provider-wide known ids captured before any discovery write (default-hidden baseline). */
+  previousKnownModelIds?: ReadonlySet<string>;
+  /** Sync mode: an empty (or all-filtered) discovery still replaces this connection's rows. */
+  clearSyncedOnEmpty?: boolean;
+  /** #18320: clear this connection's synced rows on empty even in merge/import mode (free-only). */
+  clearSyncedModelsOnEmpty?: boolean;
 }) {
-  const previousModels = (await getCustomModels(providerId)) as JsonRecord[];
   const previousSyncedAvailableModels =
     previousSyncedAvailableModelsInput ??
     (await getSyncedAvailableModelsForConnection(providerId, connectionId));
+  const settings = (await getSettings()) as Record<string, unknown>;
+  const shouldDefaultHide = isProviderDefaultHiddenModelsEnabled(settings, providerId);
   const normalizedDiscoveredModels = normalizeDiscoveredModels(fetchedModels, providerId);
   // Gemini 3.5 Flash elimination (ddf1bb760, carried from #11259): antigravity/
   // agy discovery is restricted to each family's discoverable ids BEFORE any
@@ -278,61 +250,53 @@ export async function importManagedModels({
   const candidateImportedModels = normalizeImportedModels(discoveredModels);
   const importedIds = new Set(candidateImportedModels.map((model) => model.id));
 
-  const nextModelsMap = new Map<string, JsonRecord>();
-  const removedCustomModels: JsonRecord[] = [];
-
-  for (const model of previousModels) {
-    const modelId = getModelId(model);
-    if (!modelId) continue;
-    // A manually configured row is the provider's user-owned metadata overlay.
-    // It may share an id with an upstream model, in which case list and runtime
-    // resolution merge it over the synced base. Only replace prior import rows.
-    if (isImportedSource(model.source)) {
-      removedCustomModels.push(model);
-      continue;
-    }
-    nextModelsMap.set(modelId, model);
-  }
-
-  const persistedModels = (await replaceCustomModels(
-    providerId,
-    Array.from(nextModelsMap.values()) as Array<{
-      id: string;
-      name?: string;
-      source?: string;
-      apiFormat?: string;
-      targetFormat?: string;
-      upstreamProtocol?: string;
-      supportedEndpoints?: string[];
-      supportedThinkingEfforts?: string[];
-      defaultThinkingEffort?: string;
-      inputTokenLimit?: number;
-      outputTokenLimit?: number;
-      description?: string;
-      supportsThinking?: boolean;
-      alwaysThinking?: boolean;
-      supportsTools?: boolean;
-      supportsVideo?: boolean;
-    }>,
-    { allowEmpty: true }
-  )) as JsonRecord[];
-  preserveRemovedCustomModelCompat(providerId, removedCustomModels);
-
-  let syncedAvailableModels: SyncedAvailableModel[] = previousSyncedAvailableModels;
-  if (discoveredModels.length > 0) {
-    syncedAvailableModels = await replaceSyncedAvailableModelsForConnection(
-      providerId,
-      connectionId,
-      discoveredModels
-    );
-  }
-
-  // Prune stale/inactive connection caches for this provider
+  const shouldPersistSynced =
+    (mode === "sync" && clearSyncedOnEmpty) ||
+    clearSyncedModelsOnEmpty ||
+    discoveredModels.length > 0;
+  // Read active connections and managed alias display prefix BEFORE entering the
+  // synchronous SQLite transaction so inventory, visibility, and managed aliases
+  // commit atomically with zero interleaving window.
   const activeConnections = await getProviderConnections({ provider: providerId, isActive: true });
   const allowedConnectionIds = Array.from(
     new Set([...activeConnections.map((c) => String(c.id)), connectionId])
   );
-  await pruneStaleSyncedAvailableModelsForProvider(providerId, allowedConnectionIds);
+  const shouldSyncManagedAliases =
+    usesManagedAvailableModels(providerId) &&
+    (mode === "merge" ||
+      (mode === "sync" && clearSyncedOnEmpty) ||
+      clearSyncedModelsOnEmpty ||
+      discoveredModels.length > 0);
+  const managedAliasSync = shouldSyncManagedAliases
+    ? {
+        storagePrefix: getProviderStoragePrefix(providerId),
+        displayPrefix: await getProviderDisplayPrefix(providerId),
+        storageKeys: getProviderStorageKeysRequestedFirst(providerId),
+        pruneMissing: mode === "sync",
+        useSyncedUnionForTargets: mode === "sync",
+      }
+    : undefined;
+
+  // Single atomic transaction: capture known ids BEFORE pruning legacy imported
+  // custom rows, prune imported rows (retaining manual rows), persist synced
+  // models, prune stale connection caches, default-hide genuinely new ids, and
+  // reconcile managed modelAliases in the same commit.
+  const persisted = persistManagedModelImportSync({
+    providerId,
+    connectionId,
+    canonicalId: resolveProviderId(providerId),
+    providerKeys: getProviderStorageKeys(providerId),
+    models: discoveredModels,
+    shouldPersistSynced,
+    shouldDefaultHide,
+    builtInIds: shouldDefaultHide ? builtInCatalogModelIds(providerId) : undefined,
+    allowedConnectionIds,
+    previousKnownIdsOverride: previousKnownModelIdsInput,
+    managedAliasSync,
+  });
+  const { previousModels, persistedModels, syncedAliases } = persisted;
+  const syncedAvailableModels: SyncedAvailableModel[] =
+    persisted.syncedAvailableModels ?? previousSyncedAvailableModels;
 
   // If this is the "antigravity" provider, dynamically regenerate and persist the mitmAlias mapping for "antigravity"
   if (providerId === "antigravity") {
@@ -406,22 +370,6 @@ export async function importManagedModels({
     }
 
     await setMitmAliasAll("antigravity", mappings);
-  }
-
-  let syncedAliases = 0;
-  if (usesManagedAvailableModels(providerId) && (mode === "merge" || discoveredModels.length > 0)) {
-    const aliasModelIds = mode === "sync" ? syncedAvailableModels : discoveredModels;
-    // #3782: eye-hidden models now survive in `syncedAvailableModels` (so they stay
-    // listed-but-hidden), but they must NOT be re-assigned a routable managed alias
-    // — otherwise auto-sync silently re-enables routing for a model the operator hid.
-    // Exclude `isHidden` ids from the alias assignment. `pruneMissing` (sync mode)
-    // then drops any stale alias an eye-hidden model previously held.
-    const aliasSync = await syncManagedAvailableModelAliases(
-      providerId,
-      aliasModelIds.map((model) => model.id).filter((id) => !getModelIsHidden(providerId, id)),
-      { pruneMissing: mode === "sync" }
-    );
-    syncedAliases = aliasSync.assignedAliases.length;
   }
 
   const importedChanges = summarizeImportedChanges(

@@ -109,9 +109,11 @@ test("openAIChunkToGeminiChunk: final chunk attaches usageMetadata + modelVersio
   assert.equal(out!.candidates[0].finishReason, "MAX_TOKENS");
   // Empty parts -> [{ text: "" }] so the SDK still sees a valid content shape.
   assert.deepEqual(out!.candidates[0].content.parts, [{ text: "" }]);
+  // completion_tokens (34) includes the 7 reasoning tokens; Gemini reports them
+  // separately, so candidatesTokenCount excludes them (12 + 27 + 7 = 46).
   assert.deepEqual(out!.usageMetadata, {
     promptTokenCount: 12,
-    candidatesTokenCount: 34,
+    candidatesTokenCount: 27,
     totalTokenCount: 46,
     thoughtsTokenCount: 7,
   });

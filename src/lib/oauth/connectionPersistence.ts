@@ -27,6 +27,10 @@ export function safeEqual(a: string | null | undefined, b: string | null | undef
   return timingSafeEqual(ba, bb);
 }
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 /**
  * #7737: does this existing Codex connection represent the SAME account as the
  * incoming login? Prefer workspaceId when either side has one (Team plans).
@@ -52,29 +56,84 @@ function isSameCodexAccount(
 }
 
 /**
+ * #26: does this existing Claude connection represent the SAME Anthropic identity as
+ * the incoming login? Email alone is not enough — one email can be authorized against
+ * several Anthropic organizations, and each must stay a distinct connection row.
+ * organizationUUID and accountUUID are two-sided disambiguators: a field only decides
+ * when at least one side carries it. When neither side carries either UUID, legacy
+ * email-only matching applies.
+ */
+function isSameClaudeAccount(
+  existingProviderData: Record<string, unknown> | null | undefined,
+  incomingProviderData: Record<string, unknown> | null | undefined
+): boolean {
+  const existingOrg = nonEmptyString(existingProviderData?.organizationUUID);
+  const incomingOrg = nonEmptyString(incomingProviderData?.organizationUUID);
+  if ((existingOrg || incomingOrg) && !safeEqual(existingOrg, incomingOrg)) {
+    return false;
+  }
+
+  const existingAccount = nonEmptyString(existingProviderData?.accountUUID);
+  const incomingAccount = nonEmptyString(incomingProviderData?.accountUUID);
+  if ((existingAccount || incomingAccount) && !safeEqual(existingAccount, incomingAccount)) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Find the existing OAuth connection (if any) that an incoming token payload
  * should be merged into, shared by every OAuth-completion call site
  * (persistOAuthConnection, and the exchange/poll/poll-callback branches in
  * `src/app/api/oauth/[provider]/[action]/route.ts`). Matches by explicit
  * connectionId first, then by same email + auth type — with Codex requiring
- * workspaceId/chatgptUserId agreement (#7737) to avoid silently overwriting
- * a different Codex account that merely shares an email.
+ * workspaceId/chatgptUserId agreement (#7737) and Claude requiring
+ * organizationUUID/accountUUID agreement when present (#26) to avoid silently
+ * overwriting a different account or organization that merely shares an email.
  */
+export class TargetConnectionNotFoundError extends Error {
+  readonly connectionId: string;
+  readonly provider: string;
+
+  constructor(connectionId: string, provider: string) {
+    super(`Target OAuth connection ${connectionId} not found for provider ${provider}`);
+    this.name = "TargetConnectionNotFoundError";
+    this.connectionId = connectionId;
+    this.provider = provider;
+  }
+}
+
 export function findExistingOAuthConnectionMatch(
   existing: Array<Record<string, any>>,
   provider: string,
   tokenData: Record<string, any>,
-  connectionId?: string
+  connectionId?: string,
+  options?: { strictConnectionId?: boolean }
 ): Record<string, any> | undefined {
+  if (connectionId) {
+    const byId = existing.find(
+      (c) =>
+        Boolean(c.id) &&
+        safeEqual(connectionId, c.id) &&
+        (!options?.strictConnectionId ||
+          (c.authType === "oauth" && (!c.provider || c.provider === provider)))
+    );
+    if (byId || options?.strictConnectionId) {
+      return byId;
+    }
+  }
+  // Email dedup only when the payload actually carries an email. Without this
+  // guard `safeEqual(undefined, undefined)` is true, so an email-less payload
+  // would false-match the first email-less connection of the provider.
+  if (!tokenData.email) return undefined;
   return existing.find((c) => {
-    if (c.id && safeEqual(connectionId, c.id)) return true;
-    // Email dedup only when the payload actually carries an email. Without this
-    // guard `safeEqual(undefined, undefined)` is true, so an email-less payload
-    // would false-match the first email-less connection of the provider.
-    if (!tokenData.email) return false;
     if (!safeEqual(c.email, tokenData.email) || c.authType !== "oauth") return false;
     if (provider === "codex") {
       return isSameCodexAccount(c.providerSpecificData, tokenData.providerSpecificData);
+    }
+    if (provider === "claude") {
+      return isSameClaudeAccount(c.providerSpecificData, tokenData.providerSpecificData);
     }
     return true;
   });
@@ -138,7 +197,8 @@ async function syncToCloudIfEnabled(): Promise<void> {
 export async function persistOAuthConnection(
   provider: string,
   tokenData: any,
-  connectionId?: string
+  connectionId?: string,
+  options?: { strictConnectionId?: boolean }
 ) {
   // Normalize: if name is missing, use email or displayName as fallback label.
   if (!tokenData.name && (tokenData.email || tokenData.displayName)) {
@@ -157,7 +217,13 @@ export async function persistOAuthConnection(
   // duplicate connection on every refresh (#8059).
   if (connectionId || tokenData.email) {
     const existing = await getProviderConnections({ provider });
-    const match = findExistingOAuthConnectionMatch(existing, provider, tokenData, connectionId);
+    const match = findExistingOAuthConnectionMatch(
+      existing,
+      provider,
+      tokenData,
+      connectionId,
+      options
+    );
     const matchId = typeof match?.id === "string" ? match.id : null;
     if (matchId) {
       connection = await updateProviderConnection(matchId, {
@@ -169,6 +235,9 @@ export async function persistOAuthConnection(
     }
   }
   if (!connection) {
+    if (options?.strictConnectionId && connectionId) {
+      throw new TargetConnectionNotFoundError(connectionId, provider);
+    }
     connection = await createProviderConnection(
       buildOAuthConnectionCreatePayload(provider, tokenData, expiresAt)
     );

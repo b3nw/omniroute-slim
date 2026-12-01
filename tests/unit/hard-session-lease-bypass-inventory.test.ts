@@ -21,6 +21,13 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/app/api/internal/codex-responses-ws/route.ts": 1,
     "src/app/api/search/providers/route.ts": 3,
     "src/app/api/v1/_shared/elevenLabsProxy.ts": 1,
+    // #39: typed decisions — /v1/systemone (#13987), native OpenAI /v1/decisions (#18838) and
+    // native Gemini /v1/decisions (#20079). Each is one scoped quota-preflight lookup inside
+    // the API key's connection scope (an empty scope fails closed before it); they post a
+    // typed decision, never chat (class B).
+    "src/app/api/v1/_shared/systemOneRoute.ts": 1,
+    "src/app/api/v1/_shared/decisionsRoute.ts": 1,
+    "src/app/api/v1/_shared/geminiDecisionsRoute.ts": 1,
     "src/app/api/v1/audio/speech/route.ts": 1,
     "src/app/api/v1/_shared/videoModelResolution.ts": 1,
     "src/app/api/v1/audio/transcriptions/route.ts": 2,
@@ -71,6 +78,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/lib/services/quotaAutoPing.ts": 1,
   },
   connection: {
+    // #15201: best-effort DB reload of winning reauth credentials when superseded (class C).
+    "open-sse/executors/base/refreshGuard.ts": 1,
     "open-sse/handlers/autoComboCandidates.ts": 1,
     "open-sse/handlers/chatCore.ts": 2,
     "open-sse/handlers/cursorCliProxy.ts": 1,
@@ -84,13 +93,19 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "open-sse/services/combo.ts": 1,
     "open-sse/services/combo/providerWildcard.ts": 1,
     "open-sse/services/tokenRefresh.ts": 1,
+    // #15201: CAS guard reread helper (class C).
+    "open-sse/services/tokenRefresh/casGuard.ts": 1,
     "src/lib/providers/volcPlanAutoSyncBackfill.ts": 1,
     "src/lib/providers/volcenginePlanBinding.ts": 1,
     "src/app/api/cloud/auth/route.ts": 1,
     "src/app/api/cloud/credentials/update/route.ts": 1,
     "src/app/api/models/route.ts": 1,
     "src/app/api/monitoring/health/route.ts": 1,
-    "src/app/api/oauth/[provider]/[action]/route.ts": 4,
+    "src/app/api/oauth/[provider]/[action]/route.ts": 5,
+    // #15201: the ChatGPT sign-in session route reads the target connection row twice
+    // (existing-registration check on start, and again on completion) behind management
+    // auth — state reads, never connection selection or dispatch (class C).
+    "src/app/api/oauth/chatgpt/session/route.ts": 2,
     "src/app/api/oauth/kiro/api-key/route.ts": 1,
     "src/app/api/oauth/kiro/auto-import/route.ts": 2,
     "src/app/api/oauth/kiro/import/route.ts": 1,
@@ -98,6 +113,8 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/app/api/provider-nodes/[id]/route.ts": 1,
     "src/app/api/providers/[id]/chatgpt-web-codex-doctor/route.ts": 1,
     "src/app/api/providers/[id]/refresh-token/route.ts": 1,
+    // #15201: CAS reread + superseded check on manual refresh (class C).
+    "src/app/api/providers/[id]/refresh/route.ts": 2,
     "src/app/api/providers/bulk/route.ts": 1,
     "src/app/api/providers/client/route.ts": 1,
     "src/app/api/providers/free-onboarding/route.ts": 2,
@@ -115,8 +132,14 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/app/api/translator/send/route.ts": 1,
     "src/app/api/translator/translate/route.ts": 1,
     "src/app/api/usage/call-logs/route.ts": 1,
+    // #15201: connection-local usage summary looks the row up by id behind management
+    // auth to bound the result to a real ChatGPT connection — a state read (class C).
+    "src/app/api/usage/local-summary/route.ts": 1,
     "src/app/api/usage/quota/route.ts": 1,
     "src/app/api/usage/utilization/route.ts": 1,
+    // #39 (#20079): the Gemini Decisions route reads project metadata so a project-scoped
+    // 429 skips sibling keys; a read-only lookup, not a dispatch selection (class C).
+    "src/app/api/v1/_shared/geminiDecisionsRoute.ts": 1,
     "src/app/api/v1beta/models/route.ts": 1,
     "src/instrumentation-node.ts": 1,
     "src/lib/cloudSync.ts": 1,
@@ -132,10 +155,14 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/lib/monitoring/providerHealthAutopilot.ts": 1,
     "src/lib/monitoring/providerHealthMatrix.ts": 1,
     "src/lib/oauth/connectionPersistence.ts": 1,
+    // Class C non-dispatch check: validates connectionId provider ownership during remote auth link creation.
+    "src/lib/oauth/remoteLinkService.ts": 1,
     "src/lib/oauth/services/persistCursorConnection.ts": 1,
     "src/lib/oauth/utils/agyAuthImport.ts": 1,
     "src/lib/oauth/utils/claudeAuthImport.ts": 1,
     "src/lib/oauth/utils/codexAuthImport.ts": 1,
+    // #15201: CAS reread during ChatGPT model discovery (class C).
+    "src/lib/providerModels/chatgptDiscovery.ts": 1,
     "src/lib/providerModels/managedModelImport.ts": 1,
     "src/lib/providers/codexConnectionDefaults.ts": 1,
     // Volcano Ark plan connect flow (commit d732cf615): both are connection *persistence*
@@ -149,8 +176,9 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/lib/proxyEgress.ts": 1,
     "src/lib/quota/connectionRecovery.ts": 2,
     "src/lib/sync/bundle.ts": 1,
-    // #11495: verify-only sweep queries oauth + cookie connections
-    "src/lib/tokenHealthCheck.ts": 2,
+    // #11495: verify-only sweep queries oauth + cookie connections;
+    // #15201: +3 Class C CAS/superseded reads on background refresh.
+    "src/lib/tokenHealthCheck.ts": 5,
     "src/lib/tokenHealthCheckCopilot.ts": 1,
     "src/lib/usage/callLogs.ts": 1,
     "src/lib/usage/codexResetCredits.ts": 1,
@@ -162,7 +190,9 @@ const EXPECTED: Record<InventoryKind, Record<string, number>> = {
     "src/shared/services/codexCatalogRevalidation.ts": 2,
     "src/shared/services/modelSyncScheduler.ts": 1,
     "src/sse/handlers/chatHelpers.ts": 1,
-    "src/sse/services/auth.ts": 4,
+    // 5th getProviderConnectionById call site: fresh read-before-write merge for
+    // Antigravity Claude 5.5 entitlement denial persistence (non-dispatch).
+    "src/sse/services/auth.ts": 5,
   },
 };
 

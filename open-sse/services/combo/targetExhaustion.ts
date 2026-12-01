@@ -25,6 +25,7 @@ import {
   isAlibabaModelStudioProvider,
 } from "../alibabaFreeTier.ts";
 import { RateLimitReason } from "../../config/constants.ts";
+import { getRegistryEntry } from "../../config/providerRegistry.ts";
 import { isProviderCircuitOpenResult, isRequestScopedUpstreamFailure } from "./comboPredicates.ts";
 import { isCloudflareFingerprintRejection } from "../errorClassifier.ts";
 // #10334 — agentrouter-exclusive predicate shared with the persistence layer
@@ -143,6 +144,11 @@ export function applyComboTargetExhaustion(
   // rate-limited sibling account, which is the intended, safer outcome.
   if (isAgentrouterConnectionQuotaScope(provider, opts.fallbackResult)) {
     markAgentrouterConnectionQuotaExhaustion(target, { sets, log, tag });
+    return true;
+  }
+
+  // Registry-declared exhaustion scope ("connection" | "provider") for rate-limited 429s.
+  if (applyRegistryExhaustionScope(target, opts)) {
     return true;
   }
 
@@ -344,6 +350,71 @@ function markAgentrouterConnectionQuotaExhaustion(
     log.info(
       tag,
       `Provider ${provider} account quota exhausted (rule scope=connection, no connectionId) — marking for skip on remaining targets (#10334)`
+    );
+  }
+}
+
+/**
+ * Registry-declared exhaustion scope. A rate-limited 429 (not a token-limit breach and not a
+ * request-scoped rejection such as a single oversized payload) exhausts either:
+ *   - "connection": only the failing connection — sibling connections on the same provider stay
+ *     eligible;
+ *   - "provider": every remaining same-provider target, regardless of the per-model-quota guard
+ *     in isProviderQuotaExhausted.
+ * Request-scoped 429s fall through to the default classification so one bad request never
+ * poisons a connection or provider for the rest of the combo.
+ * @returns true when the declared scope was applied.
+ */
+function applyRegistryExhaustionScope(
+  target: ResolvedComboTarget,
+  opts: ApplyComboTargetExhaustionOptions
+): boolean {
+  const provider = target.provider;
+  if (
+    opts.result.status !== 429 ||
+    opts.isTokenLimitBreach ||
+    !provider ||
+    provider === "unknown" ||
+    opts.requestScopedFailure ||
+    isRequestScopedUpstreamFailure(opts.structuredError)
+  ) {
+    return false;
+  }
+  const scope = getRegistryEntry(provider)?.exhaustionScope;
+  if (scope === "connection") {
+    markConnectionQuotaExhaustion(target, opts);
+    return true;
+  }
+  if (scope === "provider") {
+    markProviderQuotaExhaustion(provider, opts);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Connection-scoped quota exhaustion for providers whose registry entry declares
+ * `exhaustionScope: "connection"`. Same connectionId-present/absent split as
+ * markAuthLevelExhaustion.
+ */
+function markConnectionQuotaExhaustion(
+  target: ResolvedComboTarget,
+  opts: Pick<ApplyComboTargetExhaustionOptions, "sets" | "log" | "tag">
+): void {
+  const { sets, log, tag } = opts;
+  const provider = target.provider;
+  const connId = target.connectionId ?? undefined;
+  if (connId) {
+    sets.exhaustedConnections.add(`${provider}:${connId}`);
+    log.info(
+      tag,
+      `Provider ${provider} connection ${connId} quota exhausted (exhaustion scope=connection) — marking for skip on remaining targets`
+    );
+  } else {
+    sets.exhaustedProviders.add(provider as string);
+    log.info(
+      tag,
+      `Provider ${provider} quota exhausted (exhaustion scope=connection, no connectionId) — marking for skip on remaining targets`
     );
   }
 }

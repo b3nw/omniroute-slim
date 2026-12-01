@@ -24,7 +24,7 @@ import * as rot from "./rotationConfig.ts";
 import {
   getPassthroughProviders,
   getProviderCategory,
-  isLocalProvider,
+  getRegistryEntry,
 } from "../config/providerRegistry.ts";
 import {
   DEFAULT_RESILIENCE_SETTINGS,
@@ -59,11 +59,11 @@ import {
 } from "./antigravityQuotaFamily.ts";
 import { persistAntigravityFamilyCooldownIfQuota } from "./antigravityFamilyCooldown.ts";
 import {
-  classifyGeminiQuotaMetricFromText,
-  isRpdExhausted,
-  isRpmExhausted,
-  isTpmExhausted,
+  checkGeminiPreDispatchLimit,
+  resolveCanonicalModelKey,
+  type GeminiEffectiveLimitOptions,
 } from "./geminiRateLimitTracker.ts";
+import { resolveGemini429Fallback } from "./geminiQuotaSelfHeal.ts";
 import { setConnectionRateLimitUntil } from "@/lib/db/providers";
 import {
   parseRetryHintFromJsonBody,
@@ -91,6 +91,12 @@ import { evictLockoutOverflow } from "./accountFallback/lockoutEviction.ts";
 export { MODEL_LOCKOUT_EVICTION_CAP } from "./accountFallback/lockoutEviction.ts";
 import { capScaledCooldownMs } from "./accountFallback/cooldownCap.ts";
 import { resolveApiKeyForbiddenFallback } from "./accountFallback/nonRetryableUpstream.ts";
+import {
+  applyProviderMatchToRetryable,
+  buildRuleScopedFallback,
+  filterNonRetryableCloudflareDefault,
+  resolveProviderRuleCooldown,
+} from "./accountFallback/providerRuleResolution.ts";
 import * as exactModelLock from "./accountFallback/exactModelLock.ts";
 import {
   ANTIGRAVITY_CLAUDE_55_ENTITLEMENT_COOLDOWN_MS,
@@ -532,10 +538,6 @@ export function isOAuthInvalidToken(errorText: string): boolean {
 
 // ─── Resilience Profile Helper ──────────────────────────────────────────────
 
-function asRecord(value: unknown): JsonRecord {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
-}
-
 function isCompatibleProvider(provider: string | null | undefined): boolean {
   return (
     typeof provider === "string" &&
@@ -749,16 +751,13 @@ export async function recordCoreOwnedAntigravityQuotaState({
   return { cooldownMs: lockout.cooldownMs, failureCount: lockout.failureCount };
 }
 
-/**
- * Model id used in lock keys. Antigravity/agy Claude 5.5 aliases (bare, dotted,
- * `-thinking`, prefixed) collapse to the tier they dispatch as, so a lock recorded under
- * `claude-opus-5-5` and one queried as `claude-opus-5-5-medium` (or vice versa) match.
- */
+/** Lock-key model: agy Claude 5.5 -> tier; Ollama drops `:latest`; gemini -> rate-limit key. */
 function getCanonicalLockModel(provider: string, model: string): string {
-  const canonicalProvider = getCanonicalLockProvider(provider);
-  return canonicalProvider === "antigravity" || canonicalProvider === "agy"
-    ? toClaude55LockModelId(model)
-    : model;
+  const canonical = getCanonicalLockProvider(provider);
+  if (canonical === "ollama-local" || canonical === "ollama")
+    return model.length > 7 && model.endsWith(":latest") ? model.slice(0, -7) : model;
+  if (canonical === "gemini") return resolveCanonicalModelKey(model) || model;
+  return canonical === "antigravity" || canonical === "agy" ? toClaude55LockModelId(model) : model;
 }
 
 function getModelLockKey(
@@ -1070,6 +1069,11 @@ export function hasPerModelQuota(
   }
   if (!provider) return false;
   const canonicalId = resolveProviderId(provider);
+  // An explicit registry declaration overrides the provider-family heuristics below.
+  const entry = getRegistryEntry(canonicalId);
+  if (entry && typeof entry.hasPerModelQuota === "boolean") {
+    return entry.hasPerModelQuota;
+  }
   if (getCanonicalLockProvider(canonicalId) === "antigravity") return true;
   if (getCanonicalLockProvider(canonicalId) === "codex") return true;
   if (canonicalId === "gemini" || canonicalId === "github") return true;
@@ -1731,7 +1735,8 @@ export function classifyError(
       context.headers ?? null,
       context.body
     );
-    if (match) return match.reason;
+    // Ignore status-inferred catch-all defaults so text classification below stays more specific.
+    if (match && !match.reasonFromStatus) return match.reason;
   }
 
   // Text classification takes priority (more specific)
@@ -1833,7 +1838,10 @@ export function checkFallbackError(
   headers: Headers | Record<string, string> | null = null,
   profileOverride: ProviderProfile | null = null,
   structuredError?: { code?: string | null; type?: string | null } | null,
-  rotation?: { account?: unknown } | null
+  rotation?: { account?: unknown } | null,
+  connectionId: string | null = null,
+  upstreamDetails?: unknown,
+  geminiLimitOptions?: GeminiEffectiveLimitOptions | null
 ): {
   shouldFallback: boolean;
   cooldownMs: number;
@@ -1967,6 +1975,17 @@ export function checkFallbackError(
     return profile?.useUpstreamRetryHints ? detectRetryHint() : null;
   }
 
+  function resolveProviderMatch() {
+    if (!provider) return null;
+    const match = getProviderErrorRuleMatch(
+      provider,
+      status,
+      headers,
+      resolveRuleMatchBody(provider, structuredError ?? null, errorStr)
+    );
+    return filterNonRetryableCloudflareDefault(status, errorStr, match);
+  }
+
   function getScaledBaseCooldown(reason: RateLimitReasonValue, level = backoffLevel) {
     void reason;
     const baseCooldownMs =
@@ -2098,23 +2117,17 @@ export function checkFallbackError(
     //     per-minute limit — never contributes to the counter, so it can read
     //     0 at the exact moment it needs to report exhaustion.
     //  2. Local per-model counters, when the text names no metric.
-    if (provider === "gemini" && status === HTTP_STATUS.RATE_LIMITED && _model) {
-      const metricClass = classifyGeminiQuotaMetricFromText(errorStr);
-      if (metricClass === "rpd") {
-        return buildRetryableFallback(RateLimitReason.QUOTA_EXHAUSTED);
-      }
-      if (metricClass === "rpm" || metricClass === "tpm") {
-        return buildRetryableFallback(RateLimitReason.RATE_LIMIT_EXCEEDED);
-      }
-      if (isRpdExhausted(_model)) {
-        return buildRetryableFallback(RateLimitReason.QUOTA_EXHAUSTED);
-      }
-      if (isRpmExhausted(_model)) {
-        return buildRetryableFallback(RateLimitReason.RATE_LIMIT_EXCEEDED);
-      }
-      if (isTpmExhausted(_model)) {
-        return buildRetryableFallback(RateLimitReason.RATE_LIMIT_EXCEEDED);
-      }
+    if (provider === "gemini" && status === HTTP_STATUS.RATE_LIMITED) {
+      const geminiDecision = resolveGemini429Fallback({
+        errorStr,
+        upstreamDetails,
+        model: _model,
+        connectionId,
+        limitOptions: geminiLimitOptions,
+        buildRetryableFallback,
+        checkLocalLimit: checkGeminiPreDispatchLimit,
+      });
+      if (geminiDecision) return geminiDecision;
     }
 
     // T10 (sub2api #1169) + #8247: credits/quota exhausted; *-compatible-* nicknames stay model-scoped.
@@ -2203,27 +2216,13 @@ export function checkFallbackError(
     // the generic short auth cooldown. Gated on honorsRuleLockScope — for any
     // other provider this block is a no-op and the early-return stays identical.
     if (status === HTTP_STATUS.FORBIDDEN && provider && honorsRuleLockScope(provider)) {
-      const forbiddenMatch = getProviderErrorRuleMatch(
-        provider,
-        status,
-        headers,
-        resolveRuleMatchBody(provider, structuredError ?? null, errorStr)
-      );
+      const forbiddenMatch = resolveProviderMatch();
       if (forbiddenMatch) {
-        const scaled = getScaledBaseCooldown(
-          forbiddenMatch.reason as RateLimitReasonValue,
-          backoffLevel
+        return buildRuleScopedFallback(
+          forbiddenMatch,
+          getScaledBaseCooldown(forbiddenMatch.reason as RateLimitReasonValue, backoffLevel),
+          getUpstreamRetryHint
         );
-        const ruleCooldownMs = forbiddenMatch.cooldownMs;
-        return {
-          shouldFallback: true,
-          cooldownMs: ruleCooldownMs ?? scaled.cooldownMs,
-          baseCooldownMs: ruleCooldownMs ?? scaled.baseCooldownMs,
-          configuredCooldownMs: ruleCooldownMs,
-          newBackoffLevel: ruleCooldownMs !== undefined ? 0 : scaled.newBackoffLevel,
-          reason: forbiddenMatch.reason,
-          ruleScope: forbiddenMatch.scope,
-        };
       }
     }
 
@@ -2248,75 +2247,54 @@ export function checkFallbackError(
       ? matchErrorRuleByStatus(status)
       : findMatchingErrorRule(status, errorStr);
   if (configuredRule) {
-    if (configuredRule.backoff) {
-      // Provider-specific rules in `providerRuleRegistry` are MORE SPECIFIC
-      // than the configured (global) rule, so we check them first. If a
-      // provider rule matches, it overrides the configured rule's reason
-      // (e.g. Opencode's `x-ratelimit-remaining-requests: 0` overrides
-      // 429 → RATE_LIMIT_EXCEEDED). We do NOT call the full `classifyError`
-      // here because its global status fallback would otherwise override
-      // specific configured reasons (e.g. 503 → SERVER_ERROR would be
-      // shadowed by 503 → MODEL_CAPACITY).
-      const providerMatch = provider
-        ? getProviderErrorRuleMatch(
-            provider,
-            status,
-            headers,
-            resolveRuleMatchBody(provider, structuredError ?? null, errorStr)
-          )
-        : null;
-      const reason = providerMatch
-        ? providerMatch.reason
-        : (configuredRule.reason ?? RateLimitReason.UNKNOWN);
-      // Fix C: thread `providerMatch.cooldownMs` through so a configured rule
-      // like the "Monthly usage limit reached. Resets in N days." matcher can
-      // declare an explicit cooldown (e.g. 13 days) and have it win over the
-      // scaled backoff default returned by `buildRetryableFallback`. Without
-      // this, the rule's reason is used but its cooldownMs is silently
-      // dropped — which is exactly the user-visible bug where a 13-day
-      // upstream quota reset was being treated as ~60s.
-      const providerCooldownMs =
-        providerMatch?.cooldownMs !== undefined && providerMatch.cooldownMs > 0
-          ? providerMatch.cooldownMs
-          : undefined;
-      const ruleScope =
-        providerMatch && honorsRuleLockScope(provider) ? providerMatch.scope : undefined;
-      const fallback = buildRetryableFallback(reason);
-      if (providerCooldownMs !== undefined) {
-        return {
-          ...fallback,
-          cooldownMs: providerCooldownMs,
-          baseCooldownMs: providerCooldownMs,
-          configuredCooldownMs: providerCooldownMs,
-          ruleScope,
-        };
-      }
-      return { ...fallback, ruleScope };
-    }
-    // #6842: non-backoff configured rules (e.g. status_402) previously never
-    // consulted providerRuleRegistry, so a provider-specific rule (like
-    // OpenRouter's credit-exhausted 402 lock) could never override the
-    // generic zero-cooldown default. Mirror the backoff branch above so
-    // provider rules win on cooldown/reason regardless of `backoff`.
-    const providerMatch = provider
-      ? getProviderErrorRuleMatch(
-          provider,
-          status,
-          headers,
-          resolveRuleMatchBody(provider, structuredError ?? null, errorStr)
-        )
-      : null;
-    const cooldownMs = providerMatch?.cooldownMs ?? configuredRule.cooldownMs ?? 0;
+    // Provider-specific rules in `providerRuleRegistry` are MORE SPECIFIC
+    // than the configured (global) rule, so we check them first in both
+    // backoff and non-backoff (#6842) branches.
+    const providerMatch = resolveProviderMatch();
     const ruleScope =
       providerMatch && honorsRuleLockScope(provider) ? providerMatch.scope : undefined;
+    if (configuredRule.backoff) {
+      const reason = (
+        providerMatch ? providerMatch.reason : (configuredRule.reason ?? RateLimitReason.UNKNOWN)
+      ) as RateLimitReasonValue;
+      return applyProviderMatchToRetryable(
+        buildRetryableFallback(reason),
+        providerMatch,
+        ruleScope,
+        getUpstreamRetryHint
+      );
+    }
+    const resolved = resolveProviderRuleCooldown(providerMatch, getUpstreamRetryHint);
+    const cooldownMs = resolved.cooldownMs ?? configuredRule.cooldownMs ?? 0;
     return {
       shouldFallback: true,
       cooldownMs,
       baseCooldownMs: cooldownMs,
       configuredCooldownMs: cooldownMs,
+      ...(providerMatch
+        ? {
+            newBackoffLevel: 0,
+            usedUpstreamRetryHint: resolved.usedUpstreamRetryHint,
+            ...(resolved.retryHintSource ? { retryHintSource: resolved.retryHintSource } : {}),
+          }
+        : {}),
       reason: providerMatch?.reason ?? configuredRule.reason ?? RateLimitReason.UNKNOWN,
       ruleScope,
     };
+  }
+
+  // Unlisted 5xx (e.g. 529, 520-524, 505) still honors operator rules and catch-all defaults.
+  if (status >= 500) {
+    const providerMatch = resolveProviderMatch();
+    if (providerMatch) {
+      const ruleScope = honorsRuleLockScope(provider) ? providerMatch.scope : undefined;
+      return applyProviderMatchToRetryable(
+        buildRetryableFallback(providerMatch.reason as RateLimitReasonValue),
+        providerMatch,
+        ruleScope,
+        getUpstreamRetryHint
+      );
+    }
   }
 
   if (status === HTTP_STATUS.NOT_ACCEPTABLE || retryableStatuses.has(status)) {
@@ -2589,7 +2567,7 @@ export { isAccountSemaphoreFull } from "./accountSemaphore.ts";
  */
 export function getAccountHealth(
   account: AccountState | null | undefined,
-  model?: unknown
+  _model?: unknown
 ): number {
   if (!account) return 0;
   let score = 100;

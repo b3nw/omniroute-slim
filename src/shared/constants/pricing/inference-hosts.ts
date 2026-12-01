@@ -3,6 +3,12 @@
  * Pure data; merged by default-pricing.ts via spread (god-file decomposition; semantic split).
  */
 export const DEFAULT_PRICING_INFERENCE = {
+  // TypeSafe System One (Jev, #14498): input-only pricing for /v1/systemone decisions.
+  typesafe: {
+    "jev-latest": { input: 0.042, output: 0, cached: 0.042, reasoning: 0 },
+    "jev-preview": { input: 0.042, output: 0, cached: 0.042, reasoning: 0 },
+    "jev-1.13.0": { input: 0.042, output: 0, cached: 0.042, reasoning: 0 },
+  },
   agentrouter: {
     auto: { input: 2.0, output: 8.0 },
   },
@@ -372,30 +378,6 @@ export const DEFAULT_PRICING_INFERENCE = {
     "nvidia/gpt-oss-120b": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
     "openai/gpt-oss-120b": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
     "gpt-oss-120b": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
-    "moonshotai/kimi-k2.5": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
-    "z-ai/glm4.7": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
-    "deepseek-ai/deepseek-v3.2": {
-      input: 0,
-      output: 0,
-      cached: 0,
-      reasoning: 0,
-      cache_creation: 0,
-    },
-    "nvidia/llama-3.3-70b-instruct": {
-      input: 0,
-      output: 0,
-      cached: 0,
-      reasoning: 0,
-      cache_creation: 0,
-    },
-    "meta/llama-4-maverick-17b-128e-instruct": {
-      input: 0,
-      output: 0,
-      cached: 0,
-      reasoning: 0,
-      cache_creation: 0,
-    },
-    "deepseek/deepseek-r1": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
   },
   nebius: {
     "openai/gpt-oss-120b": { input: 0, output: 0, cached: 0, reasoning: 0, cache_creation: 0 },
@@ -449,6 +431,17 @@ export const DEFAULT_PRICING_INFERENCE = {
       cached: 0,
       reasoning: 0,
       cache_creation: 0,
+    },
+  },
+  // OpenCode Go per-1M rates from https://opencode.ai/docs/go/ (2026-10-23). The models.dev
+  // sync layer overrides these when it carries the same id.
+  "opencode-go": {
+    "kimi-k3.1-pro": {
+      input: 2.0,
+      output: 10.0,
+      cached: 0.2,
+      reasoning: 10.0,
+      cache_creation: 2.0,
     },
   },
   hyperbolic: {

@@ -59,6 +59,8 @@ export type CallLogArtifact = {
     comboName: string | null;
     comboStepId: string | null;
     comboExecutionKey: string | null;
+    /** Shared by every attempt of one client request (combo failover grouping). */
+    correlationId?: string | null;
   };
   requestBody: unknown;
   responseBody: unknown;

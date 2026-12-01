@@ -1,6 +1,7 @@
 "use client";
 
 import { Input } from "@/shared/components";
+import { isInferxProviderTarget } from "@/shared/utils/inferxConnection";
 import { providerText, type ProviderMessageTranslator } from "../../providerPageHelpers";
 
 import {
@@ -20,6 +21,8 @@ type QuotaScrapingFieldsProps = {
   onChange: (patch: Partial<QuotaScrapingFieldValues>) => void;
   t: ProviderMessageTranslator;
   editMode?: boolean;
+  /** Connection base URL — lets OpenAI-compatible nodes pointed at inferx.net get the InferX fields. */
+  baseUrl?: string;
 };
 
 export default function QuotaScrapingFields({
@@ -28,6 +31,7 @@ export default function QuotaScrapingFields({
   onChange,
   t,
   editMode = false,
+  baseUrl,
 }: QuotaScrapingFieldsProps) {
   if (provider === "opencode-go") {
     return (
@@ -178,6 +182,45 @@ export default function QuotaScrapingFields({
             t,
             "qwenCloudSecTokenHint",
             "Optional — resolved automatically from the dashboard. Set it only if quota sync reports a permission error."
+          )}
+          autoComplete="off"
+          spellCheck={false}
+          autoCapitalize="off"
+        />
+      </div>
+    );
+  }
+
+  if (isInferxProviderTarget(provider, baseUrl)) {
+    return (
+      <div className="flex flex-col gap-3 rounded-lg border border-border/50 bg-surface/20 p-4">
+        <Input
+          label={providerText(t, "inferxTenantIdLabel", "InferX tenant ID")}
+          name="inferxTenantId"
+          value={values.inferxTenantId}
+          onChange={(e) => onChange({ inferxTenantId: e.target.value })}
+          placeholder="tenant-..."
+          hint={providerText(
+            t,
+            "inferxTenantIdHint",
+            "Required for credit balance monitoring. Found in your InferX dashboard URL or settings."
+          )}
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <Input
+          label={providerText(t, "inferxSessionCookieLabel", "InferX session cookie")}
+          name="inferxSessionCookie"
+          type="password"
+          value={values.inferxSessionCookie}
+          onChange={(e) => onChange({ inferxSessionCookie: e.target.value })}
+          placeholder="session=..."
+          hint={providerText(
+            t,
+            "inferxSessionCookieHint",
+            editMode
+              ? "Leave blank to keep the stored cookie. Paste the session cookie from model.inferx.net to replace it."
+              : "Required for credit balance monitoring. Copy the session cookie from model.inferx.net."
           )}
           autoComplete="off"
           spellCheck={false}

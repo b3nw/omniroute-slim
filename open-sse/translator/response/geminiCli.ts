@@ -418,7 +418,12 @@ export function reassembleGeminiCliChunks(
   let reasoningContent = "";
   const aggregatedToolCalls = new Map<
     number,
-    { id: string; type: string; function: { name: string; arguments: string } }
+    {
+      id: string;
+      type: string;
+      function: { name: string; arguments: string };
+      thought_signature?: string;
+    }
   >();
   let lastUsage: Record<string, unknown> | undefined = undefined;
   let chunkFinishReason: string | null = null;
@@ -460,6 +465,11 @@ export function reassembleGeminiCliChunks(
         const current = aggregatedToolCalls.get(index)!;
         if (tcObj.id) {
           current.id = tcObj.id as string;
+        }
+        // Keep the Gemini thought signature so a non-streaming client can echo it.
+        const signature = tcObj.thought_signature ?? tcObj.thoughtSignature;
+        if (typeof signature === "string" && signature) {
+          current.thought_signature = signature;
         }
 
         const fn = (tcObj.function || {}) as Record<string, unknown>;

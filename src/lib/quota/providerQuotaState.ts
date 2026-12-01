@@ -188,6 +188,93 @@ export function recordProviderQuotaUsage(
   }
 }
 
+export interface GeminiDailyLockoutMarker {
+  connectionId: string;
+  /** Canonical Gemini rate-limit model key. */
+  modelKey: string;
+  windowReset: number;
+}
+
+// Dedicated marker rows for CONFIRMED upstream daily 429s (Issue #53). Kept outside the
+// `gemini:` counter prefix so a counter that merely reached its local RPD cap is never
+// mistaken for upstream exhaustion, and so counter folding/seeding never touches them.
+const GEMINI_DAILY_LOCKOUT_PREFIX = "gemini-daily-429:";
+const GEMINI_DAILY_LOCKOUT_UPPER = "gemini-daily-429;";
+
+/**
+ * Record a confirmed upstream daily 429 for `(connectionId, canonical modelKey)` until
+ * `resetMs` (never shortens an active marker). Independent of any local RPD cap, so
+ * opted-out / paid keys survive restarts too. Best-effort: never throws.
+ */
+export function markGeminiDailyQuotaExhausted(
+  connectionId: string,
+  modelKey: string,
+  resetMs: number,
+  nowMs: number = Date.now()
+): void {
+  if (!connectionId || !modelKey || !(resetMs > nowMs)) return;
+  try {
+    getDbInstance()
+      .prepare(
+        `INSERT INTO provider_quota_state
+         (connection_id, model, tokens_used, token_limit, window_start, window_reset, updated_at)
+         VALUES (?, ?, 1, 1, ?, ?, ?)
+         ON CONFLICT(connection_id, model) DO UPDATE SET
+           window_start = CASE WHEN window_reset > excluded.window_start
+             THEN window_start ELSE excluded.window_start END,
+           window_reset = MAX(window_reset, excluded.window_reset),
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        connectionId,
+        `${GEMINI_DAILY_LOCKOUT_PREFIX}${modelKey}`,
+        nowMs,
+        resetMs,
+        new Date(nowMs).toISOString()
+      );
+  } catch (err) {
+    log.warn(
+      { err: (err as Error)?.message, connectionId, modelKey },
+      "markGeminiDailyQuotaExhausted failed — best-effort"
+    );
+  }
+}
+
+/**
+ * Still-active confirmed upstream daily 429 markers for `connectionIds`, written by
+ * `markGeminiDailyQuotaExhausted`. Read-only; fail-open (returns []).
+ */
+export function listGeminiDailyQuotaLockouts(
+  connectionIds: ReadonlyArray<string>,
+  nowMs: number = Date.now()
+): GeminiDailyLockoutMarker[] {
+  const ids = connectionIds.filter((id) => typeof id === "string" && id.length > 0);
+  if (ids.length === 0) return [];
+  try {
+    const rows = getDbInstance()
+      .prepare(
+        `SELECT connection_id, model, window_reset FROM provider_quota_state
+         WHERE connection_id IN (${ids.map(() => "?").join(", ")})
+           AND model >= ? AND model < ? AND window_reset > ?`
+      )
+      .all(...ids, GEMINI_DAILY_LOCKOUT_PREFIX, GEMINI_DAILY_LOCKOUT_UPPER, nowMs) as RowLike[];
+    const out: GeminiDailyLockoutMarker[] = [];
+    for (const row of rows) {
+      const modelKey = String(row.model ?? "").slice(GEMINI_DAILY_LOCKOUT_PREFIX.length);
+      if (!modelKey || !row.connection_id) continue;
+      out.push({
+        connectionId: row.connection_id,
+        modelKey,
+        windowReset: Number(row.window_reset),
+      });
+    }
+    return out;
+  } catch (err) {
+    log.warn({ err: (err as Error)?.message }, "listGeminiDailyQuotaLockouts failed — fail-open");
+    return [];
+  }
+}
+
 /** Delete all quota state for a connection (used on connection removal). */
 export function clearProviderQuota(connectionId: string): void {
   if (!connectionId) return;

@@ -82,3 +82,31 @@ export async function casGuardShouldSkipPersist(log?: RefreshLogger): Promise<bo
   casGuardStats.persisted++;
   return false;
 }
+
+export async function isCasGuardSuperseded(): Promise<boolean> {
+  const guard = getActiveCasGuard();
+  if (!guard || !guard.expectedRefreshToken) return false;
+  try {
+    const current = await guard.reread();
+    return wasRefreshTokenRotated(guard.expectedRefreshToken, current);
+  } catch {
+    return false;
+  }
+}
+
+export function createConnectionCasGuard(
+  connectionId: unknown,
+  expectedRefreshToken: unknown
+): CasGuard | null {
+  const trimmedId = typeof connectionId === "string" ? connectionId.trim() : "";
+  const token = typeof expectedRefreshToken === "string" ? expectedRefreshToken : "";
+  if (!trimmedId || !token) return null;
+  return {
+    expectedRefreshToken: token,
+    reread: async () => {
+      const { getProviderConnectionById } = await import("@/lib/db/providers");
+      const latest = await getProviderConnectionById(trimmedId);
+      return typeof latest?.refreshToken === "string" ? latest.refreshToken : null;
+    },
+  };
+}

@@ -1,4 +1,5 @@
 import { FORMATS } from "../translator/formats.ts";
+import { cacheCreationFields } from "../utils/cacheWriteUsage.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
@@ -137,27 +138,32 @@ function findBestMessageText(output: unknown[]): {
  *
  * @param toolNameMap - Optional Map<prefixedName, originalName> for Claude OAuth tool name stripping
  * @param toolSchemas - Optional Map<toolName, parametersSchema> for schema-aware optional-arg cleanup
+ * @param signatureNamespace - Connection namespace for cached Gemini thought signatures; must
+ *   match the namespace the request translator looks them up with on the next turn
  */
 export function translateNonStreamingResponse(
   responseBody: JsonRecord,
   targetFormat: string,
   sourceFormat: string,
   toolNameMap?: Map<string, string> | null,
-  toolSchemas?: Map<string, JsonRecord> | null
+  toolSchemas?: Map<string, JsonRecord> | null,
+  signatureNamespace?: string | null
 ): JsonRecord;
 export function translateNonStreamingResponse(
   responseBody: unknown,
   targetFormat: string,
   sourceFormat: string,
   toolNameMap?: Map<string, string> | null,
-  toolSchemas?: Map<string, JsonRecord> | null
+  toolSchemas?: Map<string, JsonRecord> | null,
+  signatureNamespace?: string | null
 ): unknown;
 export function translateNonStreamingResponse(
   responseBody: unknown,
   targetFormat: string,
   sourceFormat: string,
   toolNameMap?: Map<string, string> | null,
-  toolSchemas?: Map<string, JsonRecord> | null
+  toolSchemas?: Map<string, JsonRecord> | null,
+  signatureNamespace?: string | null
 ): unknown {
   // If already in source format, return as-is
   if (targetFormat === sourceFormat) {
@@ -379,6 +385,7 @@ export function translateNonStreamingResponse(
               const contentParts: JsonRecord[] = [];
               const toolCalls: JsonRecord[] = [];
               let reasoningContent = "";
+              let reasoningSignature = "";
               let pendingThoughtSignature = "";
 
               if (Array.isArray(content.parts)) {
@@ -388,6 +395,10 @@ export function translateNonStreamingResponse(
                     // #9500 — Gemini thinking parts are discrete segments; join with "\n\n"
                     // (matches extractThinkingFromContent convention) so they don't glue back-to-back.
                     reasoningContent += reasoningContent ? `\n\n${partObj.text}` : partObj.text;
+                    const thoughtSig = toString(
+                      partObj.thoughtSignature ?? partObj.thought_signature
+                    );
+                    if (thoughtSig) reasoningSignature = pendingThoughtSignature = thoughtSig;
                     continue;
                   }
 
@@ -447,7 +458,9 @@ export function translateNonStreamingResponse(
                     // captured from an earlier thinking-only part.
                     const sig = partThoughtSig || pendingThoughtSignature;
                     if (sig) {
-                      const sigKey = buildGeminiThoughtSignatureKey(null, toolCallId);
+                      // Same namespace the request side resolves with (connection id),
+                      // so a non-streaming turn's signature is found on the next turn.
+                      const sigKey = buildGeminiThoughtSignatureKey(signatureNamespace, toolCallId);
                       storeGeminiThoughtSignature(sigKey, sig);
                     }
 
@@ -458,6 +471,7 @@ export function translateNonStreamingResponse(
                         name: restoredName,
                         arguments: JSON.stringify(normalizeToolCallArgs(fn.args || {})),
                       },
+                      ...(sig ? { thought_signature: sig } : {}),
                     });
                   }
                 }
@@ -473,6 +487,11 @@ export function translateNonStreamingResponse(
               }
               if (reasoningContent) {
                 message.reasoning_content = reasoningContent;
+              }
+              if (reasoningSignature) {
+                message.reasoning_details = [
+                  { type: "reasoning.encrypted", signature: reasoningSignature },
+                ];
               }
               if (toolCalls.length > 0) {
                 message.tool_calls = toolCalls;
@@ -635,12 +654,12 @@ export function translateNonStreamingResponse(
           usageOut.completion_tokens_details = { reasoning_tokens: reasoningTokens };
         }
         if (cachedTokens > 0 || cacheCreationTokens > 0) {
-          const details: JsonRecord = {};
+          const details: JsonRecord = { ...cacheCreationFields(usage) };
           if (cachedTokens > 0) details.cached_tokens = cachedTokens;
           if (cacheCreationTokens > 0) details.cache_creation_tokens = cacheCreationTokens;
           usageOut.prompt_tokens_details = details;
         }
-        result.usage = usageOut;
+        result.usage = { ...usageOut, ...cacheCreationFields(usage) };
       }
 
       intermediateOpenAI = result;
@@ -767,7 +786,12 @@ function convertOpenAINonStreamingToClaude(
   // translator in open-sse/translator/response/openai-to-claude.ts lines 119-148).
   const promptDetails = toRecord(usageSrc.prompt_tokens_details);
   const cachedTokens = toNumber(promptDetails.cached_tokens, 0);
-  const cacheCreationTokens = toNumber(promptDetails.cache_creation_tokens, 0);
+  // Subtract the same reported aggregate the tier fields emit; tier-only receipts have none.
+  const cacheFields = cacheCreationFields(usageSrc);
+  const cacheCreationTokens = toNumber(
+    cacheFields.cache_creation_input_tokens ?? promptDetails.cache_creation_tokens,
+    0
+  );
 
   // OpenAI's prompt_tokens includes all prompt-side tokens (cached + non-cached).
   // Claude expects input_tokens to be only non-cached tokens, with cached tokens
@@ -775,6 +799,7 @@ function convertOpenAINonStreamingToClaude(
   const inputTokens = promptTokens - cachedTokens - cacheCreationTokens;
 
   const usage: JsonRecord = {
+    ...cacheFields,
     input_tokens: inputTokens,
     output_tokens: outputTokens,
   };

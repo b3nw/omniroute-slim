@@ -9,7 +9,7 @@
  * Ref: sub2api PR #1167 (fix: proxy-fast-fail)
  */
 
-import { createConnection } from "node:net";
+import { createConnection, type Socket } from "node:net";
 import { stripIpv6Brackets } from "@omniroute/open-sse/utils/proxyFamily";
 
 // Configurable via env vars
@@ -30,7 +30,12 @@ interface ProxyHealthEntry {
 const proxyHealthCache = new Map<string, ProxyHealthEntry>();
 const proxyHealthInflight = new Map<string, Promise<boolean>>();
 
-type TcpCheck = (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+type TcpCheck = (
+  host: string,
+  port: number,
+  timeoutMs: number,
+  signal?: AbortSignal | null
+) => Promise<boolean>;
 let tcpCheckImpl: TcpCheck = tcpCheck;
 
 /**
@@ -40,12 +45,15 @@ let tcpCheckImpl: TcpCheck = tcpCheck;
  * @param proxyUrl - Full proxy URL, e.g. http://user:pass@1.2.3.4:8080
  * @param timeoutMs - TCP connection timeout (default 2000ms)
  * @param cacheTtlMs - How long to cache the health result (default 30000ms)
+ * @param options.signal - Caller-bounded probe: aborting it destroys the probe socket. Such a
+ *   probe is never shared with other callers, and an aborted one never writes the cache.
  * @returns true if proxy TCP port is open, false otherwise
  */
 export async function isProxyReachable(
   proxyUrl: string,
   timeoutMs = FAST_FAIL_TIMEOUT_MS,
-  cacheTtlMs = HEALTH_CACHE_TTL_MS
+  cacheTtlMs = HEALTH_CACHE_TTL_MS,
+  options?: { signal?: AbortSignal | null }
 ): Promise<boolean> {
   const cached = proxyHealthCache.get(proxyUrl);
   if (cached && Date.now() - cached.checkedAt < cached.ttlMs) {
@@ -79,17 +87,29 @@ export async function isProxyReachable(
 
   const existingProbe = proxyHealthInflight.get(proxyUrl);
   if (existingProbe) {
+    // Never cancel another caller's shared probe; a bounded caller races it instead.
     return existingProbe;
   }
 
-  const probe = tcpCheckImpl(host, port, timeoutMs).then((healthy) => {
+  const record = (healthy: boolean) => {
     proxyHealthCache.set(proxyUrl, {
       healthy,
       checkedAt: Date.now(),
       ttlMs: healthy ? cacheTtlMs : Math.min(cacheTtlMs, UNHEALTHY_CACHE_TTL_MS),
     });
     return healthy;
-  });
+  };
+
+  const signal = options?.signal;
+  if (signal) {
+    // Caller-bounded probe: not coalesced (cancelling it must not fail other callers), and a
+    // result that lands after the caller aborted is not cached (no spurious healthy: false).
+    if (signal.aborted) return false;
+    const healthy = await tcpCheckImpl(host, port, timeoutMs, signal);
+    return signal.aborted ? healthy : record(healthy);
+  }
+
+  const probe = tcpCheckImpl(host, port, timeoutMs).then(record);
 
   proxyHealthInflight.set(proxyUrl, probe);
   try {
@@ -153,18 +173,35 @@ function defaultPortForScheme(protocol: string): string {
   }
 }
 
-function tcpCheck(host: string, port: number, timeoutMs: number): Promise<boolean> {
+function tcpCheck(
+  host: string,
+  port: number,
+  timeoutMs: number,
+  signal?: AbortSignal | null
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
-    const socket = createConnection({ host, port }, () => {
-      socket.destroy();
-      resolve(true);
-    });
+    let settled = false;
+    let socket: Socket | undefined;
+    const finish = (healthy: boolean) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      if (socket && !socket.destroyed) socket.destroy();
+      resolve(healthy);
+    };
+    const onAbort = () => finish(false);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      socket = createConnection({ host, port }, () => finish(true));
+    } catch {
+      finish(false);
+      return;
+    }
     socket.setTimeout(timeoutMs);
-    socket.on("error", () => resolve(false));
-    socket.on("timeout", () => {
-      socket.destroy();
-      resolve(false);
-    });
+    // Stays attached so destroy() can never surface an unhandled 'error' event.
+    socket.on("error", () => finish(false));
+    socket.on("timeout", () => finish(false));
   });
 }
 

@@ -241,3 +241,66 @@ test("cloudSync syncs data upstream and refreshes only locally stale provider to
   assert.equal(freshAfter.accessToken, "keep-token");
   assert.deepEqual(freshAfter.providerSpecificData, { plan: "pro" });
 });
+
+test("cloudSync with applyRemoteProviderUpdates: false pushes upstream without mutating local providers", async () => {
+  process.env.NEXT_PUBLIC_CLOUD_URL = "https://cloud.example";
+  process.env.OMNIROUTE_CLOUD_SYNC_SECRETS = "true";
+
+  const stale = (await providersDb.createProviderConnection({
+    provider: "openai",
+    authType: "oauth",
+    email: "push-only@example.com",
+    accessToken: "keep-local-token",
+    refreshToken: "keep-local-refresh",
+    expiresAt: "2026-01-02T00:00:00.000Z",
+    expiresIn: 1800,
+    providerSpecificData: { region: "us" },
+  })) as { id: string };
+  await apiKeysDb.createApiKey("push-only key", "machine-1");
+
+  const db = coreDb.getDbInstance();
+  db.prepare("UPDATE provider_connections SET updated_at = ?, test_status = ? WHERE id = ?").run(
+    "2026-01-01T00:00:00.000Z",
+    "active",
+    stale.id
+  );
+
+  const before = await providersDb.getProviderConnectionById(stale.id);
+  let postedBody: Record<string, unknown> | null = null;
+  globalThis.fetch = async (_url, options) => {
+    postedBody = JSON.parse(String(options?.body ?? "{}"));
+    return new Response(
+      JSON.stringify({
+        changes: { apiKeys: 1 },
+        data: {
+          providers: {
+            [stale.id]: {
+              updatedAt: "2099-04-01T00:00:00.000Z",
+              accessToken: "cloud-new-token",
+              refreshToken: "cloud-new-refresh",
+              expiresAt: "2099-04-02T00:00:00.000Z",
+              expiresIn: 7200,
+              providerSpecificData: { region: "eu" },
+              status: "error",
+              lastError: "remote-error",
+              lastErrorAt: "2099-04-01T00:00:00.000Z",
+              errorCode: "401",
+              rateLimitedUntil: "2099-04-01T01:00:00.000Z",
+            },
+          },
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const cloudSync = await loadCloudSync("sync-push-only");
+  const result = await cloudSync.syncToCloud("machine-1", null, {
+    applyRemoteProviderUpdates: false,
+  });
+  const after = await providersDb.getProviderConnectionById(stale.id);
+
+  assert.equal(Array.isArray(postedBody?.apiKeys), true);
+  assert.equal(result.success, true);
+  assert.deepEqual(after, before);
+});

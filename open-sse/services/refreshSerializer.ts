@@ -27,6 +27,9 @@ const ROTATION_LOCK_GROUP: Record<string, string> = {
   "gitlab-duo": "gitlab-duo",
   kiro: "kiro",
   "kimi-coding": "kimi-coding",
+  // RenderHour rotates its refresh tokens (rhrt_*): each refresh returns a new pair
+  // and the old token stops working at once, so siblings get their own lane.
+  renderhour: "renderhour",
 };
 
 // Protective settle gap (ms) between two consecutive sibling refreshes when the

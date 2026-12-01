@@ -21,9 +21,11 @@
  * honor settings. `1|true|on|yes` forces sync on even if the setting is off.
  */
 
+import { registerMemoryStoreInspector } from "@omniroute/open-sse/utils/heapPressure.ts";
 import { getDbInstance } from "./db/core";
 import { invalidateDbCache, getModelCatalogCacheVersion } from "./db/readCache";
 import { backupDbFile } from "./db/backup";
+import { rebuildModelsDevTierIntelligence } from "./db/modelIntelligence";
 
 import {
   transformModelsDevToPricing,
@@ -196,6 +198,24 @@ function toRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
 
+/**
+ * Rebuild the persisted models_dev_tier intelligence rows from the current
+ * model_capabilities table. Called at the end of every successful
+ * capabilities save. Failures are swallowed with a console.warn — the
+ * capabilities save that already committed must never be rolled back by a
+ * downstream rebuild error.
+ */
+function _triggerTierRebuild(caller: string): void {
+  try {
+    rebuildModelsDevTierIntelligence();
+  } catch (err) {
+    console.warn(
+      `[MODELS_DEV] models_dev_tier rebuild failed after ${caller} (capabilities unaffected):`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
 function mapCapabilityRecord(record: Record<string, unknown>): ModelCapabilityEntry {
   return {
     tool_call: record.tool_call === 1 ? true : record.tool_call === 0 ? false : null,
@@ -230,6 +250,14 @@ function mapCapabilityRecord(record: Record<string, unknown>): ModelCapabilityEn
 // db/readCache.ts) instead of introducing a new invalidation mechanism.
 let pricingMemo: PricingByProvider | null = null;
 let pricingMemoVersion = -1; // -1: never equals a real cacheVersion (starts at 0), guarantees a miss on the first call
+
+// #51: heap attribution only (provider-level entry counts of the cached catalogs).
+registerMemoryStoreInspector("modelsDevSync", () => ({
+  entries:
+    (cachedData ? Object.keys(cachedData).length : 0) +
+    (cachedCapabilities ? Object.keys(cachedCapabilities).length : 0) +
+    (pricingMemo ? Object.keys(pricingMemo).length : 0),
+}));
 
 /**
  * Read synced pricing from `models_dev_pricing` namespace.
@@ -603,6 +631,7 @@ export async function syncModelsDev(opts?: {
         if (syncCapabilities) {
           ensureCapabilitiesTable();
           saveModelsDevCapabilities(capabilities);
+          _triggerTierRebuild("syncModelsDev");
         }
         lastSyncTime = new Date().toISOString();
         lastSyncModelCount = modelCount;

@@ -30,10 +30,14 @@ import {
   type ProviderMessageTranslator,
   type CompatByProtocolMap,
 } from "../providerPageHelpers";
-import { useNotificationStore } from "@/store/notificationStore";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
-type NotifyStore = ReturnType<typeof useNotificationStore>;
+type NotifyStore = {
+  success: (message: string, title?: string) => unknown;
+  error: (message: string, title?: string) => unknown;
+  warning?: (message: string, title?: string) => unknown;
+  info: (message: string, title?: string) => unknown;
+};
 
 // ──── types ──────────────────────────────────────────────────────────────────
 
@@ -262,7 +266,7 @@ export function useModelVisibilityHandlers({
     setClearingModels(true);
     try {
       const res = await fetch(
-        `/api/provider-models?provider=${encodeURIComponent(providerStorageAlias)}&all=true`,
+        `/api/provider-models?provider=${encodeURIComponent(providerId)}&all=true`,
         { method: "DELETE" }
       );
       if (res.ok) {

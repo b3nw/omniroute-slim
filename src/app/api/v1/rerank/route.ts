@@ -18,6 +18,10 @@ import { saveCallLog } from "@/lib/usageDb";
 import { attachOmniRouteMetaHeaders } from "@/domain/omnirouteResponseMeta";
 import { generateRequestId } from "@/shared/utils/requestId";
 import { CORS_HEADERS } from "@omniroute/open-sse/utils/cors.ts";
+import {
+  resolveVerifiedInternalRequestType,
+  runWithCallLogRequestType,
+} from "@/lib/usage/callLogRequestTypeContext";
 
 /**
  * Handle CORS preflight
@@ -203,6 +207,7 @@ async function postHandler(request, context) {
           saveCallLog({
             method: "POST",
             path: "/v1/rerank",
+            requestType: "rerank",
             status: res.status,
             model: body.model,
             provider: prefix,
@@ -229,6 +234,7 @@ async function postHandler(request, context) {
         saveCallLog({
           method: "POST",
           path: "/v1/rerank",
+          requestType: "rerank",
           status: 200,
           model: body.model,
           provider: prefix,
@@ -264,6 +270,7 @@ async function postHandler(request, context) {
         saveCallLog({
           method: "POST",
           path: "/v1/rerank",
+          requestType: "rerank",
           status: 500,
           model: body.model,
           provider: prefix,
@@ -285,4 +292,8 @@ async function postHandler(request, context) {
   );
 }
 
-export const POST = postHandler;
+export function POST(request, context) {
+  const internalType = resolveVerifiedInternalRequestType(request);
+  if (!internalType) return postHandler(request, context);
+  return runWithCallLogRequestType(internalType, () => postHandler(request, context));
+}

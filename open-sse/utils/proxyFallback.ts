@@ -18,12 +18,19 @@ import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
 // Types
 // ---------------------------------------------------------------------------
 
+export interface ProxyFallbackCandidate {
+  url: string;
+  proxyId?: string | null;
+}
+
 interface CacheEntry {
-  proxyUrl: string;
+  candidate: ProxyFallbackCandidate | null;
   expiresAt: number;
 }
 
 interface ProxyShape {
+  id?: string;
+  proxyId?: string;
   type: string;
   host: string;
   port: number;
@@ -39,7 +46,7 @@ const PROXY_FALLBACK_CACHE = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 type ProxyFallbackTestHooks = {
-  getProxyCandidates?: (targetUrl?: string) => Promise<string[]>;
+  getProxyCandidates?: (targetUrl?: string) => Promise<Array<string | ProxyFallbackCandidate>>;
   testSingleProxy?: (
     proxyUrl: string,
     targetUrl: string,
@@ -152,24 +159,53 @@ function resolveEnvProxyUrl(targetUrl: string): string | null {
 // Candidate collection
 // ---------------------------------------------------------------------------
 
+function extractRegistryProxyId(proxy: ProxyShape | null | undefined): string | null {
+  if (!proxy) return null;
+  const id = proxy.proxyId ?? proxy.id;
+  return typeof id === "string" && id.trim().length > 0 ? id.trim() : null;
+}
+
+function normalizeCandidates(
+  raw: Array<string | ProxyFallbackCandidate>
+): ProxyFallbackCandidate[] {
+  const byUrl = new Map<string, ProxyFallbackCandidate>();
+  for (const entry of raw) {
+    const url = typeof entry === "string" ? entry : entry?.url;
+    if (!url || byUrl.has(url)) continue;
+    const proxyId =
+      typeof entry === "object" && typeof entry?.proxyId === "string" && entry.proxyId.trim()
+        ? entry.proxyId.trim()
+        : null;
+    byUrl.set(url, { url, proxyId });
+  }
+  return Array.from(byUrl.values());
+}
+
 /**
- * Collect all available proxy candidates from every source:
- * 1. Global proxy from registry
- * 2. All user-configured proxies from the proxy registry
- * 3. Top 5 1proxy marketplace proxies
- * 4. Environment proxy (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY)
+ * Collect all available proxy candidates with registry identity preserved:
+ * 1. Global proxy from registry (carries registry proxyId)
+ * 2. All user-configured proxies from the proxy registry (carries registry proxyId)
+ * 3. Top 5 1proxy marketplace proxies (proxyId: null)
+ * 4. Environment proxy (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY; proxyId: null)
  *
  * @param targetUrl Optional. When provided, the env proxy is resolved for this URL.
- * @returns Deduplicated array of normalized proxy URLs.
+ * @returns Deduplicated array of candidate records preserving registry identity.
  */
-export async function getProxyCandidates(targetUrl?: string): Promise<string[]> {
-  const candidates = new Set<string>();
+export async function getProxyCandidateRecords(
+  targetUrl?: string
+): Promise<ProxyFallbackCandidate[]> {
+  const candidates = new Map<string, ProxyFallbackCandidate>();
+  const addCandidate = (url: string, proxyId: string | null) => {
+    if (!url || candidates.has(url)) return;
+    candidates.set(url, { url, proxyId });
+  };
 
   // 1. Global proxy from registry
   try {
     const globalProxy = await resolveProxyForScopeFromRegistry("global");
     if (globalProxy?.proxy) {
-      candidates.add(proxyRecordToUrl(globalProxy.proxy as ProxyShape));
+      const shape = globalProxy.proxy as ProxyShape;
+      addCandidate(proxyRecordToUrl(shape), extractRegistryProxyId(shape));
     }
   } catch {
     // Table may not exist yet
@@ -180,7 +216,8 @@ export async function getProxyCandidates(targetUrl?: string): Promise<string[]> 
     const { items: allProxies } = await listProxies({ includeSecrets: true });
     for (const p of allProxies) {
       if (p.host && p.port) {
-        candidates.add(proxyRecordToUrl(p as unknown as ProxyShape));
+        const shape = p as unknown as ProxyShape;
+        addCandidate(proxyRecordToUrl(shape), extractRegistryProxyId(shape));
       }
     }
   } catch {
@@ -192,7 +229,7 @@ export async function getProxyCandidates(targetUrl?: string): Promise<string[]> 
     const oneproxyProxies = await listOneproxyProxies({ limit: 5 });
     for (const p of oneproxyProxies) {
       if (p.host && p.port) {
-        candidates.add(proxyRecordToUrl(p as unknown as ProxyShape));
+        addCandidate(proxyRecordToUrl(p as unknown as ProxyShape), null);
       }
     }
   } catch {
@@ -203,13 +240,24 @@ export async function getProxyCandidates(targetUrl?: string): Promise<string[]> 
   if (targetUrl) {
     try {
       const envProxy = resolveEnvProxyUrl(targetUrl);
-      if (envProxy) candidates.add(envProxy);
+      if (envProxy) addCandidate(envProxy, null);
     } catch {
       // Ignore env proxy errors
     }
   }
 
-  return Array.from(candidates);
+  return Array.from(candidates.values());
+}
+
+/**
+ * Collect all available proxy candidate URLs from every source.
+ *
+ * @param targetUrl Optional. When provided, the env proxy is resolved for this URL.
+ * @returns Deduplicated array of normalized proxy URLs.
+ */
+export async function getProxyCandidates(targetUrl?: string): Promise<string[]> {
+  const records = await getProxyCandidateRecords(targetUrl);
+  return records.map((c) => c.url);
 }
 
 // ---------------------------------------------------------------------------
@@ -294,24 +342,21 @@ export async function testProxiesAgainstTarget(
 // that throttles the very proxies it is trying to reach. Concurrent
 // findWorkingProxy calls for the same cache key share ONE probe promise;
 // mirrors the proxyHealthInflight pattern in src/lib/proxyHealth.ts.
-const inflightProbes = new Map<string, Promise<string | null>>();
+const inflightProbes = new Map<string, Promise<ProxyFallbackCandidate | null>>();
 
 /**
- * Find a working proxy for the given target hostname and URL.
+ * Find a working proxy candidate (including registry proxyId when sourced from
+ * the proxy registry) for the given target hostname and URL.
  *
  * Collects all proxy candidates, tests them in parallel against the provider
  * URL, and returns the first one that responds. Results are cached per target
  * URL for 5 minutes to avoid repeated probing while keeping different
  * endpoints on a shared host independent.
- *
- * @param targetHostname The provider hostname (used as cache key)
- * @param targetUrl      The full provider URL to test against
- * @returns A working proxy URL, or null if none found
  */
-export async function findWorkingProxy(
+export async function findWorkingProxyCandidate(
   targetHostname: string,
   targetUrl: string
-): Promise<string | null> {
+): Promise<ProxyFallbackCandidate | null> {
   if (!targetHostname) return null;
   const cacheKey = cacheKeyForTarget(targetHostname, targetUrl);
 
@@ -319,8 +364,8 @@ export async function findWorkingProxy(
   const cached = PROXY_FALLBACK_CACHE.get(cacheKey);
   if (cached) {
     if (cached.expiresAt > Date.now()) {
-      // Cached hit — return the proxy (or null if previously all failed)
-      return cached.proxyUrl || null;
+      // Cached hit — return the candidate (or null if previously all failed)
+      return cached.candidate;
     }
     // Expired entry — remove it and re-probe
     PROXY_FALLBACK_CACHE.delete(cacheKey);
@@ -333,41 +378,41 @@ export async function findWorkingProxy(
     return existingProbe;
   }
 
-  const probe = (async (): Promise<string | null> => {
-    // Collect candidates
-    const candidates = await (proxyFallbackTestHooks?.getProxyCandidates ?? getProxyCandidates)(
-      targetUrl
-    );
+  const probe = (async (): Promise<ProxyFallbackCandidate | null> => {
+    // Collect candidates (preserving registry identity)
+    const candidates = proxyFallbackTestHooks?.getProxyCandidates
+      ? normalizeCandidates(await proxyFallbackTestHooks.getProxyCandidates(targetUrl))
+      : await getProxyCandidateRecords(targetUrl);
     if (candidates.length === 0) {
       return null;
     }
 
     // Test all in parallel, return first that works
     const results = await Promise.allSettled(
-      candidates.map(async (proxyUrl) => {
+      candidates.map(async (candidate) => {
         const { ok } = await (proxyFallbackTestHooks?.testSingleProxy ?? testSingleProxy)(
-          proxyUrl,
+          candidate.url,
           targetUrl
         );
-        return { proxyUrl, ok };
+        return { candidate, ok };
       })
     );
 
     const working = results.find((r) => r.status === "fulfilled" && r.value.ok);
 
     if (working && working.status === "fulfilled") {
-      const proxyUrl = working.value.proxyUrl;
-      // Cache the working proxy
+      const candidate = working.value.candidate;
+      // Cache the working proxy candidate with its registry identity
       PROXY_FALLBACK_CACHE.set(cacheKey, {
-        proxyUrl,
+        candidate,
         expiresAt: Date.now() + CACHE_TTL_MS,
       });
-      return proxyUrl;
+      return candidate;
     }
 
     // All failed — cache the negative result to avoid re-probing too often
     PROXY_FALLBACK_CACHE.set(cacheKey, {
-      proxyUrl: "",
+      candidate: null,
       expiresAt: Date.now() + CACHE_TTL_MS,
     });
 
@@ -386,21 +431,44 @@ export async function findWorkingProxy(
   }
 }
 
+/**
+ * Find a working proxy URL for the given target hostname and URL.
+ *
+ * @param targetHostname The provider hostname (used as cache key)
+ * @param targetUrl      The full provider URL to test against
+ * @returns A working proxy URL, or null if none found
+ */
+export async function findWorkingProxy(
+  targetHostname: string,
+  targetUrl: string
+): Promise<string | null> {
+  const candidate = await findWorkingProxyCandidate(targetHostname, targetUrl);
+  return candidate?.url ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Auto-selection fallback (used by resolveProxyForConnection as step 11)
 // ---------------------------------------------------------------------------
 
 /**
  * Try to auto-select a working proxy as a last-resort fallback when no
- * explicit proxy was configured. This wraps getProxyCandidates() and
- * findWorkingProxy() into a single call that returns a result compatible
- * with resolveProxyForConnection()'s return type.
+ * explicit proxy was configured. This wraps getProxyCandidateRecords() and
+ * findWorkingProxyCandidate() into a single call that returns a result compatible
+ * with resolveProxyForConnection()'s return type, preserving registry proxyId
+ * when the winning candidate came from the proxy registry.
  *
  * @param _connectionId  Optional connection ID (reserved for future use).
  * @returns A proxy resolution result with level "autoSelect", or null.
  */
 export async function selectWorkingProxyFallback(_connectionId?: string): Promise<{
-  proxy: { type: string; host: string; port: number; username: string; password: string } | null;
+  proxy: {
+    proxyId?: string;
+    type: string;
+    host: string;
+    port: number;
+    username: string;
+    password: string;
+  } | null;
   level: string;
   levelId: string | null;
   source: string;
@@ -411,21 +479,19 @@ export async function selectWorkingProxyFallback(_connectionId?: string): Promis
   // operator explicitly enables PROXY_AUTO_SELECT_ENABLED.
   if (!isFeatureFlagEnabled("PROXY_AUTO_SELECT_ENABLED")) return null;
 
-  const candidates = await getProxyCandidates();
-  if (candidates.length === 0) return null;
-
   // Use a well-known AI API endpoint as the test target. If a proxy can
   // reach this, it is likely suitable for routing AI traffic.
   const targetUrl = "https://api.openai.com/v1/models";
   const targetHostname = "api.openai.com";
 
-  const workingUrl = await findWorkingProxy(targetHostname, targetUrl);
-  if (!workingUrl) return null;
+  const working = await findWorkingProxyCandidate(targetHostname, targetUrl);
+  if (!working) return null;
 
   try {
-    const url = new URL(workingUrl);
+    const url = new URL(working.url);
     return {
       proxy: {
+        ...(working.proxyId ? { proxyId: working.proxyId } : {}),
         type: url.protocol.replace(":", "") || "http",
         host: url.hostname,
         port: parseInt(url.port, 10) || (url.protocol === "https:" ? 443 : 80),

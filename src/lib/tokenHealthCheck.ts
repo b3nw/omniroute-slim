@@ -11,12 +11,20 @@
  * updates the DB, and logs the result.
  */
 
-import { getProviderConnections, updateProviderConnection } from "@/lib/db/providers";
+import {
+  getProviderConnectionById,
+  getProviderConnections,
+  updateProviderConnection,
+} from "@/lib/db/providers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
 import { getSettings, resolveProxyForConnection } from "@/lib/db/settings";
 import {
   getAccessToken,
+  getConnectionCredentialGeneration,
   getDeprecationNotice,
+  isSupersededRefreshResult,
+  runSerializedConnectionWrite,
+  runWithCasGuard,
   supportsTokenRefresh,
   isUnrecoverableRefreshError,
   refreshCopilotToken,
@@ -143,6 +151,117 @@ function canClearGitHubNoRefreshTokenState(conn: any): boolean {
     conn.testStatus === "active" ||
     (conn.testStatus === "expired" && conn.errorCode === "no_refresh_token")
   );
+}
+
+async function checkConnectionCredentialsSuperseded(
+  connectionId: string,
+  startGen: number,
+  attemptedRefreshToken: unknown,
+  attemptedAccessToken: string | null
+): Promise<{ superseded: boolean; currentConnection: any }> {
+  const currentConnection = await getProviderConnectionById(connectionId);
+  const superseded =
+    getConnectionCredentialGeneration(connectionId) !== startGen ||
+    (!!currentConnection &&
+      (currentConnection.refreshToken !== attemptedRefreshToken ||
+        (currentConnection.accessToken || null) !== attemptedAccessToken));
+  return { superseded, currentConnection };
+}
+
+async function persistHealthCheckFailureUpdate(params: {
+  conn: any;
+  now: string;
+  startGen: number;
+  attemptedRefreshToken: unknown;
+  attemptedAccessToken: string | null;
+  isTransient: boolean;
+  label: string;
+}): Promise<{ skippedStale: boolean; updateData: any }> {
+  const { conn, now, startGen, attemptedRefreshToken, attemptedAccessToken, isTransient, label } =
+    params;
+  let skippedStale = false;
+  let updateData: any = null;
+  await runSerializedConnectionWrite(conn.id, async () => {
+    const { superseded } = await checkConnectionCredentialsSuperseded(
+      conn.id,
+      startGen,
+      attemptedRefreshToken,
+      attemptedAccessToken
+    );
+    if (superseded) {
+      skippedStale = true;
+      await updateProviderConnection(conn.id, {
+        lastHealthCheckAt: now,
+      });
+      return;
+    }
+    updateData = isTransient
+      ? buildTransientRefreshRetryUpdate(conn, now)
+      : buildRefreshFailureUpdate(conn, now);
+    await updateProviderConnection(conn.id, updateData);
+  });
+  if (skippedStale) {
+    logWarn(
+      `${LOG_PREFIX} ! ${conn.provider}/${label} changed during refresh; skipping stale failure update`
+    );
+  }
+  return { skippedStale, updateData };
+}
+
+async function persistHealthCheckSuccessFallback(params: {
+  conn: any;
+  now: string;
+  startGen: number;
+  attemptedRefreshToken: unknown;
+  expectedRefreshToken: string | null | undefined;
+  result: any;
+}): Promise<void> {
+  const { conn, now, startGen, attemptedRefreshToken, expectedRefreshToken, result } = params;
+  await runSerializedConnectionWrite(conn.id, async () => {
+    let credentialsSuperseded =
+      isSupersededRefreshResult(result) || getConnectionCredentialGeneration(conn.id) !== startGen;
+    if (!credentialsSuperseded) {
+      const tokenToCheck = expectedRefreshToken ?? attemptedRefreshToken;
+      if (typeof tokenToCheck === "string" && tokenToCheck.length > 0) {
+        const latest = await getProviderConnectionById(conn.id);
+        if (typeof latest?.refreshToken === "string" && latest.refreshToken !== tokenToCheck) {
+          credentialsSuperseded = true;
+        }
+      }
+    }
+    if (credentialsSuperseded) {
+      await updateProviderConnection(conn.id, { lastHealthCheckAt: now });
+      return;
+    }
+    const updateData: any = {
+      accessToken: result.accessToken,
+      lastHealthCheckAt: now,
+      testStatus: "active",
+      lastError: null,
+      lastErrorAt: null,
+      lastErrorType: null,
+      lastErrorSource: null,
+      errorCode: null,
+      expiredRetryCount: null,
+      expiredRetryAt: null,
+    };
+    if (result.refreshToken) updateData.refreshToken = result.refreshToken;
+    if (result.expiresAt) {
+      updateData.expiresAt = result.expiresAt;
+      updateData.tokenExpiresAt = result.expiresAt;
+    } else if (result.expiresIn) {
+      const expiresAt = new Date(Date.now() + result.expiresIn * 1000).toISOString();
+      updateData.expiresAt = expiresAt;
+      updateData.tokenExpiresAt = expiresAt;
+    }
+    if (result.providerSpecificData) {
+      updateData.providerSpecificData = {
+        ...(conn.providerSpecificData || {}),
+        ...result.providerSpecificData,
+      };
+    }
+    await updateProviderConnection(conn.id, updateData);
+  });
 }
 
 // ── Refresh circuit breaker ───────────────────────────────────────────────
@@ -833,7 +952,8 @@ export async function checkConnection(conn) {
   // cadence while the access token is still valid for days.
   const tokenExpiresAt = getEffectiveTokenExpiryMs(conn);
   const hasKnownExpiry = tokenExpiresAt > 0;
-  const isAboutToExpire = hasKnownExpiry && tokenExpiresAt - Date.now() < TOKEN_EXPIRY_BUFFER;
+  const refreshLeadMs = conn.provider === "chatgpt" ? 60_000 : TOKEN_EXPIRY_BUFFER;
+  const isAboutToExpire = hasKnownExpiry && tokenExpiresAt - Date.now() < refreshLeadMs;
 
   // ROTATING_REFRESH_PROVIDERS — providers whose refresh_tokens are SINGLE-USE
   // (each refresh consumes the old one and returns a new one). For these, refreshing
@@ -853,6 +973,7 @@ export async function checkConnection(conn) {
     "gitlab-duo",
     "claude",
     "openference",
+    "renderhour",
   ]);
   const isRotatingProvider = ROTATING_REFRESH_PROVIDERS.has(
     String(conn.provider || "").toLowerCase()
@@ -911,65 +1032,79 @@ export async function checkConnection(conn) {
   };
   type ConnectionUpdate = Parameters<typeof updateProviderConnection>[1];
 
+  const startGen = getConnectionCredentialGeneration(conn.id);
+  const casGuard =
+    typeof attemptedRefreshToken === "string" && attemptedRefreshToken.length > 0
+      ? {
+          expectedRefreshToken: attemptedRefreshToken,
+          reread: async () => {
+            const latest = await getProviderConnectionById(conn.id);
+            return typeof latest?.refreshToken === "string" ? latest.refreshToken : null;
+          },
+        }
+      : null;
+
   let persistedResult: RefreshResultShape | null = null;
   let result: RefreshResultShape | null;
   try {
-    result = await getAccessToken(
-      conn.provider,
-      credentials,
-      healthCheckLog,
-      proxyConfig,
-      async (refreshResult: RefreshResultShape) => {
-        const now = new Date().toISOString();
-        const updateData: ConnectionUpdate = {
-          accessToken: refreshResult.accessToken,
-          lastHealthCheckAt: now,
-          testStatus: "active",
-          lastError: null,
-          lastErrorAt: null,
-          lastErrorType: null,
-          lastErrorSource: null,
-          errorCode: null,
-          expiredRetryCount: null,
-          expiredRetryAt: null,
-        };
-        if (refreshResult.refreshToken) {
-          updateData.refreshToken = refreshResult.refreshToken;
+    result = await runWithCasGuard(casGuard, () =>
+      getAccessToken(
+        conn.provider,
+        credentials,
+        healthCheckLog,
+        proxyConfig,
+        async (refreshResult: RefreshResultShape) => {
+          const now = new Date().toISOString();
+          const updateData: ConnectionUpdate = {
+            accessToken: refreshResult.accessToken,
+            lastHealthCheckAt: now,
+            testStatus: "active",
+            lastError: null,
+            lastErrorAt: null,
+            lastErrorType: null,
+            lastErrorSource: null,
+            errorCode: null,
+            expiredRetryCount: null,
+            expiredRetryAt: null,
+          };
+          if (refreshResult.refreshToken) {
+            updateData.refreshToken = refreshResult.refreshToken;
+          }
+          if (refreshResult.expiresAt) {
+            updateData.expiresAt = refreshResult.expiresAt;
+            updateData.tokenExpiresAt = refreshResult.expiresAt;
+          } else if (refreshResult.expiresIn) {
+            const expiresAt = new Date(Date.now() + refreshResult.expiresIn * 1000).toISOString();
+            updateData.expiresAt = expiresAt;
+            updateData.tokenExpiresAt = expiresAt;
+          }
+          // Merge new providerSpecificData and ALWAYS clear the refresh circuit
+          // breaker streak on a successful refresh.
+          const mergedProviderData = {
+            ...(conn.providerSpecificData || {}),
+            ...(refreshResult.providerSpecificData || {}),
+          };
+          const clearedProviderData = clearRefreshCircuit(mergedProviderData);
+          if (clearedProviderData !== undefined) {
+            updateData.providerSpecificData = clearedProviderData;
+          } else if (refreshResult.providerSpecificData) {
+            updateData.providerSpecificData = mergedProviderData;
+          }
+          try {
+            await updateProviderConnection(conn.id, updateData);
+          } catch (dbErr) {
+            // DB write failed after successful refresh - log but do not throw.
+            // The outer catch would misclassify this as a network error.
+            logWarn(
+              `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} DB write failed after successful refresh` +
+                ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); token not persisted`
+            );
+            return;
+          }
+          // Mark as persisted AFTER the DB write succeeds.
+          persistedResult = refreshResult;
         }
-        if (refreshResult.expiresAt) {
-          updateData.expiresAt = refreshResult.expiresAt;
-          updateData.tokenExpiresAt = refreshResult.expiresAt;
-        } else if (refreshResult.expiresIn) {
-          const expiresAt = new Date(Date.now() + refreshResult.expiresIn * 1000).toISOString();
-          updateData.expiresAt = expiresAt;
-          updateData.tokenExpiresAt = expiresAt;
-        }
-        // Merge new providerSpecificData and ALWAYS clear the refresh circuit
-        // breaker streak on a successful refresh.
-        const mergedProviderData = {
-          ...(conn.providerSpecificData || {}),
-          ...(refreshResult.providerSpecificData || {}),
-        };
-        const clearedProviderData = clearRefreshCircuit(mergedProviderData);
-        if (clearedProviderData !== undefined) {
-          updateData.providerSpecificData = clearedProviderData;
-        } else if (refreshResult.providerSpecificData) {
-          updateData.providerSpecificData = mergedProviderData;
-        }
-        try {
-          await updateProviderConnection(conn.id, updateData);
-        } catch (dbErr) {
-          // DB write failed after successful refresh - log but do not throw.
-          // The outer catch would misclassify this as a network error.
-          logWarn(
-            `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} DB write failed after successful refresh` +
-              ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); token not persisted`
-          );
-          return;
-        }
-        // Mark as persisted AFTER the DB write succeeds.
-        persistedResult = refreshResult;
-      }
+      )
     );
   } catch (err) {
     // If onPersist already wrote a successful result, do not overwrite it.
@@ -1000,37 +1135,38 @@ export async function checkConnection(conn) {
       /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTCONN|ENOTFOUND|EAI_AGAIN|ERR_NETWORK|ERR_SOCKET|ERR_CONNECTION/i.test(
         combinedCode
       );
-    if (isTransientNetworkError) {
-      const transientNow = new Date().toISOString();
-      const updateData = buildTransientRefreshRetryUpdate(conn, transientNow);
-      try {
-        await updateProviderConnection(conn.id, updateData);
-      } catch (dbErr) {
+    const failureNow = new Date().toISOString();
+    const label = getConnectionLogLabel(conn);
+    let skippedStale = false;
+    try {
+      const failureWrite = await persistHealthCheckFailureUpdate({
+        conn,
+        now: failureNow,
+        startGen,
+        attemptedRefreshToken,
+        attemptedAccessToken,
+        isTransient: isTransientNetworkError,
+        label,
+      });
+      skippedStale = failureWrite.skippedStale;
+    } catch (dbErr) {
+      logWarn(
+        `${LOG_PREFIX} ~ ${conn.provider}/${label} DB write failed after ${isTransientNetworkError ? "transient" : "permanent"} error` +
+          ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); state not persisted`
+      );
+    }
+    if (!skippedStale) {
+      if (isTransientNetworkError) {
         logWarn(
-          `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} DB write failed after transient error` +
-            ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); state not persisted`
+          `${LOG_PREFIX} ~ ${conn.provider}/${label} refresh transient error` +
+            ` (${err instanceof Error ? err.message : String(err)}); retry in ${TRANSIENT_REFRESH_RETRY_MIN}min`
+        );
+      } else {
+        logWarn(
+          `${LOG_PREFIX} ~ ${conn.provider}/${label} refresh error` +
+            ` (${err instanceof Error ? err.message : String(err)}); applying exponential backoff`
         );
       }
-      logWarn(
-        `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} refresh transient error` +
-          ` (${err instanceof Error ? err.message : String(err)}); retry in ${TRANSIENT_REFRESH_RETRY_MIN}min`
-      );
-    } else {
-      // Non-transient error: apply standard exponential backoff.
-      const failNow = new Date().toISOString();
-      const updateData = buildRefreshFailureUpdate(conn, failNow);
-      try {
-        await updateProviderConnection(conn.id, updateData);
-      } catch (dbErr) {
-        logWarn(
-          `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} DB write failed after permanent error` +
-            ` (${dbErr instanceof Error ? dbErr.message : String(dbErr)}); state not persisted`
-        );
-      }
-      logWarn(
-        `${LOG_PREFIX} ~ ${conn.provider}/${getConnectionLogLabel(conn)} refresh error` +
-          ` (${err instanceof Error ? err.message : String(err)}); applying exponential backoff`
-      );
     }
     return;
   }
@@ -1042,75 +1178,86 @@ export async function checkConnection(conn) {
   // Once used, the old token is permanently invalidated.
   // Retrying will never succeed → deactivate and stop the loop.
   if (isUnrecoverableRefreshError(result)) {
-    const currentConnection = await getCachedProviderConnectionById(conn.id);
-    const credentialsChangedSinceSweep =
-      !!currentConnection &&
-      (currentConnection.refreshToken !== attemptedRefreshToken ||
-        (currentConnection.accessToken || null) !== attemptedAccessToken);
+    const logMessage = await runSerializedConnectionWrite(conn.id, async () => {
+      const { superseded: credentialsChangedSinceSweep, currentConnection } =
+        await checkConnectionCredentialsSuperseded(
+          conn.id,
+          startGen,
+          attemptedRefreshToken,
+          attemptedAccessToken
+        );
 
-    if (credentialsChangedSinceSweep) {
+      if (credentialsChangedSinceSweep) {
+        await updateProviderConnection(conn.id, {
+          lastHealthCheckAt: now,
+        });
+        return {
+          level: "warn" as const,
+          text: `${LOG_PREFIX} ! ${conn.provider}/${getConnectionLogLabel(conn)} changed during refresh; skipping stale deactivation`,
+        };
+      }
+
+      const accessTokenStillValid =
+        getEffectiveTokenExpiryMs(currentConnection || conn) > Date.now() + TOKEN_EXPIRY_BUFFER;
+
+      if (accessTokenStillValid) {
+        await updateProviderConnection(conn.id, {
+          lastHealthCheckAt: now,
+          testStatus: "active",
+          lastError: `Health check refresh failed (${result.error}). Re-authenticate before the current access token expires.`,
+          lastErrorAt: now,
+          lastErrorType: result.error,
+          lastErrorSource: "oauth",
+          errorCode: result.error,
+        });
+        return {
+          level: "warn" as const,
+          text: `${LOG_PREFIX} ! ${conn.provider}/${getConnectionLogLabel(conn)} refresh token is invalid (${result.error}), but the current access token is still valid; keeping connection active`,
+        };
+      }
+
+      const expiredRetryCount = getExpiredRetryCount(conn) + 1;
+      const isRetryBudgetExhausted = expiredRetryCount >= EXPIRED_RETRY_MAX;
+      const errorLabel = result.code || result.error;
+      const psd = getPsd(conn);
+
       await updateProviderConnection(conn.id, {
         lastHealthCheckAt: now,
-      });
-      logWarn(
-        `${LOG_PREFIX} ! ${conn.provider}/${getConnectionLogLabel(conn)} changed during refresh; skipping stale deactivation`
-      );
-      return;
-    }
-
-    const accessTokenStillValid =
-      getEffectiveTokenExpiryMs(currentConnection || conn) > Date.now() + TOKEN_EXPIRY_BUFFER;
-
-    if (accessTokenStillValid) {
-      await updateProviderConnection(conn.id, {
-        lastHealthCheckAt: now,
-        testStatus: "active",
-        lastError: `Health check refresh failed (${result.error}). Re-authenticate before the current access token expires.`,
+        testStatus: "expired",
+        lastError: isRotatingProvider
+          ? `Refresh token consumed (${errorLabel}). Please re-authenticate this account.`
+          : `Refresh token rejected (${errorLabel}). Please re-authenticate this account.`,
         lastErrorAt: now,
         lastErrorType: result.error,
         lastErrorSource: "oauth",
-        errorCode: result.error,
+        errorCode: errorLabel,
+        providerSpecificData: withExpiredRetry(psd, expiredRetryCount, now),
+        // #P0: only deactivate when the retry budget is exhausted. Before that,
+        // keep the connection active so subsequent sweeps can retry the refresh.
+        ...(isRetryBudgetExhausted ? { isActive: false } : {}),
+        // Only rotating-token providers (Codex/OpenAI/etc.) have single-use refresh
+        // tokens that are genuinely consumed and worthless after a failed refresh, so
+        // clearing them is safe. For non-rotating providers (Google: antigravity /
+        // gemini) the stored refresh_token is the user's only recovery
+        // artifact — nulling it caused #3679 (the connection reports "No valid refresh
+        // token available" and can never recover even after re-activation). Preserve it.
+        ...(isRotatingProvider ? { refreshToken: null } : {}),
       });
-      logWarn(
-        `${LOG_PREFIX} ! ${conn.provider}/${getConnectionLogLabel(conn)} refresh token is invalid (${result.error}), but the current access token is still valid; keeping connection active`
-      );
-      return;
-    }
-
-    const expiredRetryCount = getExpiredRetryCount(conn) + 1;
-    const isRetryBudgetExhausted = expiredRetryCount >= EXPIRED_RETRY_MAX;
-    const errorLabel = result.code || result.error;
-    const psd = getPsd(conn);
-
-    await updateProviderConnection(conn.id, {
-      lastHealthCheckAt: now,
-      testStatus: "expired",
-      lastError: isRotatingProvider
-        ? `Refresh token consumed (${errorLabel}). Please re-authenticate this account.`
-        : `Refresh token rejected (${errorLabel}). Please re-authenticate this account.`,
-      lastErrorAt: now,
-      lastErrorType: result.error,
-      lastErrorSource: "oauth",
-      errorCode: errorLabel,
-      providerSpecificData: withExpiredRetry(psd, expiredRetryCount, now),
-      // #P0: only deactivate when the retry budget is exhausted. Before that,
-      // keep the connection active so subsequent sweeps can retry the refresh.
-      ...(isRetryBudgetExhausted ? { isActive: false } : {}),
-      // Only rotating-token providers (Codex/OpenAI/etc.) have single-use refresh
-      // tokens that are genuinely consumed and worthless after a failed refresh, so
-      // clearing them is safe. For non-rotating providers (Google: antigravity /
-      // gemini) the stored refresh_token is the user's only recovery
-      // artifact — nulling it caused #3679 (the connection reports "No valid refresh
-      // token available" and can never recover even after re-activation). Preserve it.
-      ...(isRotatingProvider ? { refreshToken: null } : {}),
+      return {
+        level: "error" as const,
+        text:
+          `${LOG_PREFIX} ✗ ${conn.provider}/${getConnectionLogLabel(conn)} — ` +
+          `Refresh token is permanently invalid (${errorLabel}). ` +
+          (isRetryBudgetExhausted
+            ? `Connection deactivated. Re-authenticate to restore.`
+            : `Retry ${expiredRetryCount}/${EXPIRED_RETRY_MAX} used; keeping connection active for retry.`),
+      };
     });
-    logError(
-      `${LOG_PREFIX} ✗ ${conn.provider}/${getConnectionLogLabel(conn)} — ` +
-        `Refresh token is permanently invalid (${errorLabel}). ` +
-        (isRetryBudgetExhausted
-          ? `Connection deactivated. Re-authenticate to restore.`
-          : `Retry ${expiredRetryCount}/${EXPIRED_RETRY_MAX} used; keeping connection active for retry.`)
-    );
+    if (logMessage.level === "warn") {
+      logWarn(logMessage.text);
+    } else {
+      logError(logMessage.text);
+    }
     return;
   }
 
@@ -1122,41 +1269,14 @@ export async function checkConnection(conn) {
     if (persistedResult) {
       await updateProviderConnection(conn.id, { lastHealthCheckAt: now });
     } else {
-      // No onPersist (e.g. no connectionId — token-hash dedup path). Write all fields.
-      const updateData: any = {
-        accessToken: result.accessToken,
-        lastHealthCheckAt: now,
-        testStatus: "active",
-        lastError: null,
-        lastErrorAt: null,
-        lastErrorType: null,
-        lastErrorSource: null,
-        errorCode: null,
-        expiredRetryCount: null,
-        expiredRetryAt: null,
-      };
-
-      if (result.refreshToken) {
-        updateData.refreshToken = result.refreshToken;
-      }
-
-      if (result.expiresAt) {
-        updateData.expiresAt = result.expiresAt;
-        updateData.tokenExpiresAt = result.expiresAt;
-      } else if (result.expiresIn) {
-        const expiresAt = new Date(Date.now() + result.expiresIn * 1000).toISOString();
-        updateData.expiresAt = expiresAt;
-        updateData.tokenExpiresAt = expiresAt;
-      }
-
-      if (result.providerSpecificData) {
-        updateData.providerSpecificData = {
-          ...(conn.providerSpecificData || {}),
-          ...result.providerSpecificData,
-        };
-      }
-
-      await updateProviderConnection(conn.id, updateData);
+      await persistHealthCheckSuccessFallback({
+        conn,
+        now,
+        startGen,
+        attemptedRefreshToken,
+        expectedRefreshToken: casGuard?.expectedRefreshToken,
+        result,
+      });
     }
     log(`${LOG_PREFIX} ✓ ${conn.provider}/${getConnectionLogLabel(conn)} refreshed`);
 
@@ -1175,13 +1295,23 @@ export async function checkConnection(conn) {
       logPrefix: LOG_PREFIX,
     });
   } else {
-    const updateData = buildRefreshFailureUpdate(conn, now);
-    await updateProviderConnection(conn.id, updateData);
-    logWarn(
-      `${LOG_PREFIX} ✗ ${conn.provider}/${getConnectionLogLabel(conn)} refresh failed` +
-        (conn.testStatus === "expired"
-          ? ` (${updateData.expiredRetryCount}/${EXPIRED_RETRY_MAX} expired retries used)`
-          : "")
-    );
+    const label = getConnectionLogLabel(conn);
+    const { skippedStale, updateData } = await persistHealthCheckFailureUpdate({
+      conn,
+      now,
+      startGen,
+      attemptedRefreshToken,
+      attemptedAccessToken,
+      isTransient: false,
+      label,
+    });
+    if (!skippedStale) {
+      logWarn(
+        `${LOG_PREFIX} ✗ ${conn.provider}/${label} refresh failed` +
+          (conn.testStatus === "expired" && updateData
+            ? ` (${updateData.expiredRetryCount}/${EXPIRED_RETRY_MAX} expired retries used)`
+            : "")
+      );
+    }
   }
 }

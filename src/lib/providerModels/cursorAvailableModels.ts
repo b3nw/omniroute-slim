@@ -40,20 +40,30 @@ function pickModelName(entry: Record<string, unknown>, id: string): string {
   return humanizeCursorModelId(id);
 }
 
-/**
- * Normalize AvailableModels JSON (Connect JSON or protobuf-json) into catalog rows.
- * Exported for unit tests.
- *
- * Always ensures catalog id `auto` is present (Cursor often returns wire id `default`
- * only). OmniRoute clients request `cu/auto`; resolveRequestedModel maps it to `default`.
- */
-export function normalizeCursorAvailableModelsPayload(payload: unknown): CursorAgentModelEntry[] {
-  const root = asRecord(payload) ?? {};
+export class CursorInvalidResponseError extends Error {
+  readonly status = 502;
+  readonly code = "UPSTREAM_INVALID_RESPONSE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "CursorInvalidResponseError";
+  }
+}
+
+function extractCursorModelCandidatesOrNull(payload: unknown): unknown[] | null {
+  if (Array.isArray(payload)) return payload;
+  const root = asRecord(payload);
+  if (!root) return null;
+
+  let foundArray = false;
   const candidates: unknown[] = [];
 
   for (const key of ["models", "availableModels", "available_models", "model"]) {
     const v = root[key];
-    if (Array.isArray(v)) candidates.push(...v);
+    if (Array.isArray(v)) {
+      foundArray = true;
+      candidates.push(...v);
+    }
   }
 
   // Some Connect JSON responses nest under `models.models` or similar
@@ -61,12 +71,23 @@ export function normalizeCursorAvailableModelsPayload(payload: unknown): CursorA
   if (nestedModels) {
     for (const key of ["models", "items", "list"]) {
       const v = nestedModels[key];
-      if (Array.isArray(v)) candidates.push(...v);
+      if (Array.isArray(v)) {
+        foundArray = true;
+        candidates.push(...v);
+      }
     }
   }
 
-  if (Array.isArray(payload)) candidates.push(...payload);
+  return foundArray ? candidates : null;
+}
 
+function hasRawCursorModelId(item: unknown): boolean {
+  if (typeof item === "string" && item.trim().length > 0) return true;
+  const rec = asRecord(item);
+  return rec !== null && pickModelId(rec) !== null;
+}
+
+function parseCursorCandidates(candidates: readonly unknown[]): CursorAgentModelEntry[] {
   const seen = new Set<string>();
   const out: CursorAgentModelEntry[] = [];
   for (const item of candidates) {
@@ -87,8 +108,32 @@ export function normalizeCursorAvailableModelsPayload(payload: unknown): CursorA
     seen.add(id);
     out.push({ id, name: pickModelName(rec, id), owned_by: "cursor" });
   }
-
   return ensureCursorAutoCatalogEntry(out);
+}
+
+/**
+ * Normalize AvailableModels JSON (Connect JSON or protobuf-json) into catalog rows.
+ * Exported for unit tests.
+ *
+ * Always ensures catalog id `auto` is present (Cursor often returns wire id `default`
+ * only). OmniRoute clients request `cu/auto`; resolveRequestedModel maps it to `default`.
+ */
+export function normalizeCursorAvailableModelsPayload(payload: unknown): CursorAgentModelEntry[] {
+  const candidates = extractCursorModelCandidatesOrNull(payload) ?? [];
+  return parseCursorCandidates(candidates);
+}
+
+function normalizeCursorAvailableModelsPayloadStrict(payload: unknown): CursorAgentModelEntry[] {
+  const candidates = extractCursorModelCandidatesOrNull(payload);
+  if (candidates === null) {
+    throw new CursorInvalidResponseError("Cursor AvailableModels response missing models list");
+  }
+  if (candidates.length > 0 && !candidates.some(hasRawCursorModelId)) {
+    throw new CursorInvalidResponseError(
+      "Cursor AvailableModels response contained no valid model entries"
+    );
+  }
+  return parseCursorCandidates(candidates);
 }
 
 /** OpenCodex-style Cursor Router optimization modes (catalog ids). */
@@ -179,8 +224,13 @@ export async function fetchCursorAvailableModels(
     );
   }
 
-  const payload = await response.json();
-  const models = normalizeCursorAvailableModelsPayload(payload);
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new CursorInvalidResponseError("Cursor AvailableModels returned invalid JSON");
+  }
+  const models = normalizeCursorAvailableModelsPayloadStrict(payload);
   if (models.length === 0) {
     throw new Error("Cursor AvailableModels returned no models");
   }

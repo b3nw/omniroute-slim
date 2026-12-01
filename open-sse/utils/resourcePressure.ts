@@ -1,5 +1,6 @@
 import {
   checkHeapPressureGuard,
+  getGlobalSingleton,
   HEAP_PRESSURE_THRESHOLD_MB,
   tryEmergencyGc,
 } from "./heapPressure.ts";
@@ -242,23 +243,26 @@ export function createResourcePressureRuntime(
   };
 }
 
-let defaultRuntime = createResourcePressureRuntime();
+// Anchored so /healthz and the chat route chunks share one runtime (and GC debounce).
+const defaultRuntime = getGlobalSingleton("omniroute.resourcePressure.defaultRuntime", () => ({
+  current: createResourcePressureRuntime(),
+}));
 
 export function checkResourcePressureGuard(): ResourcePressureGuardResult | null {
-  return defaultRuntime.check();
+  return defaultRuntime.current.check();
 }
 
 export function getResourcePressureObservation(): ResourcePressureObservation {
-  return defaultRuntime.getObservation();
+  return defaultRuntime.current.getObservation();
 }
 
 /** Replaces and disposes the process singleton when configuration is reloaded. */
 export function reloadResourcePressureRuntime(
   options: ResourcePressureRuntimeOptions = {}
 ): ResourcePressureRuntime {
-  defaultRuntime.dispose();
-  defaultRuntime = createResourcePressureRuntime(options);
-  return defaultRuntime;
+  defaultRuntime.current.dispose();
+  defaultRuntime.current = createResourcePressureRuntime(options);
+  return defaultRuntime.current;
 }
 
 export type {

@@ -26,11 +26,16 @@ import {
   isDailyQuotaExhausted,
   isAntigravityClaude55EntitlementFailure,
 } from "@omniroute/open-sse/services/accountFallback.ts";
+import {
+  getTrustedGeminiPreDispatchResponse,
+  isGeminiPreDispatchRateLimitCode,
+} from "@omniroute/open-sse/services/geminiRateLimitTracker.ts";
+import { parseGemini429Details } from "@omniroute/open-sse/services/geminiQuotaSelfHeal.ts";
 import { getCombo, getComboForModel, getModelInfo } from "../services/model";
 import { stripContextWindowSuffix } from "@omniroute/open-sse/services/model.ts";
 import { resolveBareModelToConnectionDefault } from "@omniroute/open-sse/services/model.ts";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
-import { getImageModelEntry, isImageOnlyModel } from "@omniroute/open-sse/config/imageRegistry.ts";
+import { rejectNonChatModel } from "./nonChatModelRejection";
 import { acceptHeaderForcesStream } from "@omniroute/open-sse/utils/aiSdkCompat.ts";
 import {
   applyNoThinkingAlias,
@@ -41,10 +46,15 @@ import {
   handleComboChat,
   resolveComboTargets,
   shouldSkipConnDisable,
+  isUpstreamPreOutputTimeoutResult,
 } from "@omniroute/open-sse/services/combo.ts";
 import type { ComboLike, SingleModelTarget } from "@omniroute/open-sse/services/combo/types.ts";
 import { mergeAbortSignals } from "@omniroute/open-sse/executors/base.ts";
 import { recordComboTargetSelectedConnection } from "@omniroute/open-sse/services/combo/comboAbortReasons.ts";
+import {
+  clearConnectionTimeoutStrikes,
+  recordConnectionTimeoutStrike,
+} from "@omniroute/open-sse/services/combo/connectionTimeoutHealth.ts";
 import { resolveRequestAutoControls } from "@omniroute/open-sse/services/autoCombo/requestControls.ts";
 import { isVerifiedNativeCodexRequest } from "@omniroute/open-sse/config/codexIdentity.ts";
 import { resolveCompressionSettings } from "@omniroute/open-sse/handlers/chatCore/compressionSettings.ts";
@@ -72,7 +82,7 @@ import { rejectPeerRequest } from "@/shared/resilience/peerRouting";
 import { isRuntimeProviderRetirementError } from "@/shared/constants/providerRetirement";
 import { isCommonChatGptWebRetirementError } from "@/shared/constants/chatgptWebRetirement";
 import { deleteHandoff, getHandoff } from "@/lib/db/contextHandoffs";
-import { getComboByName, updateCombo } from "@/lib/db/combos";
+import { updateCombo } from "@/lib/db/combos";
 import { isModelAllowedForKey } from "@/lib/db/apiKeys";
 import { promoteSuccessfulComboModel } from "@/lib/combos/autoPromote";
 import {
@@ -126,6 +136,10 @@ import {
 } from "./reasoningRouting";
 import { createVirtualAutoCombo, resolveAutoRoutingState } from "./autoRouting";
 import { getComboFailureLogError } from "./comboFailureLogging";
+import {
+  createTimeoutEvictionResponseHolder,
+  decidePostDispatchTimeoutAction,
+} from "./postDispatchTimeoutAction";
 
 // Pipeline integration — wired modules
 import { classify429FromError, type FailureKind } from "@/shared/utils/classify429";
@@ -604,25 +618,10 @@ async function handleChatImplementation(
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
 
-  // Reject image-generation models routed to /v1/chat/completions (#6457).
-  // Image-only models live in IMAGE_PROVIDERS (open-sse/config/imageRegistry.ts)
-  // and are served by /v1/images/generations. Forwarding them to a chat upstream
-  // yielded confusing raw provider 400s (e.g. HuggingFace: "not a chat model").
-  // Models such as Codex GPT-5.5 support both chat and image generation, so an
-  // image-registry match is only image-only when the same provider/model pair is
-  // absent from the chat catalog.
-  const imageModel = getImageModelEntry(modelStr);
-  // Exact stored combo names take precedence over colliding bare image aliases.
-  // Keep this narrower than getComboForModel() so mappings and synthetic aliases
-  // retain their existing resolution order.
-  const isExactStoredCombo = imageModel ? Boolean(await getComboByName(modelStr)) : false;
-  if (imageModel && !isExactStoredCombo && isImageOnlyModel(modelStr)) {
-    log.warn("CHAT", `Rejecting image-generation model on chat endpoint: ${modelStr}`);
-    return errorResponse(
-      HTTP_STATUS.BAD_REQUEST,
-      `Model '${modelStr}' is an image-generation model and cannot be used on /v1/chat/completions. Use POST /v1/images/generations instead.`
-    );
-  }
+  // Reject image-only (#6457) and decisions-only (#39) models before policy and credential
+  // selection — see nonChatModelRejection.ts.
+  const nonChatRejection = await rejectNonChatModel(modelStr, log);
+  if (nonChatRejection) return nonChatRejection;
 
   // T04: client-provided external session header has priority over generated fingerprint.
   const externalSessionId = extractExternalSessionId(request.headers);
@@ -1580,6 +1579,11 @@ async function handleSingleModelChat(
     let lastCooldownMs = requestRetryLastCooldownMs;
     let preselectedCredentials = initialPreselectedCredentials;
     initialPreselectedCredentials = null;
+    // Standalone upstream pre-output timeouts rotate to at most one peer; the timed-out
+    // 504 is held until a peer is selected (see createTimeoutEvictionResponseHolder).
+    let timeoutOnlyRotations = 0;
+    const lastTimeoutEvictionResponse = createTimeoutEvictionResponseHolder();
+    let lastGeminiPreDispatchResponse: Response | null = null;
 
     while (true) {
       const selectCredentials = (excluded: Set<string>) =>
@@ -1651,7 +1655,10 @@ async function handleSingleModelChat(
 
       if (runtimeOptions.managedLease && credentials) {
         const leaseError = buildManagedLeaseSelectionErrorResponse(credentials);
-        if (leaseError) return leaseError;
+        if (leaseError) {
+          lastTimeoutEvictionResponse.discard();
+          return leaseError;
+        }
       }
 
       // #9467: also treat the auth layer's allExpired verdict as a no-credentials
@@ -1663,6 +1670,16 @@ async function handleSingleModelChat(
         "allExpired" in credentials ||
         !credentials.connectionId
       ) {
+        // Peer pool exhausted after a timeout-only rotation: surface the original
+        // upstream timeout (504 + selected connection header) and leave the provider
+        // breaker alone — no account was cooled down.
+        const heldTimeoutResponse = lastTimeoutEvictionResponse.take();
+        if (heldTimeoutResponse) return heldTimeoutResponse;
+        if (lastGeminiPreDispatchResponse) {
+          const heldPreDispatch = lastGeminiPreDispatchResponse;
+          lastGeminiPreDispatchResponse = null;
+          return heldPreDispatch;
+        }
         if (credentials?.allRateLimited) {
           const retryDecision = getCooldownAwareRetryDecision({
             retryAfter: credentials.retryAfter,
@@ -1769,6 +1786,8 @@ async function handleSingleModelChat(
         return withSelectedConnectionHeader(noCredsRes, lastFailedConnectionId);
       }
 
+      // A peer was selected: whatever it returns supersedes the held timeout response.
+      lastTimeoutEvictionResponse.discard();
       recordComboTargetSelectedConnection(
         runtimeOptions.modelAbortSignal,
         credentials.connectionId
@@ -1977,6 +1996,7 @@ async function handleSingleModelChat(
         clearModelLock(provider, credentials.connectionId, model);
         const affinityKey = runtimeOptions.sessionAffinityKey;
         clearSessionAffinityTimeoutStrikes(affinityKey, provider, credentials.connectionId);
+        clearConnectionTimeoutStrikes(credentials.connectionId);
         // #14359 — a real upstream success is authoritative for the quota bucket
         // it drew from: arm the healthy override for that scope only.
         markQuotaHealthy(credentials.connectionId, resolveQuotaHealthyScope(provider, model));
@@ -2262,9 +2282,14 @@ async function handleSingleModelChat(
       // TPM/RPD metric name and retry hint live on lines 2-3, after the
       // generic "quota exceeded" preamble on line 1.
       const errorStr = String(result.rawMessage ?? result.error ?? "");
+      const upstreamDetails = (result as { upstreamDetails?: unknown }).upstreamDetails;
+      const isGeminiDaily429 =
+        provider === "gemini" &&
+        result.status === 429 &&
+        parseGemini429Details(upstreamDetails ?? errorStr).isDailyQuota;
       const failureKind =
         result.status === 429
-          ? isSubscriptionQuotaText(errorStr.toLowerCase(), provider)
+          ? isGeminiDaily429 || isSubscriptionQuotaText(errorStr.toLowerCase(), provider)
             ? "quota_exhausted"
             : classify429FromError({ status: result.status, message: errorStr })
           : undefined;
@@ -2357,6 +2382,33 @@ async function handleSingleModelChat(
         continue;
       }
 
+      // Local Gemini pre-dispatch RPM/TPM/RPD/TPD 429: retryable per-connection
+      // rejection without hard account cooldown/lockout — rotate to sibling keys.
+      const isTrustedLocalGeminiPreDispatch =
+        result.status === 429 &&
+        (getTrustedGeminiPreDispatchResponse(result.response) !== null ||
+          isGeminiPreDispatchRateLimitCode(result.errorCode));
+      if (isTrustedLocalGeminiPreDispatch) {
+        const preDispatchResp = withSelectedConnectionHeader(
+          result.response,
+          credentials?.connectionId
+        );
+        if (hasForcedConnection) {
+          return preDispatchResp;
+        }
+        lastGeminiPreDispatchResponse = preDispatchResp;
+        if (typeof result.retryAfterMs === "number" && result.retryAfterMs > 0) {
+          lastCooldownMs = result.retryAfterMs;
+          requestRetryLastCooldownMs = result.retryAfterMs;
+        }
+        excludedConnectionIds.add(credentials.connectionId);
+        lastError = result.error;
+        lastStatus = result.status;
+        requestRetryLastError = result.error;
+        requestRetryLastStatus = result.status;
+        continue;
+      }
+
       // 8. Fallback to next account
       // A3 guard: if 401 and connection has extra keys, skip connection-level disable
       // (key-level failure already recorded in chatCore.ts via T07)
@@ -2384,6 +2436,7 @@ async function handleSingleModelChat(
               ),
               isCombo,
               headers: result.response.headers,
+              upstreamDetails,
             }
           );
 
@@ -2400,18 +2453,56 @@ async function handleSingleModelChat(
         result.status,
         errorStr
       );
-      // #6219: 1st transient 504/524 keeps the sticky pin; a 2nd consecutive one evicts it.
-      if (shouldFallback && runtimeOptions.sessionAffinityKey) {
+      // A provider pre-output timeout skips the cooldown above (shouldFallback false) but
+      // still strikes the connection and the sticky pin (#6219: a 2nd consecutive strike
+      // evicts it). Local queue/execution timeouts and client aborts never qualify.
+      const upstreamPreOutputTimeout =
+        skipConnectionDisable && isUpstreamPreOutputTimeoutResult(result, provider);
+      const timeoutAction = decidePostDispatchTimeoutAction({
+        shouldFallback,
+        upstreamPreOutputTimeout,
+        timeoutEviction: isTimeoutEvictionResult(result),
+        hasSessionAffinityKey: Boolean(runtimeOptions.sessionAffinityKey),
+        isCombo,
+        comboName,
+        emergencyFallbackTried: Boolean(runtimeOptions.emergencyFallbackTried),
+        hasForcedConnection,
+        isClaude55EntitlementDenial,
+        timeoutOnlyRotations,
+      });
+      if (timeoutAction.recordConnectionStrike) {
+        recordConnectionTimeoutStrike(credentials.connectionId);
+      }
+      if (timeoutAction.pinAction && runtimeOptions.sessionAffinityKey) {
         try {
-          const evictPin = isTimeoutEvictionResult(result)
-            ? recordSessionAffinityTimeoutStrike
-            : evictSessionAccountAffinityForConnection;
+          const evictPin =
+            timeoutAction.pinAction === "timeout_strike"
+              ? recordSessionAffinityTimeoutStrike
+              : evictSessionAccountAffinityForConnection;
           evictPin(runtimeOptions.sessionAffinityKey, provider, credentials.connectionId);
         } catch {
           // best-effort: selection also excludes this connection for the current retry.
         }
       }
-      if (shouldFallback && (!hasForcedConnection || isClaude55EntitlementDenial)) {
+      if (timeoutAction.next === "timeout_rotate") {
+        timeoutOnlyRotations += 1;
+        log.warn(
+          "AUTH",
+          `Account ${accountId}... timed out before first output (${result.status}), trying one peer`
+        );
+        lastTimeoutEvictionResponse.hold(
+          withSelectedConnectionHeader(result.response, credentials?.connectionId)
+        );
+        excludedConnectionIds.add(credentials.connectionId);
+        lastError = result.error;
+        lastStatus = result.status;
+        continue;
+      }
+      if (timeoutAction.next === "return_timeout") {
+        // Combo / forced / emergency paths own target failover; keep the typed 504.
+        return withSelectedConnectionHeader(result.response, credentials?.connectionId);
+      }
+      if (timeoutAction.next === "rotate") {
         if (Number.isFinite(cooldownMs) && cooldownMs > 0) {
           lastCooldownMs = cooldownMs;
           requestRetryLastCooldownMs = cooldownMs;

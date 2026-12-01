@@ -9,7 +9,10 @@
  */
 
 import crypto from "crypto";
-import { registerMemoryPressureEvictor } from "@omniroute/open-sse/utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "@omniroute/open-sse/utils/heapPressure.ts";
 
 /**
  * @typedef {Object} CacheEntry
@@ -245,6 +248,10 @@ function ensurePromptCacheSweep() {
 registerMemoryPressureEvictor("cacheLayer.promptCache", () => {
   promptCacheState.promptCache?.clear();
   stopPromptCacheSweep();
+});
+registerMemoryStoreInspector("cacheLayer.promptCache", () => {
+  const stats = promptCacheState.promptCache?.getStats();
+  return { entries: stats?.size ?? 0, bytes: stats?.bytes, cap: stats?.maxSize };
 });
 
 /**

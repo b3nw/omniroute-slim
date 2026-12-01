@@ -38,6 +38,7 @@ import {
 } from "../providerPageUtils";
 import { type ConnectionRowConnection } from "./components/ConnectionRow";
 import { useProviderConnections } from "./hooks/useProviderConnections";
+import { useConnectionQuotaRefresh } from "./hooks/useConnectionQuotaRefresh";
 import { useProviderSettings } from "./hooks/useProviderSettings";
 import { useProviderModels } from "./hooks/useProviderModels";
 import { useCommandCodeAuth } from "./hooks/useCommandCodeAuth";
@@ -140,7 +141,7 @@ export default function ProviderDetailPageClient() {
     setBatchDeleteConfirmOpen,
     setBatchTestResults,
     setProviderNode,
-    fetchConnections,
+    fetchConnections: fetchConnectionsWithResult,
     fetchProxyConfig,
     deleteConfirm,
     handleUpdateConnectionStatus,
@@ -169,6 +170,14 @@ export default function ProviderDetailPageClient() {
     getAttachmentFilename,
     PAGE_SIZE,
   } = useProviderConnections(providerId, isCompatible, isSearchProvider);
+  const fetchConnections = useCallback(async () => {
+    await fetchConnectionsWithResult();
+  }, [fetchConnectionsWithResult]);
+  const quotaRefresh = useConnectionQuotaRefresh(
+    providerId,
+    connections,
+    fetchConnectionsWithResult
+  );
 
   const {
     codexGlobalServiceMode,
@@ -202,7 +211,16 @@ export default function ProviderDetailPageClient() {
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
   const notify = useNotificationStore();
 
-  // Phase 1i: external link flow — placed after notify/fetchConnections are defined
+  const providerInfo = resolveDashboardProviderInfo(providerId, {
+    providerNode,
+    compatibleLabels: {
+      ccCompatibleName: t("ccCompatibleLabel"),
+      anthropicCompatibleName: t("anthropicCompatibleName"),
+      openAiCompatibleName: t("openaiCompatibleName"),
+    },
+  });
+
+  // Phase 1i: external link flow — placed after notify/fetchConnections/providerInfo are defined
   const {
     externalLinkModalOpen,
     setExternalLinkModalOpen,
@@ -212,21 +230,17 @@ export default function ProviderDetailPageClient() {
     externalLinkCopied,
     externalLinkCopy,
     openExternalLinkFlow,
-  } = useExternalLinkFlow({ providerId, notify, fetchConnections });
+  } = useExternalLinkFlow({
+    providerId,
+    providerName: providerInfo?.name || providerId,
+    notify,
+    fetchConnections,
+  });
 
   const setShowOAuthModal = (show: boolean, connectionRow?: ConnectionRowConnection) => {
     _setShowOAuthModal(show);
     setReauthConnection(show && connectionRow ? connectionRow : null);
   };
-
-  const providerInfo = resolveDashboardProviderInfo(providerId, {
-    providerNode,
-    compatibleLabels: {
-      ccCompatibleName: t("ccCompatibleLabel"),
-      anthropicCompatibleName: t("anthropicCompatibleName"),
-      openAiCompatibleName: t("openaiCompatibleName"),
-    },
-  });
 
   const { website: providerHeaderWebsite, isReferralLink } = resolveProviderHeaderLink(
     providerInfo?.website,
@@ -632,6 +646,7 @@ export default function ProviderDetailPageClient() {
               gateConnectionFlow={gateConnectionFlow}
               openApiKeyAddFlow={openApiKeyAddFlow}
               openPrimaryAddFlow={openPrimaryAddFlow}
+              openExternalLinkFlow={openExternalLinkFlow}
               handleOpenCommandCodeConnect={handleOpenCommandCodeConnect}
               onOpenOAuthModal={() => setShowOAuthModal(true)}
               onOpenImportCodex={() => setImportCodexModalOpen(true)}
@@ -696,6 +711,7 @@ export default function ProviderDetailPageClient() {
                 handleToggleSelectAll={handleToggleSelectAll}
                 handleDistributeProxies={handleDistributeProxies}
                 cpaProviderEnabled={cpaProviderEnabled}
+                {...quotaRefresh}
                 onOpenEditModal={(conn) => {
                   setSelectedConnection(conn);
                   setShowEditModal(true);

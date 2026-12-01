@@ -1,5 +1,8 @@
 import { getDbInstance } from "../../src/lib/db/core.ts";
-import { registerMemoryPressureEvictor } from "../utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "../utils/heapPressure.ts";
 
 const MAX_SIGNATURES = 1000;
 const MAX_PERSISTED_SIGNATURES = 2_000;
@@ -99,6 +102,10 @@ registerMemoryPressureEvictor("geminiThoughtSignatures.memory", () => {
   signatures.clear();
   stopMemorySweep();
 });
+registerMemoryStoreInspector("geminiThoughtSignatures.memory", () => ({
+  entries: signatures.size,
+  cap: MAX_SIGNATURES,
+}));
 
 function serializePersistedEntry(entry: PersistedEntry): string {
   return JSON.stringify(entry);

@@ -14,7 +14,7 @@ function isHttpUrl(value: string): boolean {
 }
 
 const CODEX_REASONING_EFFORT_VALUES = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
-const REQUEST_DEFAULT_SERVICE_TIER_VALUES = new Set(["default", "priority", "fast", "flex"]);
+const REQUEST_DEFAULT_SERVICE_TIER_VALUES = new Set(["default", "priority", "fast", "flex", "ultrafast"]);
 const CODEX_FINGERPRINT_MODE_VALUES = new Set(["off", "device", "session", "full"]);
 const CACHE_PASSTHROUGH_VALUES = new Set(["strip", "openai-format", "claude-format"]);
 const PEAK_HOUR_PROTECTION_MODES = new Set(["block", "avoid"]);
@@ -101,6 +101,21 @@ function validateForceStream(value: unknown, ctx: z.RefinementCtx): void {
     message: "providerSpecificData.forceStream must be a boolean",
     path: ["forceStream"],
   });
+}
+
+// Per-connection OAuth client (e.g. set by an extension's edit-connection fields). null is
+// accepted because some imports store `clientId: null` and the edit modal round-trips it.
+function validateOAuthClientCredentials(data: Record<string, unknown>, ctx: z.RefinementCtx): void {
+  for (const key of ["clientId", "clientSecret"] as const) {
+    const value = data[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.length <= 500) continue;
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `providerSpecificData.${key} must be a string up to 500 chars`,
+      path: [key],
+    });
+  }
 }
 
 function validateCacheBlock(data: Record<string, unknown>, ctx: z.RefinementCtx): void {
@@ -397,6 +412,7 @@ export function validateProviderSpecificData(
 
   validateCacheBlock(data, ctx);
   validateForceStream(data.forceStream, ctx);
+  validateOAuthClientCredentials(data, ctx);
 
   const consoleApiKey = data.consoleApiKey;
   if (consoleApiKey !== undefined && consoleApiKey !== null && typeof consoleApiKey !== "string") {
@@ -430,6 +446,26 @@ export function validateProviderSpecificData(
     });
   }
 
+  const inferxTenantId = data.inferxTenantId;
+  if (
+    inferxTenantId !== undefined &&
+    inferxTenantId !== null &&
+    typeof inferxTenantId !== "string"
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "providerSpecificData.inferxTenantId must be a string",
+      path: ["inferxTenantId"],
+    });
+  }
+  if (typeof inferxTenantId === "string" && inferxTenantId.length > 256) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "providerSpecificData.inferxTenantId must be at most 256 characters",
+      path: ["inferxTenantId"],
+    });
+  }
+
   for (const key of ["openCodeGoWorkspaceId", "opencodeGoWorkspaceId", "workspaceId"] as const) {
     const value = data[key];
     if (value !== undefined && value !== null && typeof value !== "string") {
@@ -460,6 +496,8 @@ export function validateProviderSpecificData(
     "alibabaConsoleSecToken",
     "qwenCloudCookie",
     "qwenCloudSecToken",
+    "inferxSessionCookie",
+    "inferxCookie",
   ] as const) {
     const value = data[key];
     if (value !== undefined && value !== null && typeof value !== "string") {

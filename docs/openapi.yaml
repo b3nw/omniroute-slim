@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: OmniRoute API
-  version: 3.8.52
+  version: 3.8.55
   description: |
     OmniRoute is a local-first AI API proxy router. It provides an OpenAI-compatible
     endpoint that routes requests to multiple AI providers with load balancing,
@@ -41,6 +41,8 @@ tags:
     description: Content moderation
   - name: Rerank
     description: Document reranking
+  - name: Decisions
+    description: Typed decisions — System One (Jev), native OpenAI and Gemini Decisions
   - name: Search
     description: Unified web, news, and X search
   - name: Models
@@ -84,6 +86,8 @@ tags:
     description: Cloud worker authentication and sync
   - name: Fallback
     description: Fallback chain management
+  - name: Intelligence
+    description: Model intelligence (task-fitness) sources and user overrides
   - name: Telemetry
     description: Telemetry and token health monitoring
 paths:
@@ -472,6 +476,13 @@ paths:
         `xquik_search` resolve to the same provider.
         AnySearch (`anysearch-search`, aliases `anysearch` / `anysearch_search`)
         provides free fallback-only web search.
+        Codex Web Search (`codex-search`, alias `codex_search`) reuses connected
+        Codex (ChatGPT) accounts. Name it explicitly to use it; automatic selection
+        (a credentialed last resort before keyless search) needs the
+        `CODEX_SEARCH_AUTO_FALLBACK_ENABLED` feature flag, off by default.
+        It spends subscription quota (not a free API), typically takes 10–40 seconds,
+        and uses a 60-second timeout.
+        Time range and domain filters are instruction hints, not hard filters.
       security:
         - BearerAuth: []
       requestBody:
@@ -1135,6 +1146,173 @@ paths:
             cost is computed per search-unit when pricing is available,
             otherwise `0` (fail-open).
 
+  /api/v1/systemone:
+    post:
+      tags: [Decisions]
+      summary: System One typed decisions
+      description: >-
+        One `state` plus typed `questions` (`noul` / `choice` / `score`); the
+        backend is selected by the model id — `typesafe/jev-*` or a bare `jev-*`
+        alias routes natively to api.typesafe.ai, `openrouter/<vendor>/<model>`
+        routes to OpenRouter's alpha decisions endpoint. The API key's model
+        policy is checked on the provider-qualified model, and credential
+        selection stays inside the key's connection scope (an empty scope is
+        refused). Answers, probabilities and usage pass through untouched.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state, questions]
+              properties:
+                model:
+                  type: string
+                  example: typesafe/jev-latest
+                state:
+                  description: Decision context — a string or an object map.
+                questions:
+                  type: object
+                  description: Question id → typed question (noul / choice / score).
+      responses:
+        "200":
+          description: >-
+            Upstream passthrough `{ model, answers, usage }` with calibrated
+            probabilities. Carries the `X-OmniRoute-*` cost-telemetry headers.
+        "400":
+          description: >-
+            Unknown decisions model, invalid or overly complex JSON body, or no
+            active credentials.
+        "401":
+          description: Missing or invalid gateway API key, or provider credentials expired.
+        "403":
+          description: Model, endpoint category or connection scope not allowed for the API key.
+        "413":
+          description: Request body over 4 MiB (declared or streamed).
+        "429":
+          description: All provider connections rate limited.
+    get:
+      tags: [Decisions]
+      summary: List System One decision models
+      description: Decision entries (`type` = `decisions`) from the unified model catalog.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Model list (same shape as GET /api/v1/models).
+
+  /api/v1/systemone/models:
+    get:
+      tags: [Decisions]
+      summary: Decision-model catalog (System One and native Decisions)
+      description: >-
+        The decision models the caller can be served, one list for every wire
+        format. Each row carries `api_format`: `systemone` rows are served by
+        POST /api/v1/systemone, `decisions` (`openai/gpt-6-luna`) and
+        `gemini-decisions` (`gemini/gemini-decision-1`, listed whenever an active
+        `gemini` connection or `GEMINI_API_KEY` is inside the key's scope) rows
+        by POST /api/v1/decisions. `limit` and `after` page the final list
+        (`has_more`, `last_id`). Reads no credential and calls no upstream. The
+        `X-OmniRoute-Catalog-Status` header is `complete`, `partial` or
+        `unavailable` (HTTP 503).
+      security:
+        - BearerAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1 }
+        - in: query
+          name: after
+          schema: { type: string }
+          description: Id of the last row of the previous page.
+      responses:
+        "200":
+          description: Model list with `api_format` per row.
+        "403":
+          description: The API key's endpoint allowlist does not include `decisions`.
+        "503":
+          description: Decision model catalog unavailable.
+
+  /api/v1/decisions:
+    post:
+      tags: [Decisions]
+      summary: Native OpenAI and Gemini Decisions
+      description: >-
+        Native Decisions, dispatched by model; each keeps its own wire schema and
+        is never translated to or from chat or System One.
+        `openai/gpt-6-luna` (or bare `gpt-6-luna`): OpenAI Decisions
+        `{ model, input, questions[] }` served by an `openai` connection through
+        the guarded decision transport (no retries, no redirects, 5 s timeout,
+        64 KB answer cap, 4 MiB request cap).
+        `gemini/gemini-decision-1` (or bare `gemini-decision-1`): Google AI
+        Studio Decisions `{ model, input, questions: { <id>: noul | choice |
+        score } }` sent to generativelanguage.googleapis.com with the `gemini`
+        connection's key (up to 4 attempts; a project-scoped 429 skips sibling
+        keys of the same Google Cloud project; Gemini RPM/RPD/TPM quotas are
+        reserved before dispatch; 145 MiB request cap). The API key's model
+        policy is checked on the provider-qualified model, and credential
+        selection stays inside the key's connection scope.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, input, questions]
+              properties:
+                model:
+                  type: string
+                  example: gemini/gemini-decision-1
+                input:
+                  description: >-
+                    A string, or (OpenAI) message / tool items, or (Gemini) text
+                    and media blocks.
+                questions:
+                  description: >-
+                    OpenAI — an ordered array of `predicate` / `choice` / `score`
+                    questions; Gemini — an object map of `noul` / `choice` /
+                    `score` questions.
+      responses:
+        "200":
+          description: >-
+            Upstream `{ answers, usage }` untouched. Carries the `X-OmniRoute-*`
+            telemetry headers (Gemini adds `X-OmniRoute-Decisions-Attempts`).
+        "400":
+          description: >-
+            Invalid or overly complex JSON body (checked on the raw bytes before
+            parsing), unknown Decisions model or unusable connection base URL.
+        "401":
+          description: Missing or invalid gateway API key, or provider credentials expired.
+        "403":
+          description: Model, endpoint category or connection scope not allowed for the API key.
+        "413":
+          description: Request body over the model's cap (OpenAI 4 MiB, Gemini 145 MiB).
+        "415":
+          description: Gemini Decisions require `Content-Type` application/json.
+        "429":
+          description: Rate limited (upstream, local Gemini quota or all connections).
+        "502":
+          description: Upstream error, oversized or malformed answer.
+        "504":
+          description: Upstream timeout.
+    get:
+      tags: [Decisions]
+      summary: List native Decisions models
+      description: >-
+        The native (`decisions` / `gemini-decisions`) rows of the decision-model
+        catalog — same paging and status header as GET /api/v1/systemone/models.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Model list with `api_format` per row.
+        "403":
+          description: The API key's endpoint allowlist does not include `decisions`.
+
   /api/v1:
     get:
       tags: [System]
@@ -1468,6 +1646,133 @@ paths:
           description: Created API key (includes full key value)
         "401":
           description: Authentication required
+
+  /api/keys/import:
+    post:
+      tags: [API Keys]
+      summary: Import a caller-supplied API key without replacing existing keys
+      description: |
+        Uses the same management authentication as POST /api/keys: dashboard session,
+        local CLI credential, manage/admin-scoped API key, or an admin oma_ access token.
+        read/write oma_ tokens are insufficient. When login is disabled, inference-only
+        imports may be anonymous, but importing manage/admin scopes requires a real
+        management credential, including retries against an existing management-scoped key.
+
+        Accepts a 32–256 character ASCII key beginning with sk-, followed only by
+        A–Z, a–z, 0–9, underscore or hyphen. No machine-id or CRC validation is performed.
+        Whitespace is rejected, never trimmed. Configured environment API keys and the
+        internal self-loop credential cannot be imported because they bypass row policy.
+
+        An explicit existing id with the same key returns 200 and the existing
+        stored policy without mutation; requested name/policy changes are ignored.
+        An existing id with a different value, a retired/previously used id, or the
+        same value at another id returns 409 without disclosing another id. Without
+        id, a UUID is generated and duplicate values return 409, not 200. New
+        imports return 201. No rekey is performed.
+
+        Identity checks and the complete policy insert run in one synchronous SQLite
+        IMMEDIATE transaction. Uses create-key defaults and scope normalization (adds
+        self:usage and removes duplicates). Unknown fields, including isActive, are
+        ignored just as on create; change active state through the existing PATCH route.
+        No settings, providers, combos or session state is imported. Cloud sync is
+        best-effort, outbound-only (never mutating local provider connections), and
+        asynchronous for new imports only. The key is stored like keys
+        minted by POST /api/keys. Responses contain only id/name, a masked key and
+        whitelisted stored policy fields, never the full secret, hash, key prefix column
+        or machine identifier.
+      security:
+        - ManagementSessionAuth: []
+        - BearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, key]
+              description: |
+                modelAccessMode all requires empty/omitted allowedModels; lease:exclusive
+                requires connections. Without a mode, nonempty allowedModels implies
+                restricted, otherwise all. Omitted combos default to ["combo/*"]; explicit []
+                denies all combos. Zero/null usage limits mean no cap for that period.
+                Unknown fields ignored.
+              properties:
+                id:
+                  type: string
+                  format: uuid
+                key:
+                  type: string
+                  minLength: 32
+                  maxLength: 256
+                  pattern: '^sk-[A-Za-z0-9_-]+$(?![\s\S])'
+                  writeOnly: true
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                modelAccessMode:
+                  type: string
+                  enum: [all, restricted]
+                allowedModels:
+                  type: array
+                  maxItems: 1000
+                  items: { type: string, minLength: 1 }
+                allowedCombos:
+                  type: array
+                  maxItems: 500
+                  items: { type: string, minLength: 1, maxLength: 200 }
+                allowedConnections:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items: { type: string, format: uuid }
+                scopes:
+                  type: array
+                  maxItems: 32
+                  items: { type: string, minLength: 1, maxLength: 64 }
+                noLog: { type: boolean, default: false }
+                allowUsageCommand: { type: boolean, default: false }
+                usageLimitEnabled: { type: boolean, default: false }
+                dailyUsageLimitUsd:
+                  type: [number, string, "null"]
+                  description: Nonnegative number or numeric string; zero/null clears the cap
+                weeklyUsageLimitUsd:
+                  type: [number, string, "null"]
+                  description: Nonnegative number or numeric string; zero/null clears the cap
+                chaosModeEnabled: { type: boolean, default: false }
+                expiresAt:
+                  type: [string, "null"]
+                  format: date-time
+      responses:
+        "200":
+          description: |
+            Idempotent retry, no mutation. Returns existing id, name, masked key and stored
+            policy (model/connection/combo access, scopes, active/banned/revoked/expiry state,
+            logging, rate/usage/session/IP limits, endpoints, proxy, stream/cache/compression
+            policy). Never returns key hash.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportedApiKey"
+        "201":
+          description: New fully configured key imported; same masked response fields as 200
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportedApiKey"
+        "400":
+          description: Malformed JSON or invalid key, UUID, name or create-policy fields/refinements
+        "401":
+          description: Missing required credential or invalid/expired oma_ access token
+        "403":
+          description: Invalid management API key or insufficient API-key/access-token scope
+        "409":
+          description: ID/value conflict, retired/previously used ID, duplicate value or reserved credential; no other ID disclosed
+        "500":
+          description: Sanitized import/storage failure; transaction rolls back on insertion failure
+        "503":
+          description: Management authentication backend temporarily unavailable
 
   /api/keys/{id}:
     get:
@@ -4895,6 +5200,87 @@ paths:
             `/login?oidc_error={missing_code|invalid_state|not_configured|token_exchange|token_response|no_id_token|subject_not_allowed|id_token_invalid|server_misconfigured}`
             on failure.
 
+  /api/intelligence/overrides:
+    delete:
+      tags:
+        - Intelligence
+      summary: "DELETE intelligence › overrides"
+      description: Removes a `user_override` fitness entry for a model and task category. `model` and `category` come from the query string or a JSON body. Routing aliases (`code`, `reasoning`, `math`, `creative`, `simple`, `medium`, `general`) are canonicalized to their stored category (`coding`, `analysis`, `default`). Idempotent.
+      parameters:
+        - in: query
+          name: model
+          schema: { type: string }
+        - in: query
+          name: category
+          schema:
+            type: string
+            enum:
+              [
+                coding,
+                review,
+                planning,
+                analysis,
+                debugging,
+                documentation,
+                default,
+                code,
+                reasoning,
+                math,
+                creative,
+                simple,
+                medium,
+                general,
+              ]
+      responses:
+        "200":
+          description: Override removed (`deleted` is false when none existed)
+        "400":
+          description: model or category missing or invalid
+        "401":
+          description: Management authentication required
+    post:
+      tags:
+        - Intelligence
+      summary: "POST intelligence › overrides"
+      description: Sets a `user_override` fitness score (0..1) for a model and task category and invalidates the in-memory fitness cache. Routing aliases (`code` → `coding`, `reasoning`/`math` → `analysis`, `creative`/`simple`/`medium`/`general` → `default`) are canonicalized before storage.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, category, score]
+              additionalProperties: false
+              properties:
+                model: { type: string, minLength: 1 }
+                category:
+                  type: string
+                  enum:
+                    [
+                      coding,
+                      review,
+                      planning,
+                      analysis,
+                      debugging,
+                      documentation,
+                      default,
+                      code,
+                      reasoning,
+                      math,
+                      creative,
+                      simple,
+                      medium,
+                      general,
+                    ]
+                score: { type: number, minimum: 0, maximum: 1 }
+      responses:
+        "200":
+          description: Override stored (entry.category reflects the canonical stored category)
+        "400":
+          description: Invalid request body
+        "401":
+          description: Management authentication required
+
   /api/init:
     get:
       tags: [System]
@@ -6589,6 +6975,48 @@ components:
             requestId: 0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d
 
   schemas:
+    ImportedApiKey:
+      type: object
+      additionalProperties: false
+      required: [id, name, key, scopes, modelAccessMode, isActive]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        key: { type: string, description: Masked key only; never a usable bearer }
+        modelAccessMode: { type: string, enum: [all, restricted] }
+        allowedModels: { type: array, items: { type: string } }
+        blockedModels: { type: array, items: { type: string } }
+        allowedCombos: { type: array, items: { type: string } }
+        allowedConnections: { type: array, items: { type: string } }
+        allowedQuotas: { type: array, items: { type: string } }
+        scopes: { type: array, items: { type: string } }
+        noLog: { type: boolean }
+        autoResolve: { type: boolean }
+        isActive: { type: boolean }
+        isBanned: { type: boolean }
+        revokedAt: { type: [string, "null"] }
+        expiresAt: { type: [string, "null"] }
+        accessSchedule: { type: [object, "null"] }
+        maxRequestsPerDay: { type: [integer, "null"] }
+        maxRequestsPerMinute: { type: [integer, "null"] }
+        throttleDelayMs: { type: [integer, "null"] }
+        rateLimits: { type: [array, "null"], items: { type: object } }
+        maxSessions: { type: integer }
+        ipAllowlist:
+          description: Stored IP allowlist representation
+          type: [string, array, "null"]
+          items: { type: string }
+        proxyId: { type: [string, "null"] }
+        allowedEndpoints: { type: array, items: { type: string } }
+        streamDefaultMode: { type: string, enum: [legacy, json] }
+        cacheDefaultMode: { type: string, enum: [legacy, bypass] }
+        disableNonPublicModels: { type: boolean }
+        allowUsageCommand: { type: boolean }
+        usageLimitEnabled: { type: boolean }
+        dailyUsageLimitUsd: { type: [number, "null"] }
+        weeklyUsageLimitUsd: { type: [number, "null"] }
+        chaosModeEnabled: { type: boolean }
+        compressionEnabled: { type: boolean }
     ExclusiveConnectionLeaseLifecycle:
       type: object
       required: [state, generation, acquiredAt, renewedAt, expiresAt]

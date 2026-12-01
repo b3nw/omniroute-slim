@@ -228,7 +228,58 @@ export interface RegistryEntry {
    * via providerSpecificData.targetFormat; ver config/providers/alternateFormats.ts.
    */
   alternateFormats?: import("./alternateFormats.ts").AlternateFormat[];
+
+  // ── Pluggable extension hooks ──
+  // Optional behavior overrides consumed by the executor, fallback, combo and
+  // token-refresh layers. Entries that omit them keep the default behavior.
+
+  /** Disable automatic intra-URL upstream retries (e.g. for strict rate limits). */
+  skipUpstreamRetry?: boolean;
+  /** Rewrite non-OK upstream responses into a canonical shape (e.g. a 429 body). */
+  normalizeErrorResponse?: (response: Response) => Promise<Response> | Response;
+  /** Overrides the default account-wide vs per-model quota tracking decision. */
+  hasPerModelQuota?: boolean;
+  /**
+   * Custom quota exhaustion predicate for combo failover. `parsedText` is the extracted error
+   * message; `structuredError` is the upstream JSON `error` object verbatim when present.
+   */
+  isQuotaExhaustion?: (
+    response: Response,
+    parsedText: string,
+    structuredError?: unknown
+  ) => Promise<boolean> | boolean;
+  /**
+   * Scope locked out when a combo target hits a rate-limited (non request-scoped) 429: only the
+   * failing connection, or every remaining target on the provider.
+   */
+  exhaustionScope?: "connection" | "provider";
+  /** Provider-specific model ID aliases (e.g. preview redirects), applied after alias resolution. */
+  modelAliases?: Record<string, string>;
+  /** Lead time before access-token expiry at which a refresh is triggered. */
+  refreshLeadMs?: number;
+  /**
+   * Custom OAuth access-token refresh. Returning null signals a (retryable) failed refresh;
+   * `{ error: "unrecoverable_refresh_error", code }` signals a dead refresh token.
+   */
+  refreshTokenHandler?: (
+    credentials: Record<string, unknown>,
+    log: import("../../services/tokenRefresh/shared.ts").RefreshLogger,
+    proxyConfig: Record<string, unknown> | null
+  ) => Promise<RefreshTokenHandlerResult | null>;
 }
+
+/** Result of a RegistryEntry.refreshTokenHandler call. */
+export type RefreshTokenHandlerResult =
+  | {
+      accessToken: string;
+      expiresIn?: number;
+      /** Rotated refresh token, when the upstream issues a new one. */
+      refreshToken?: string;
+      expiresAt?: string;
+      projectId?: string;
+      providerSpecificData?: Record<string, unknown>;
+    }
+  | { error: string; code?: string };
 
 /**
  * Build a standard OpenAI-compatible provider registry entry.

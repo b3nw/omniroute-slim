@@ -33,6 +33,9 @@ test("admin-mutation prefixes: GET stays read, mutations become admin", () => {
   assert.equal(inferRequiredScope("DELETE", "/api/providers/openai"), "admin");
   // cli-tools/apply writes to the host fs
   assert.equal(inferRequiredScope("POST", "/api/cli-tools/apply"), "admin");
+  // key import can mint manage-scoped keys; plain /api/keys stays method-inferred
+  assert.equal(inferRequiredScope("POST", "/api/keys/import"), "admin");
+  assert.equal(inferRequiredScope("POST", "/api/keys/import/"), "admin");
 });
 
 test("a brand-new mutating route is write by default (not admin)", () => {

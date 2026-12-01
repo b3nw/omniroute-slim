@@ -14,8 +14,204 @@
  */
 
 import React, { useState } from "react";
+import { isSelfHostedChatProvider } from "@/shared/constants/providers";
+import {
+  hasExplicitEndpointList,
+  toCanonicalProviderModelEndpoints,
+} from "@/shared/constants/modelSupportedEndpoints";
 import { providerText, type ProviderMessageTranslator } from "../providerPageHelpers";
 import { extractImportWarning } from "./modelImportWarning";
+
+/**
+ * `/models` import URL. Self-hosted passthrough providers (ollama-local,
+ * lm-studio, ...) keep their embedding/image models (#11088), so they skip the
+ * chat-only projection every other provider still applies (#11271).
+ */
+export function buildImportModelsUrl(importTargetId: string, providerId: string): string {
+  const chatOnly = isSelfHostedChatProvider(providerId) ? "" : "&chatOnly=true";
+  return `/api/providers/${encodeURIComponent(importTargetId)}/models?refresh=true${chatOnly}`;
+}
+
+/** `providerModelMutationSchema` apiFormat values, plus the discovery aliases that map onto them. */
+const PROVIDER_MODEL_API_FORMATS = new Set([
+  "chat-completions",
+  "responses",
+  "embeddings",
+  "rerank",
+  "audio-transcriptions",
+  "audio-speech",
+  "images-generations",
+  "video",
+]);
+const API_FORMAT_ALIASES: Record<string, string> = {
+  images: "images-generations",
+  videos: "video",
+  embedding: "embeddings",
+  chat: "chat-completions",
+};
+
+export interface ImportableModelLike {
+  id?: string;
+  name?: string;
+  model?: string;
+  apiFormat?: unknown;
+  supportedEndpoints?: unknown;
+}
+
+function toProviderModelApiFormat(apiFormat: unknown): string | undefined {
+  if (typeof apiFormat !== "string") return undefined;
+  const key = apiFormat.trim().toLowerCase();
+  const normalized = Object.hasOwn(API_FORMAT_ALIASES, key) ? API_FORMAT_ALIASES[key] : key;
+  return PROVIDER_MODEL_API_FORMATS.has(normalized) ? normalized : undefined;
+}
+
+/**
+ * `POST /api/provider-models` body with schema-valid apiFormat / endpoint tags only.
+ * Null when discovery sent explicit tags none of which is canonical (e.g. only
+ * `/v1/moderations`): omitting them would let the schema default the model to chat.
+ */
+export function buildProviderModelImportPayload(providerId: string, model: ImportableModelLike) {
+  const modelId = model.id || model.name || model.model || "";
+  const apiFormat = toProviderModelApiFormat(model.apiFormat);
+  const supportedEndpoints = toCanonicalProviderModelEndpoints(model.supportedEndpoints);
+  if (hasExplicitEndpointList(model.supportedEndpoints) && !supportedEndpoints) return null;
+  return {
+    provider: providerId,
+    modelId,
+    modelName: model.name || modelId,
+    source: "imported" as const,
+    ...(apiFormat ? { apiFormat } : {}),
+    ...(supportedEndpoints ? { supportedEndpoints } : {}),
+  };
+}
+
+export type PersistImportedModelResult =
+  { ok: true } | { ok: false; skipped: true } | { ok: false; status: number; error: string };
+
+export interface PersistImportedModelParams {
+  providerId: string;
+  providerStorageAlias: string;
+  model: ImportableModelLike;
+  modelAliases: Record<string, string>;
+  handleSetAlias: (modelId: string, alias: string, providerAlias: string) => Promise<void>;
+  fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
+}
+
+async function readSaveError(res: Response): Promise<string> {
+  const text = await res.text().catch(() => "");
+  try {
+    const { error } = JSON.parse(text) as { error?: string | { message?: string } };
+    const message = typeof error === "string" ? error : error?.message;
+    if (message) return message;
+  } catch {
+    // Non-JSON error body: report the raw text.
+  }
+  return text.trim() || `HTTP ${res.status}`;
+}
+
+/** Saved-model body, or null when it is empty / not JSON. */
+async function readJsonOrNull(res: Response): Promise<{ model?: { isHidden?: unknown } } | null> {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Save one imported model; its alias is set only once the save actually persisted. */
+export async function persistImportedModel({
+  providerId,
+  providerStorageAlias,
+  model,
+  modelAliases,
+  handleSetAlias,
+  fetchImpl = fetch,
+}: PersistImportedModelParams): Promise<PersistImportedModelResult> {
+  const payload = buildProviderModelImportPayload(providerId, model);
+  if (!payload || !payload.modelId) return { ok: false, skipped: true };
+  const { modelId } = payload;
+  const saveRes = await fetchImpl("/api/provider-models", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!saveRes.ok) {
+    return { ok: false, status: saveRes.status, error: await readSaveError(saveRes) };
+  }
+  // Provider default-hidden: a hidden import must not get a routable alias.
+  const added = await readJsonOrNull(saveRes);
+  const baseAlias = modelId.split("/").pop() || modelId;
+  if (!modelAliases[baseAlias] && added?.model?.isHidden !== true) {
+    await handleSetAlias(modelId, baseAlias, providerStorageAlias);
+  }
+  return { ok: true };
+}
+
+export interface ImportCompletionCounts {
+  importedCount: number;
+  failedCount: number;
+  skippedCount: number;
+}
+
+export interface ImportCompletionUpdate {
+  phase: "done" | "error";
+  status: string;
+  log: string;
+  error: string;
+}
+
+/**
+ * Final import status. Failed saves and models skipped for unsupported endpoint
+ * tags are reported as such, never as "already exists" (that only fits 0/0/0).
+ */
+export function buildImportCompletionUpdate(
+  counts: ImportCompletionCounts,
+  t: ProviderMessageTranslator
+): ImportCompletionUpdate {
+  const { importedCount, failedCount, skippedCount } = counts;
+  if (importedCount > 0) {
+    return {
+      phase: "done",
+      status: t("importSuccessCount", { count: importedCount }),
+      log: t("importDoneCount", { count: importedCount }),
+      error: "",
+    };
+  }
+  if (failedCount > 0) {
+    const summary =
+      skippedCount > 0
+        ? providerText(
+            t,
+            "importFailedSkippedSummary",
+            "Failed to import {failedCount} model(s) ({skippedCount} skipped)",
+            { failedCount, skippedCount }
+          )
+        : providerText(t, "importFailedSummary", "Failed to import {failedCount} model(s)", {
+            failedCount,
+          });
+    return {
+      phase: "error",
+      status: providerText(t, "failedImportModels", "Failed to import models"),
+      log: summary,
+      error: summary,
+    };
+  }
+  if (skippedCount > 0) {
+    const summary = providerText(
+      t,
+      "importSkippedSummary",
+      "No models imported ({count} skipped due to unsupported endpoints)",
+      { count: skippedCount }
+    );
+    return { phase: "done", status: summary, log: summary, error: "" };
+  }
+  return {
+    phase: "done",
+    status: t("noNewModelsAddedExisting"),
+    log: t("noNewModelsAdded"),
+    error: "",
+  };
+}
 
 interface NotifyStore {
   success: (message: string, title?: string) => number;
@@ -138,7 +334,7 @@ export function useModelImportHandlers({
     });
 
     try {
-      const res = await fetch(`/api/providers/${importTargetId}/models?refresh=true&chatOnly=true`);
+      const res = await fetch(buildImportModelsUrl(importTargetId, providerId));
       const data = await res.json();
       if (!res.ok) {
         setImportProgress((prev) => ({
@@ -204,12 +400,12 @@ export function useModelImportHandlers({
       }));
 
       let importedCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
       for (let i = 0; i < newModels.length; i++) {
         const model = newModels[i];
         const modelId = model.id || model.name || model.model;
         if (!modelId) continue;
-        const parts = modelId.split("/");
-        const baseAlias = parts[parts.length - 1];
 
         setImportProgress((prev) => ({
           ...prev,
@@ -218,42 +414,40 @@ export function useModelImportHandlers({
           logs: [...prev.logs, t("importingModelById", { modelId })],
         }));
 
-        await fetch("/api/provider-models", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            provider: providerId,
-            modelId,
-            modelName: model.name || modelId,
-            source: "imported",
-            ...(typeof model.apiFormat === "string" ? { apiFormat: model.apiFormat } : {}),
-            ...(Array.isArray(model.supportedEndpoints)
-              ? { supportedEndpoints: model.supportedEndpoints }
-              : {}),
-          }),
+        const result = await persistImportedModel({
+          providerId,
+          providerStorageAlias,
+          model,
+          modelAliases,
+          handleSetAlias,
         });
-        if (!modelAliases[baseAlias]) {
-          await handleSetAlias(modelId, baseAlias, providerStorageAlias);
+        if (!result.ok) {
+          if ("skipped" in result && result.skipped) skippedCount += 1;
+          else failedCount += 1;
+          const reason = "error" in result ? result.error : "skipped";
+          console.error(`Error importing model ${modelId}:`, reason);
+          const failure = providerText(t, "importModelFailed", "Failed to import {modelId}", {
+            modelId,
+          });
+          setImportProgress((prev) => ({ ...prev, logs: [...prev.logs, `${failure}: ${reason}`] }));
+          continue;
         }
         importedCount += 1;
       }
 
       await fetchAliases();
 
+      const completion = buildImportCompletionUpdate(
+        { importedCount, failedCount, skippedCount },
+        t
+      );
       setImportProgress((prev) => ({
         ...prev,
-        phase: "done",
+        phase: completion.phase,
         current: newModels.length,
-        status:
-          importedCount > 0
-            ? t("importSuccessCount", { count: importedCount })
-            : t("noNewModelsAddedExisting"),
-        logs: [
-          ...prev.logs,
-          importedCount > 0
-            ? t("importDoneCount", { count: importedCount })
-            : t("noNewModelsAdded"),
-        ],
+        status: completion.status,
+        error: completion.error,
+        logs: [...prev.logs, completion.log],
         importedCount,
       }));
 

@@ -18,6 +18,7 @@ import {
 import { normalizeAntigravityClientProfile } from "@/shared/constants/antigravityClientProfile";
 import { ensureAntigravityProjectAssigned } from "@omniroute/open-sse/services/antigravityProjectBootstrap.ts";
 import { persistDiscoveredAntigravityProjectId } from "@omniroute/open-sse/services/antigravityProjectPersist.ts";
+import { hasPayloadPaidEvidence } from "@/shared/utils/payloadFreeEvidence";
 import { asRecord, toNonEmptyString } from "./helpers";
 
 const antigravityDiscoveryInflight = new Map<
@@ -63,13 +64,10 @@ export function normalizeAntigravityModelsResponse(data: unknown): AntigravityDi
       .map((value) => {
         const item = asRecord(value);
         const id =
-          typeof item.id === "string"
-            ? item.id
-            : typeof item.name === "string"
-              ? item.name
-              : typeof item.model === "string"
-                ? item.model
-                : "";
+          toNonEmptyString(item.id) ||
+          toNonEmptyString(item.name) ||
+          toNonEmptyString(item.model) ||
+          "";
         const name =
           typeof item.displayName === "string"
             ? item.displayName
@@ -90,7 +88,8 @@ export function normalizeAntigravityModelsResponse(data: unknown): AntigravityDi
 
   const modelsById = asRecord(payload);
   return Object.entries(modelsById)
-    .map(([id, value]) => {
+    .map(([rawId, value]) => {
+      const id = rawId.trim();
       const item = asRecord(value);
       const name =
         typeof item.displayName === "string"
@@ -219,12 +218,55 @@ export async function fetchAntigravityDiscoveryModelsCached(
   return promise;
 }
 
-export function normalizeDataRobotCatalogResponse(
-  data: unknown
-): Array<{ id: string; name: string }> {
-  const items = Array.isArray(asRecord(data).data) ? (asRecord(data).data as unknown[]) : [];
+export function extractObjectArrayField(data: unknown, keys: readonly string[]): unknown[] | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const record = data as Record<string, unknown>;
+  for (const key of keys) {
+    if (Array.isArray(record[key])) return record[key] as unknown[];
+  }
+  return null;
+}
 
-  return items
+export function extractModelArrayOrNull(
+  data: unknown,
+  keys: readonly string[] = ["data", "models"]
+): unknown[] | null {
+  if (Array.isArray(data)) return data;
+  return extractObjectArrayField(data, keys);
+}
+
+export function hasRecordStringField(item: unknown, fields: readonly string[]): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  return fields.some((field) => toNonEmptyString(record[field]) !== null);
+}
+
+/**
+ * Unified row-level upstream catalog validation contract:
+ *  1. `rawItems === null` -> malformed envelope (`null`).
+ *  2. `rawItems.length === 0` -> genuinely empty list (`[]`).
+ *  3. `rawItems.length > 0` with at least one raw model id -> valid (`parsedItems`,
+ *     including `[]` when every valid row was intentionally dropped by domain filters).
+ *  4. `rawItems.length > 0` with zero recognizable model ids (e.g. `[{ error: "..." }]`,
+ *     `[{}]`, `["bad"]`) -> malformed payload (`null`).
+ */
+export function finalizeDiscoveredModelArrayOrNull<T>(
+  rawItems: unknown[] | null,
+  parsedItems: T[],
+  hasRawModelId: (item: unknown) => boolean
+): T[] | null {
+  if (rawItems === null) return null;
+  if (rawItems.length === 0) return parsedItems;
+  return rawItems.some(hasRawModelId) ? parsedItems : null;
+}
+
+export function normalizeDataRobotCatalogOrNull(
+  data: unknown
+): Array<{ id: string; name: string }> | null {
+  const items = extractModelArrayOrNull(data, ["data"]);
+  if (items === null) return null;
+
+  const mapped = items
     .map((value) => {
       const item = asRecord(value);
       const model =
@@ -235,12 +277,21 @@ export function normalizeDataRobotCatalogResponse(
       return { id: model, name };
     })
     .filter((value): value is { id: string; name: string } => Boolean(value));
+
+  return finalizeDiscoveredModelArrayOrNull(items, mapped, (item) =>
+    hasRecordStringField(item, ["model", "id", "name"])
+  );
 }
 
-// #17121: SiliconFlow free-only imports rely on live pricing and explicit flags.
-// Keep that evidence through discovery so a paid row cannot become free by losing
-// its veto. Project only the fields consumed by payloadFreeEvidence.
-function pickSiliconFlowPricingEvidence(item: Record<string, unknown>): Record<string, unknown> {
+export function normalizeDataRobotCatalogResponse(
+  data: unknown
+): Array<{ id: string; name: string }> {
+  return normalizeDataRobotCatalogOrNull(data) ?? [];
+}
+
+// #17121/#17028: preserve SiliconFlow live evidence and other providers' paid vetoes
+// through discovery. Project only the fields consumed by payloadFreeEvidence.
+function pickPricingEvidence(item: Record<string, unknown>): Record<string, unknown> {
   const picked: Record<string, unknown> = {};
   for (const key of ["pricing", "isFree", "is_free", "free", "tags"] as const) {
     if (item[key] !== undefined && item[key] !== null) picked[key] = item[key];
@@ -248,20 +299,14 @@ function pickSiliconFlowPricingEvidence(item: Record<string, unknown>): Record<s
   return picked;
 }
 
-export function normalizeOpenAiLikeModelsResponse(
+export function normalizeOpenAiLikeModelsOrNull(
   data: unknown,
   fallbackOwner: string
-): Array<{ id: string; name: string; owned_by: string }> {
-  const payload = asRecord(data);
-  const items = Array.isArray(data)
-    ? data
-    : Array.isArray(payload.data)
-      ? (payload.data as unknown[])
-      : Array.isArray(payload.models)
-        ? (payload.models as unknown[])
-        : [];
+): Array<{ id: string; name: string; owned_by: string }> | null {
+  const items = extractModelArrayOrNull(data, ["data", "models"]);
+  if (items === null) return null;
 
-  return items
+  const mapped = items
     .map((value) => {
       const item = asRecord(value);
       const id =
@@ -275,22 +320,35 @@ export function normalizeOpenAiLikeModelsResponse(
       const ownedBy =
         toNonEmptyString(item.owned_by) || toNonEmptyString(item.provider) || fallbackOwner;
       return {
-        ...(fallbackOwner === "siliconflow" ? pickSiliconFlowPricingEvidence(item) : {}),
+        ...(fallbackOwner === "siliconflow" || hasPayloadPaidEvidence(item)
+          ? pickPricingEvidence(item)
+          : {}),
         id,
         name,
         owned_by: ownedBy,
       };
     })
     .filter((value): value is { id: string; name: string; owned_by: string } => Boolean(value));
+
+  return finalizeDiscoveredModelArrayOrNull(items, mapped, (item) =>
+    hasRecordStringField(item, ["id", "model", "name"])
+  );
 }
 
-export function normalizeSapModelsResponse(
-  data: unknown
+export function normalizeOpenAiLikeModelsResponse(
+  data: unknown,
+  fallbackOwner: string
 ): Array<{ id: string; name: string; owned_by: string }> {
-  const payload = asRecord(data);
-  const items = Array.isArray(payload.resources) ? (payload.resources as unknown[]) : [];
+  return normalizeOpenAiLikeModelsOrNull(data, fallbackOwner) ?? [];
+}
 
-  return items
+export function normalizeSapModelsOrNull(
+  data: unknown
+): Array<{ id: string; name: string; owned_by: string }> | null {
+  const items = extractModelArrayOrNull(data, ["resources"]);
+  if (items === null) return null;
+
+  const mapped = items
     .map((value) => {
       const item = asRecord(value);
       const id =
@@ -305,26 +363,26 @@ export function normalizeSapModelsResponse(
       return { id, name, owned_by: ownedBy };
     })
     .filter((value): value is { id: string; name: string; owned_by: string } => Boolean(value));
+
+  return finalizeDiscoveredModelArrayOrNull(items, mapped, (item) =>
+    hasRecordStringField(item, ["model", "id", "name"])
+  );
 }
 
-export function normalizeAzureModelsResponse(
+export function normalizeSapModelsResponse(
+  data: unknown
+): Array<{ id: string; name: string; owned_by: string }> {
+  return normalizeSapModelsOrNull(data) ?? [];
+}
+
+export function normalizeAzureModelsOrNull(
   data: unknown,
   fallbackOwner = "azure-ai"
-): Array<{ id: string; name: string; owned_by: string }> {
-  const payload = asRecord(data);
-  const items = Array.isArray(data)
-    ? data
-    : Array.isArray(payload.data)
-      ? (payload.data as unknown[])
-      : Array.isArray(payload.models)
-        ? (payload.models as unknown[])
-        : Array.isArray(payload.value)
-          ? (payload.value as unknown[])
-          : Array.isArray(payload.deployments)
-            ? (payload.deployments as unknown[])
-            : [];
+): Array<{ id: string; name: string; owned_by: string }> | null {
+  const items = extractModelArrayOrNull(data, ["data", "models", "value", "deployments"]);
+  if (items === null) return null;
 
-  return items
+  const mapped = items
     .map((value) => {
       const item = asRecord(value);
       const id =
@@ -344,4 +402,15 @@ export function normalizeAzureModelsResponse(
       return { id, name, owned_by: ownedBy };
     })
     .filter((value): value is { id: string; name: string; owned_by: string } => Boolean(value));
+
+  return finalizeDiscoveredModelArrayOrNull(items, mapped, (item) =>
+    hasRecordStringField(item, ["id", "deployment_name", "deploymentName", "name", "model"])
+  );
+}
+
+export function normalizeAzureModelsResponse(
+  data: unknown,
+  fallbackOwner = "azure-ai"
+): Array<{ id: string; name: string; owned_by: string }> {
+  return normalizeAzureModelsOrNull(data, fallbackOwner) ?? [];
 }

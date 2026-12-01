@@ -18,6 +18,19 @@ interface FetchTimeoutOptions extends RequestInit {
   fetchFn?: typeof globalThis.fetch;
 }
 
+/**
+ * URL as shown in error messages: origin + path only. The query string can carry a
+ * credential (e.g. Gemini's `?key=`), and callers surface the message to clients.
+ */
+function describeUrlForMessage(url: string | URL): string {
+  try {
+    const parsed = new URL(String(url));
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return String(url).split(/[?#]/, 1)[0];
+  }
+}
+
 export async function fetchWithTimeout(url: string | URL, options: FetchTimeoutOptions = {}) {
   const { timeoutMs = FETCH_TIMEOUT_MS, signal: externalSignal, fetchFn, ...fetchOptions } = options;
 
@@ -43,7 +56,7 @@ export async function fetchWithTimeout(url: string | URL, options: FetchTimeoutO
   } catch (error: any) {
     if (error.name === "AbortError") {
       throw new FetchTimeoutError(
-        `Request to ${url} timed out after ${timeoutMs}ms`,
+        `Request to ${describeUrlForMessage(url)} timed out after ${timeoutMs}ms`,
         timeoutMs,
         String(url)
       );

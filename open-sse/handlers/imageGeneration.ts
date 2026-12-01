@@ -56,8 +56,10 @@ import { handleSegmindImageGeneration } from "./imageGeneration/providers/segmin
 import { handleCursorAgentImageGeneration } from "./imageGeneration/providers/cursorAgentImage.ts";
 import { handleMinimaxImageGeneration } from "./imageGeneration/providers/minimax.ts";
 import { handleAdobeFireflyImageGeneration } from "./imageGeneration/providers/adobeFirefly.ts";
+import * as geminiInline from "./imageGeneration/providers/geminiInline.ts";
 import { handleAlibabaImageGeneration } from "./imageGeneration/providers/alibabaImage.ts";
 import { handleAiHordeImageGeneration } from "./imageGeneration/providers/aihorde.ts";
+import { handleRenderhourImageGeneration } from "./imageGeneration/providers/renderhour.ts";
 import {
   applyPollinationsAnonymousFallback,
   reportPollinationsAnonOutcome,
@@ -495,7 +497,6 @@ export async function handleImageGeneration({
   if (providerConfig.format === "gemini-image") {
     return handleGeminiImageGeneration({ model, providerConfig, body, credentials, log });
   }
-
   if (providerConfig.format === "imagen3") {
     return handleImagen3ImageGeneration({
       model,
@@ -548,6 +549,18 @@ export async function handleImageGeneration({
       body,
       credentials,
       log,
+    });
+  }
+
+  if (providerConfig.format === "renderhour-image") {
+    return handleRenderhourImageGeneration({
+      model,
+      provider,
+      providerConfig,
+      body,
+      credentials,
+      log,
+      signal,
     });
   }
 
@@ -1017,6 +1030,18 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
     });
   }
 
+  const refs = geminiInline.buildGeminiImageUserParts(body, promptText);
+  if ("error" in refs) {
+    return saveImageErrorResult({
+      provider,
+      model,
+      status: 400,
+      startTime,
+      error: refs.error,
+      retryable: false,
+      requestBody: logRequestBody,
+    });
+  }
   const antigravityBody = {
     project: projectId,
     requestId: `image_gen/${Date.now()}/${randomUUID()}/0`,
@@ -1024,7 +1049,7 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
       contents: [
         {
           role: "user",
-          parts: [{ text: promptText }],
+          parts: refs.parts,
         },
       ],
       generationConfig: {
@@ -1087,19 +1112,17 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
     const data = await response.json();
     const responseBody = data.response || data;
 
-    // Extract image data from Antigravity's wrapped Gemini response.
-    const images = [];
-    const candidates = responseBody.candidates || [];
-    for (const candidate of candidates) {
-      const parts = candidate.content?.parts || [];
-      for (const part of parts) {
-        if (part.inlineData) {
-          images.push({
-            b64_json: part.inlineData.data,
-            revised_prompt: parts.find((p) => p.text)?.text || promptText,
-          });
-        }
-      }
+    // Extract image data from Antigravity's wrapped Gemini response; text-only answers fail.
+    const extracted = geminiInline.extractGeminiImageResults(responseBody, promptText);
+    if (extracted.error) {
+      return saveImageErrorResult({
+        provider,
+        model,
+        status: 502,
+        startTime,
+        error: sanitizeImageProviderError(extracted.error),
+        requestBody: logRequestBody,
+      });
     }
 
     saveCallLog({
@@ -1111,14 +1134,14 @@ async function handleGeminiImageGeneration({ model, providerConfig, body, creden
       duration: Date.now() - startTime,
       tokens: { prompt_tokens: 0, completion_tokens: 0 },
       requestBody: logRequestBody,
-      responseBody: { images_count: images.length },
+      responseBody: { images_count: extracted.images.length },
     }).catch(() => {});
 
     return {
       success: true,
       data: {
         created: Math.floor(Date.now() / 1000),
-        data: images,
+        data: extracted.images,
       },
     };
   } catch (err) {
@@ -2142,7 +2165,7 @@ async function pollBlackForestLabsResult({ pollingUrl, token, body, log }) {
   throw new Error(`BFL polling timed out after ${timeoutMs}ms`);
 }
 
-function extractImageInputs(body) {
+export function extractImageInputs(body) {
   const imageUrls = [];
   const seen = new Set();
 
@@ -2188,7 +2211,7 @@ function extractImageInputs(body) {
   };
 }
 
-async function resolveImageSource(source) {
+export async function resolveImageSource(source) {
   if (typeof source !== "string" || source.trim().length === 0) {
     throw new Error("Invalid image source");
   }

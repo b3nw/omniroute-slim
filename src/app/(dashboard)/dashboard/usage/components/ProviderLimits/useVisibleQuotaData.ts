@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { collectHiddenQuotaModelIds, filterHiddenModelQuotas } from "./utils";
+import {
+  collectHiddenQuotaModelIds,
+  filterHiddenModelQuotas,
+  filterHiddenModelQuotasMap,
+} from "./utils";
 
 function getProviderKey(connections: any[]): string {
   const providers = new Set<string>();
@@ -52,6 +56,14 @@ export function useVisibleQuotaData(
     for (const conn of connections) {
       const data = quotaData[conn.id];
       if (!data) continue;
+      const modelQuotasSource =
+        data.modelQuotas && typeof data.modelQuotas === "object" && !Array.isArray(data.modelQuotas)
+          ? data.modelQuotas
+          : data.raw?.modelQuotas &&
+              typeof data.raw.modelQuotas === "object" &&
+              !Array.isArray(data.raw.modelQuotas)
+            ? data.raw.modelQuotas
+            : null;
       next[conn.id] = {
         ...data,
         quotas: filterHiddenModelQuotas(
@@ -59,6 +71,15 @@ export function useVisibleQuotaData(
           data.quotas,
           hiddenModelsByProvider[conn.provider]
         ),
+        ...(modelQuotasSource
+          ? {
+              modelQuotas: filterHiddenModelQuotasMap(
+                conn.provider,
+                modelQuotasSource,
+                hiddenModelsByProvider[conn.provider]
+              ),
+            }
+          : {}),
       };
     }
     return next;

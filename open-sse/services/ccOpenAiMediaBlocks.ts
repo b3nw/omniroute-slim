@@ -8,7 +8,7 @@
  * the caller to pass through unchanged.
  */
 
-const DATA_URL_BASE64_PATTERN = /^data:([^;]+);base64,(.+)$/;
+import { isDataUri, parseBase64DataUri } from "../translator/helpers/dataUri.ts";
 
 /** Returns a Claude block for an OpenAI media part, or null for non-media blocks. */
 export function convertOpenAiMediaBlock(
@@ -29,10 +29,10 @@ export function convertOpenAiMediaBlock(
     const fileData = toNonEmptyString(file?.file_data) || toNonEmptyString(file?.data);
     if (!fileData) return null;
     const title = toNonEmptyString(file?.filename);
-    const match = fileData.match(DATA_URL_BASE64_PATTERN);
-    if (match) {
-      const mediaType = match[1];
-      const source = { type: "base64", media_type: mediaType, data: match[2] };
+    const parsed = parseBase64DataUri(fileData);
+    if (parsed) {
+      const mediaType = parsed.baseMime;
+      const source = { type: "base64", media_type: mediaType, data: parsed.data };
       if (mediaType === "application/pdf") {
         return { type: "document", source, ...(title ? { title } : {}) };
       }
@@ -41,7 +41,7 @@ export function convertOpenAiMediaBlock(
       }
       return null;
     }
-    if (/^https?:\/\//i.test(fileData)) {
+    if (!isDataUri(fileData) && /^https?:\/\//i.test(fileData)) {
       return {
         type: "document",
         source: { type: "url", url: fileData },
@@ -81,10 +81,15 @@ export function collectClaudeMediaBlocks(content: unknown): Array<Record<string,
 function claudeImageBlockFromUrl(rawUrl: unknown): Record<string, unknown> | null {
   const url = toNonEmptyString(rawUrl);
   if (!url) return null;
-  const match = url.match(DATA_URL_BASE64_PATTERN);
-  if (match) {
-    return { type: "image", source: { type: "base64", media_type: match[1], data: match[2] } };
+  const parsed = parseBase64DataUri(url);
+  if (parsed) {
+    return {
+      type: "image",
+      source: { type: "base64", media_type: parsed.baseMime, data: parsed.data },
+    };
   }
+  // A non-base64 / empty data: URI is never a fetchable image URL.
+  if (isDataUri(url)) return null;
   return { type: "image", source: { type: "url", url } };
 }
 

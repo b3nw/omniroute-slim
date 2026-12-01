@@ -250,7 +250,14 @@ function persistEntry(entry: CcrEntry): void {
   if (!durableTierEnabled()) return;
   if (entry.bytes > MAX_DURABLE_BLOCK_BYTES) return;
   const snapshot = { ...entry };
-  deferDurable("persist", () => persistCcrBlock(snapshot), true);
+  deferDurable(
+    "persist",
+    () => {
+      persistCcrBlock(snapshot);
+      S.durableUntil.set(entry, snapshot.expiresAt); // #51: pressure may now drop the map copy
+    },
+    true
+  );
 }
 
 function forgetEntry(hash: string, principalId: string): void {
@@ -296,6 +303,7 @@ function rehydrateEntry(hash: string, principalId: string, now: number): CcrEntr
   ) {
     const key = buildStoreKey(hash, principalId === ANON ? undefined : principalId);
     addCcrEntry(S, key, entry);
+    S.durableUntil.set(entry, row.expiresAt);
   }
 
   try {

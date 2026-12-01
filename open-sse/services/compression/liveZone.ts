@@ -1,7 +1,10 @@
 import { estimateCompressionTokens } from "./stats.ts";
 import type { CompressionResult, CompressionStats } from "./types.ts";
 import { jsonSha256 } from "../../utils/jsonHash.ts";
-import { registerMemoryPressureEvictor } from "../../utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "../../utils/heapPressure.ts";
 
 export interface LiveZoneOptions {
   principalId?: string;
@@ -499,6 +502,11 @@ export function resetLiveZoneCache(): void {
 }
 
 registerMemoryPressureEvictor("compression.liveZone", resetLiveZoneCache);
+registerMemoryStoreInspector("compression.liveZone", () => ({
+  entries: entries.size,
+  bytes: state.totalBytes,
+  cap: MAX_ENTRIES,
+}));
 
 export function getLiveZoneCacheStats(): { entries: number; bytes: number } {
   return { entries: entries.size, bytes: state.totalBytes };

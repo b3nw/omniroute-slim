@@ -13,14 +13,22 @@ export type PendingRequestScope = {
   connectionId: string | null;
 };
 
+// #51: a supplied id is authoritative. Once its slot is gone (finalized, swept, or evicted by
+// the pendingById cap) the call is a no-op — the FIFO fallback would otherwise update or
+// finalize a different in-flight request on the same connection + model.
+
 export function updatePendingScope(scope: PendingRequestScope, metadata: PendingRequestMetadata) {
-  if (!updatePendingRequestById(scope.id || null, metadata)) {
-    updatePendingRequest(scope.model, scope.provider, scope.connectionId, metadata);
+  if (scope.id) {
+    updatePendingRequestById(scope.id, metadata);
+    return;
   }
+  updatePendingRequest(scope.model, scope.provider, scope.connectionId, metadata);
 }
 
 export function finalizePendingScope(scope: PendingRequestScope, metadata: PendingRequestMetadata) {
-  if (!finalizePendingRequestById(scope.id, metadata)) {
-    finalizePendingRequest(scope.model, scope.provider, scope.connectionId, metadata);
+  if (scope.id) {
+    finalizePendingRequestById(scope.id, metadata);
+    return;
   }
+  finalizePendingRequest(scope.model, scope.provider, scope.connectionId, metadata);
 }

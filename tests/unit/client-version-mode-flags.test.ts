@@ -145,7 +145,7 @@ test.after(async () => {
 
 // ── Default safety ───────────────────────────────────────────────────────────
 
-test("fresh install: all four products default to off and getters keep the baseline pins", async () => {
+test("fresh install: all products default to off and getters keep the baseline pins", async () => {
   const modes = await service.getClientVersionModes();
   assert.deepEqual(modes, registry.createDefaultClientVersionModes());
   for (const product of registry.CLIENT_VERSION_PRODUCTS) {
@@ -182,7 +182,7 @@ test("all products off: startup apply + explicit check make zero network calls",
 
   const result = await service.runClientVersionCheck();
   assert.deepEqual(result.checked, []);
-  assert.equal(result.skipped.length, 4);
+  assert.equal(result.skipped.length, registry.CLIENT_VERSION_PRODUCTS.length);
 
   const response = await checkRoute.POST(checkRequest());
   assert.equal(response.status, 200);
@@ -448,7 +448,7 @@ test("GET reports env source when off and an env override is set", async () => {
   const body = (await response.json()) as StatusBody;
   assert.deepEqual(
     body.products.map((p) => p.product),
-    ["claude-code", "codex", "antigravity", "gemini-cli"]
+    ["claude-code", "codex", "antigravity", "gemini-cli", "mistral-vibe"]
   );
   const codex = body.products.find((p) => p.product === "codex")!;
   assert.equal(codex.source, "env");

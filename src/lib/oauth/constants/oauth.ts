@@ -9,6 +9,7 @@ import {
   GITHUB_COPILOT_CHAT_USER_AGENT,
   GITHUB_COPILOT_EDITOR_VERSION,
 } from "@omniroute/open-sse/config/providerHeaderProfiles.ts";
+import { privateOAuthConstants } from "@/extensions/oauthConstants";
 // userAgent / editorVersion on GITHUB_CONFIG are captured-pin snapshots for
 // lockstep tests. Request construction must call getGitHubCopilotChatUserAgent()
 // (#12417) — see providers/github.ts and providers/ghe-copilot.ts.
@@ -167,6 +168,17 @@ export const OPENFERENCE_CONFIG = {
   loopbackPort: 56123,
   callbackPath: "/callback",
   callbackHost: "127.0.0.1",
+};
+
+// RenderHour OAuth Configuration (Authorization Code Flow with PKCE, public client).
+// A RenderHour subscription pays in plan credits; renderhour.com accepts a loopback
+// redirect on any port (RFC 8252 §7.3). No scopes: the token acts for the account.
+export const RENDERHOUR_CONFIG = {
+  clientId: resolvePublicCred("renderhour_id"),
+  authorizeUrl: "https://renderhour.com/oauth/authorize",
+  tokenUrl: "https://renderhour.com/api/oauth/token",
+  userinfoUrl: "https://renderhour.com/api/oauth/userinfo",
+  codeChallengeMethod: "S256",
 };
 
 // Kimi Coding OAuth Configuration (Device Code Flow)
@@ -545,6 +557,37 @@ export const PROVIDERS = {
   GROK_CLI: "grok-cli",
   XAI_OAUTH: "xai-oauth",
   OPENFERENCE: "openference",
+  RENDERHOUR: "renderhour",
   ZED: "zed",
   ZED_HOSTED: "zed-hosted",
+};
+
+// OAuth config by provider ID, including configs contributed by extensions
+// (src/extensions/oauthConstants.ts; empty in public builds).
+export const PROVIDER_CONFIGS: Record<string, any> = {
+  claude: CLAUDE_CONFIG,
+  codex: CODEX_CONFIG,
+  qoder: QODER_CONFIG,
+  "codebuddy-cn": CODEBUDDY_CN_CONFIG,
+  "grok-cli": GROK_CLI_CONFIG,
+  "xai-oauth": XAI_OAUTH_CONFIG,
+  openference: OPENFERENCE_CONFIG,
+  renderhour: RENDERHOUR_CONFIG,
+  "kimi-coding": KIMI_CODING_CONFIG,
+  kilocode: KILOCODE_CONFIG,
+  cline: CLINE_CONFIG,
+  antigravity: ANTIGRAVITY_CONFIG,
+  agy: AGY_CONFIG,
+  "gemini-cli": GEMINI_CLI_CONFIG,
+  openai: OPENAI_CONFIG,
+  github: GITHUB_CONFIG,
+  "ghe-copilot": GHE_COPILOT_CONFIG,
+  "gitlab-duo": GITLAB_DUO_CONFIG,
+  kiro: KIRO_CONFIG,
+  cursor: CURSOR_CONFIG,
+  trae: TRAE_CONFIG,
+  "devin-desktop": DEVIN_DESKTOP_CONFIG,
+  zed: ZED_CONFIG,
+  "zed-hosted": ZED_HOSTED_CONFIG,
+  ...privateOAuthConstants,
 };

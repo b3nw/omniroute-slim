@@ -4,25 +4,24 @@ import { getDbInstance } from "../core";
 import { backupDbFile } from "../backup";
 import { getKeyValue } from "./shared";
 import { finishModelCatalogWriteWithBackup } from "./modelCatalogWriteSignals";
+import { readModelAliasesSync } from "./readModelAliases";
+import {
+  getHiddenModelIdSetAcrossKeysSync,
+  readCustomModelEntries,
+  readSyncedModelIdsForKey,
+} from "./compat";
+import { resolveManagedModelAlias } from "@/shared/utils/providerModelAliases";
+
+export { readModelAliasesSync };
 
 export async function getModelAliases() {
-  const db = getDbInstance();
-  const rows = db
-    .prepare("SELECT key, value FROM key_value WHERE namespace = 'modelAliases'")
-    .all();
-  const result: Record<string, unknown> = {};
-  for (const row of rows) {
-    const { key, value } = getKeyValue(row);
-    if (!key || value === null) continue;
-    result[key] = JSON.parse(value);
-  }
-  return result;
+  return readModelAliasesSync();
 }
 
 export async function setModelAlias(alias: string, model: unknown) {
   const db = getDbInstance();
   db.prepare(
-    "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('modelAliases', ?, ?)",
+    "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('modelAliases', ?, ?)"
   ).run(alias, JSON.stringify(model));
   finishModelCatalogWriteWithBackup();
 }
@@ -96,7 +95,9 @@ export function removeProviderAlias(providerId: string, alias: string): void {
   delete current[alias];
   const db = getDbInstance();
   if (Object.keys(current).length === 0) {
-    db.prepare("DELETE FROM key_value WHERE namespace = 'providerAliases' AND key = ?").run(providerId);
+    db.prepare("DELETE FROM key_value WHERE namespace = 'providerAliases' AND key = ?").run(
+      providerId
+    );
   } else {
     db.prepare(
       "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('providerAliases', ?, ?)"
@@ -115,4 +116,163 @@ export async function deleteModelAliasesForProvider(providerId: string): Promise
     removed.push(alias);
   }
   return removed;
+}
+
+export type ManagedModelAliasSyncParams = {
+  storagePrefix: string;
+  displayPrefix: string;
+  storageKeys: readonly string[];
+  targetModelIds: readonly string[];
+  /** Retained non-synced model IDs (e.g. manual custom rows) whose existing visible aliases survive pruning. */
+  preservedModelIds?: readonly string[];
+  pruneMissing?: boolean;
+  /** When set, re-reads live synced + custom inventory inside the TX and ignores absent IDs. */
+  requireLiveInventoryForKeys?: readonly string[];
+};
+
+/**
+ * Synchronize managed `modelAliases` inside an enclosing SQLite transaction.
+ * Re-reads live `modelAliases`, visibility, and optional live inventory inside
+ * the same TX so no concurrent hide or `DELETE ?all=true` can be overwritten.
+ */
+export function syncManagedModelAliasesInTx({
+  storagePrefix,
+  displayPrefix,
+  storageKeys,
+  targetModelIds,
+  preservedModelIds,
+  pruneMissing = true,
+  requireLiveInventoryForKeys,
+}: ManagedModelAliasSyncParams): {
+  assignedAliases: string[];
+  removedAliases: string[];
+  storagePrefix: string;
+  mutated: boolean;
+} {
+  const db = getDbInstance();
+  const deleteStmt = db.prepare(
+    "DELETE FROM key_value WHERE namespace = 'modelAliases' AND key = ?"
+  );
+  const upsertStmt = db.prepare(
+    "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('modelAliases', ?, ?)"
+  );
+  const removedAliases: string[] = [];
+  const assignedAliases: string[] = [];
+  let mutated = false;
+
+  let effectiveTargetIds = targetModelIds;
+  if (requireLiveInventoryForKeys && requireLiveInventoryForKeys.length > 0) {
+    const liveIds = new Set<string>();
+    for (const key of requireLiveInventoryForKeys) {
+      for (const id of readSyncedModelIdsForKey(key)) liveIds.add(id);
+      for (const entry of readCustomModelEntries(key)) liveIds.add(entry.id);
+    }
+    effectiveTargetIds = targetModelIds.filter((id) => liveIds.has(id));
+  }
+
+  const existingAliasesRaw = readModelAliasesSync();
+  const workingAliases: Record<string, string> = {};
+  for (const [alias, value] of Object.entries(existingAliasesRaw)) {
+    if (typeof value === "string") workingAliases[alias] = value;
+  }
+
+  const normalizedPreservedIds = (preservedModelIds ?? [])
+    .map((id) => (typeof id === "string" ? id.trim() : ""))
+    .filter(Boolean);
+  const visibilityIds = Array.from(new Set([...effectiveTargetIds, ...normalizedPreservedIds]));
+  const hiddenSet = getHiddenModelIdSetAcrossKeysSync(storageKeys, visibilityIds);
+
+  const retainedFullModels = new Set(
+    effectiveTargetIds.map((modelId) => `${storagePrefix}/${modelId}`)
+  );
+  for (const modelId of normalizedPreservedIds) {
+    if (!hiddenSet.has(modelId)) {
+      retainedFullModels.add(`${storagePrefix}/${modelId}`);
+    }
+  }
+
+  if (pruneMissing) {
+    for (const [alias, value] of Object.entries(workingAliases)) {
+      if (!value.startsWith(`${storagePrefix}/`)) continue;
+      if (retainedFullModels.has(value)) continue;
+      deleteStmt.run(alias);
+      delete workingAliases[alias];
+      removedAliases.push(alias);
+      mutated = true;
+    }
+  }
+
+  const aliasesByFullModel = new Map<string, string[]>();
+  for (const [alias, value] of Object.entries(workingAliases)) {
+    const list = aliasesByFullModel.get(value);
+    if (list) list.push(alias);
+    else aliasesByFullModel.set(value, [alias]);
+  }
+
+  for (const modelId of effectiveTargetIds) {
+    const fullModel = `${storagePrefix}/${modelId}`;
+    if (hiddenSet.has(modelId)) {
+      const existingForModel = aliasesByFullModel.get(fullModel);
+      if (existingForModel) {
+        for (const alias of existingForModel) {
+          deleteStmt.run(alias);
+          delete workingAliases[alias];
+          removedAliases.push(alias);
+          mutated = true;
+        }
+        aliasesByFullModel.delete(fullModel);
+      }
+      continue;
+    }
+
+    const alias = resolveManagedModelAlias({
+      modelId,
+      fullModel,
+      providerDisplayAlias: displayPrefix,
+      existingAliases: workingAliases,
+    });
+    if (!alias) continue;
+
+    if (workingAliases[alias] !== fullModel) {
+      upsertStmt.run(alias, JSON.stringify(fullModel));
+      workingAliases[alias] = fullModel;
+      const list = aliasesByFullModel.get(fullModel);
+      if (list) list.push(alias);
+      else aliasesByFullModel.set(fullModel, [alias]);
+      mutated = true;
+    }
+    assignedAliases.push(alias);
+  }
+
+  return { assignedAliases, removedAliases, storagePrefix, mutated };
+}
+
+/**
+ * Atomically synchronize managed `modelAliases` for a provider inside ONE
+ * SQLite transaction.
+ */
+export function syncManagedModelAliasesSync(params: ManagedModelAliasSyncParams): {
+  assignedAliases: string[];
+  removedAliases: string[];
+  storagePrefix: string;
+} {
+  const db = getDbInstance();
+  let result = {
+    assignedAliases: [] as string[],
+    removedAliases: [] as string[],
+    storagePrefix: params.storagePrefix,
+    mutated: false,
+  };
+
+  db.transaction(() => {
+    result = syncManagedModelAliasesInTx(params);
+  })();
+
+  if (result.mutated) finishModelCatalogWriteWithBackup();
+
+  return {
+    assignedAliases: result.assignedAliases,
+    removedAliases: result.removedAliases,
+    storagePrefix: result.storagePrefix,
+  };
 }

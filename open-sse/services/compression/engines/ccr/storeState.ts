@@ -4,7 +4,10 @@
  * byte accounting, and sweep timer. Also owns the idle expiry sweep and the
  * memory-pressure evictor so `ccr/index.ts` stays within its frozen size budget.
  */
-import { registerMemoryPressureEvictor } from "../../../../utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "../../../../utils/heapPressure.ts";
 
 /** Upper bound on per-principal lifecycle counter records (FIFO-evicted). */
 export const MAX_CCR_LIFECYCLE_PRINCIPALS = 1_000;
@@ -14,6 +17,7 @@ export const CCR_SWEEP_INTERVAL_MS = 5 * 60_000;
 interface CcrStoredEntry {
   principalId: string;
   bytes: number;
+  expiresAt: number;
 }
 
 export interface CcrStoreState<E extends CcrStoredEntry, L> {
@@ -21,6 +25,11 @@ export interface CcrStoreState<E extends CcrStoredEntry, L> {
   retrievalCounts: Map<string, number>;
   principalBytesMap: Map<string, number>;
   lifecycleByPrincipal: Map<string, L>;
+  /**
+   * Expiry of each entry's SQLite row, set only once the row exists (a persist that ran, or
+   * a rehydrate that read one); absent = no durable copy (yet).
+   */
+  durableUntil: WeakMap<CcrStoredEntry, number>;
   globalBytes: number;
   sweepTimer: ReturnType<typeof setInterval> | null;
   purgeExpired: (now: number) => void;
@@ -46,6 +55,7 @@ export function getCcrStoreState<E extends CcrStoredEntry, L>(
       retrievalCounts: new Map(),
       principalBytesMap: new Map(),
       lifecycleByPrincipal: new Map(),
+      durableUntil: new WeakMap(),
       globalBytes: 0,
       sweepTimer: null,
       purgeExpired,
@@ -53,11 +63,16 @@ export function getCcrStoreState<E extends CcrStoredEntry, L>(
     };
     g[STATE_KEY] = state;
   } else {
+    state.durableUntil ??= new WeakMap(); // state minted by a chunk predating the field
     state.purgeExpired = purgeExpired;
     state.removeCapacity = (key) => void removeEntry(key, "capacity");
   }
   const shared = state;
   registerMemoryPressureEvictor("compression.ccr", () => evictCcrUnderPressure(shared));
+  registerMemoryStoreInspector("compression.ccr", () => ({
+    entries: shared.ccrStore.size,
+    bytes: shared.globalBytes,
+  }));
   return state;
 }
 
@@ -115,15 +130,21 @@ export function clearCcrState(state: CcrStoreState<CcrStoredEntry, unknown>): vo
 }
 
 /**
- * Emergency-GC evictor: drop expired blocks, then the oldest half of what remains.
- * Capacity-evicted blocks stay in the durable tier, so retrieval still works.
+ * Emergency-GC evictor: drop expired blocks, then EVERY remaining in-memory block whose
+ * SQLite row outlives it (#51 — evicting only half left the rest pinned under critical
+ * pressure). Those capacity-evicted blocks stay in the durable tier, so retrieval still
+ * works. A block with no such row — over the 512 KiB persistence ceiling, durable tier off,
+ * persist still queued or dropped, or a TTL refreshed past its row — is its own only copy
+ * and stays until expiry (the global byte/entry caps still bound it). The per-key retrieval
+ * and per-principal lifecycle maps are disposable telemetry and are cleared too.
  */
 function evictCcrUnderPressure(state: CcrStoreState<CcrStoredEntry, unknown>): void {
   state.purgeExpired(Date.now());
-  const toEvict = Math.ceil(state.ccrStore.size / 2);
-  if (toEvict > 0) {
-    const keys = Array.from(state.ccrStore.keys()).slice(0, toEvict);
-    for (const key of keys) state.removeCapacity(key);
+  for (const [key, entry] of Array.from(state.ccrStore)) {
+    const durableUntil = state.durableUntil.get(entry);
+    if (durableUntil !== undefined && durableUntil >= entry.expiresAt) state.removeCapacity(key);
   }
+  state.retrievalCounts.clear();
+  state.lifecycleByPrincipal.clear();
   if (state.ccrStore.size === 0) stopCcrSweep(state);
 }

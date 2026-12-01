@@ -54,6 +54,7 @@ export const PROVIDER_TIMEOUTS: Record<string, number> = {
   cohere: 45000,
   groq: 30000, // Groq is fast
   mistral: 45000,
+  "mistral-vibe": 45000,
   openrouter: 60000,
   default: 60000,
 };

@@ -101,7 +101,78 @@ export function runMemoryPressureEvictors(): number {
   }
   return count;
 }
-let lastEmergencyGcAtMs = Number.NEGATIVE_INFINITY;
+
+/**
+ * Process-wide singleton anchored on `globalThis[Symbol.for(name)]`, so every Next.js
+ * route chunk bundling its own copy of a module shares one store instead of duplicating it.
+ */
+export function getGlobalSingleton<T>(name: string, create: () => T): T {
+  const g = globalThis as Record<symbol, unknown>;
+  const key = Symbol.for(name);
+  if (!(key in g)) g[key] = create();
+  return g[key] as T;
+}
+
+/** Size snapshot of one in-memory store; `cap` is its enforced entry bound, when it has one. */
+export type MemoryStoreSnapshot = { entries: number; bytes?: number; cap?: number };
+
+const getInspectors = () =>
+  getGlobalSingleton(
+    "omniroute.heapPressure.inspectors",
+    () => new Map<string, () => MemoryStoreSnapshot>()
+  );
+
+/** Register a size probe for heap attribution (#51). Re-registering `name` overwrites it. */
+export function registerMemoryStoreInspector(
+  name: string,
+  inspect: () => MemoryStoreSnapshot
+): () => void {
+  const inspectors = getInspectors();
+  inspectors.set(name, inspect);
+  return () => {
+    if (inspectors.get(name) === inspect) inspectors.delete(name);
+  };
+}
+
+/** Snapshot every registered store (a failing inspector is skipped). */
+export function getMemoryStoreDiagnostics(): Record<string, MemoryStoreSnapshot> {
+  const out: Record<string, MemoryStoreSnapshot> = {};
+  for (const [name, inspect] of getInspectors()) {
+    try {
+      out[name] = inspect();
+    } catch {
+      // Diagnostics must never break the caller.
+    }
+  }
+  return out;
+}
+
+/** Management-only heap attribution payload. Never expose it on unauthenticated views. */
+export function getHeapDiagnostics() {
+  return {
+    v8HeapStats: v8.getHeapStatistics(),
+    heapSpaces: v8.getHeapSpaceStatistics(),
+    stores: getMemoryStoreDiagnostics(),
+    registeredEvictors: [...getEvictors().keys()].sort(),
+  };
+}
+
+/** Compact "name=entries/cap" summary of the largest stores, for the pressure-guard logs. */
+export function summarizeMemoryStores(limit = 8): string {
+  return Object.entries(getMemoryStoreDiagnostics())
+    .sort(([, a], [, b]) => (b.bytes ?? 0) - (a.bytes ?? 0) || b.entries - a.entries)
+    .slice(0, limit)
+    .map(([name, s]) => {
+      const size = s.bytes ? ` ${Math.round(s.bytes / MB)}MB` : "";
+      return `${name}=${s.entries}${s.cap ? `/${s.cap}` : ""}${size}`;
+    })
+    .join(", ");
+}
+
+// Anchored so /healthz and /v1/chat/completions chunks share one GC debounce window.
+const gcState = getGlobalSingleton("omniroute.heapPressure.gcState", () => ({
+  lastEmergencyGcAtMs: Number.NEGATIVE_INFINITY,
+}));
 
 function resolveGc(): GcFunction | null {
   const exposed = (globalThis as { gc?: unknown }).gc;
@@ -127,8 +198,8 @@ function resolveGc(): GcFunction | null {
  * never drops back under the threshold. Returns true only when a GC actually ran.
  */
 export function tryEmergencyGc(nowMs: number = Date.now()): boolean {
-  if (nowMs - lastEmergencyGcAtMs < EMERGENCY_GC_MIN_INTERVAL_MS) return false;
-  lastEmergencyGcAtMs = nowMs;
+  if (nowMs - gcState.lastEmergencyGcAtMs < EMERGENCY_GC_MIN_INTERVAL_MS) return false;
+  gcState.lastEmergencyGcAtMs = nowMs;
   const gc = resolveGc();
   if (!gc) return false;
   // Drop cached object graphs first so the GC below can reclaim them in the same tick.
@@ -143,7 +214,7 @@ export function tryEmergencyGc(nowMs: number = Date.now()): boolean {
 
 /** Test-only: clear the debounce window so successive tests can force a GC. */
 export function resetEmergencyGcStateForTests(): void {
-  lastEmergencyGcAtMs = Number.NEGATIVE_INFINITY;
+  gcState.lastEmergencyGcAtMs = Number.NEGATIVE_INFINITY;
 }
 
 export type HeapPressureGuardOptions = {
@@ -186,7 +257,7 @@ export function checkHeapPressureGuard(
       }
       if (afterMb <= thresholdMb) {
         console.warn(
-          `[chatCore] heap pressure recovered after emergency GC: ${Math.round(heapUsedMb)}MB -> ${Math.round(afterMb)}MB (threshold ${thresholdMb}MB); proceeding`
+          `[chatCore] heap pressure recovered after emergency GC: ${Math.round(heapUsedMb)}MB -> ${Math.round(afterMb)}MB (threshold ${thresholdMb}MB); proceeding; stores: ${summarizeMemoryStores()}`
         );
         return null;
       }
@@ -194,7 +265,7 @@ export function checkHeapPressureGuard(
     }
   }
   console.warn(
-    `[chatCore] heap pressure guard tripped: ${Math.round(currentMb)}MB > ${thresholdMb}MB; returning 503`
+    `[chatCore] heap pressure guard tripped: ${Math.round(currentMb)}MB > ${thresholdMb}MB; returning 503; stores: ${summarizeMemoryStores()}`
   );
   return {
     success: false,

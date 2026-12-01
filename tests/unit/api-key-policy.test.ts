@@ -715,6 +715,41 @@ test("enforceApiKeyPolicy treats combo wildcard, empty list, and names as distin
   }
 });
 
+test("a deny-only blockedModels key (all-models mode, empty allowlist) is enforced", async () => {
+  const denyOnlyKey = await createKeyWithPolicy({ blockedModels: ["openai/*"] });
+  const metadata = await apiKeysDb.getApiKeyMetadata(denyOnlyKey.key);
+  assert.ok(metadata);
+  assert.notEqual(metadata.modelAccessMode, "restricted");
+  assert.deepEqual(metadata.allowedModels ?? [], []);
+  const policy = await loadPolicy("deny-only-blocked-models");
+
+  const blocked = await policy.enforceApiKeyPolicy(
+    makePolicyRequest(denyOnlyKey.key),
+    "openai/gpt-4.1"
+  );
+  assert.equal(blocked.rejection?.status, 403);
+  const allowed = await policy.enforceApiKeyPolicy(
+    makePolicyRequest(denyOnlyKey.key),
+    "anthropic/claude-3-5-sonnet"
+  );
+  assert.equal(allowed.rejection, null);
+
+  const routingRequest = makePolicyRequest(denyOnlyKey.key);
+  const routingCases: Array<[string, number | null]> = [
+    ["openai/gpt-4.1", 403],
+    ["anthropic/claude-3-5-sonnet", null],
+  ];
+  for (const [model, status] of routingCases) {
+    const rejection = await policy.validateApiKeyRoutingTarget(
+      routingRequest,
+      denyOnlyKey.key,
+      metadata,
+      model
+    );
+    assert.equal(rejection?.status ?? null, status, model);
+  }
+});
+
 test("enforceApiKeyPolicy applies configured throttle delay", async () => {
   const delayedKey = await createKeyWithPolicy({ throttleDelayMs: 25 });
   const policy = await loadPolicy("throttle-delay");
@@ -750,4 +785,37 @@ test("enforceApiKeyPolicy enforces request-per-minute limits and returns success
   );
   assert.equal(second.rejection.status, 429);
   assert.match(await readErrorMessage(second.rejection), /Request limit exceeded/);
+});
+
+test("enforceApiKeyPolicy carries the key's self-service settings on apiKeyInfo", async () => {
+  const settingsDb = await import("../../src/lib/db/apiKeySelfServiceSettings.ts");
+  const key = await createKeyWithPolicy();
+  settingsDb.updateApiKeySelfServiceSettings(key.id, {
+    sharedQuotaProviders: ["claude"],
+    anthropicRateLimitHeaders: "strip",
+  });
+  const policy = await loadPolicy("self-service-settings");
+
+  const result = await policy.enforceApiKeyPolicy(makePolicyRequest(key.key), null);
+
+  assert.equal(result.rejection, null);
+  assert.deepEqual(result.apiKeyInfo.sharedQuotaProviders, ["claude"]);
+  assert.equal(result.apiKeyInfo.anthropicRateLimitHeaders, "strip");
+});
+
+test("enforceApiKeyPolicy keeps forwarding upstream anthropic headers for the env key", async () => {
+  const previous = process.env.OMNIROUTE_API_KEY;
+  process.env.OMNIROUTE_API_KEY = "sk-env-owner-key";
+  try {
+    const policy = await loadPolicy("env-key-anthropic-headers");
+
+    const result = await policy.enforceApiKeyPolicy(makePolicyRequest("sk-env-owner-key"), null);
+
+    assert.equal(result.rejection, null);
+    assert.equal(result.apiKeyInfo.id, "env-key");
+    assert.equal(result.apiKeyInfo.anthropicRateLimitHeaders, "forward");
+  } finally {
+    if (previous === undefined) delete process.env.OMNIROUTE_API_KEY;
+    else process.env.OMNIROUTE_API_KEY = previous;
+  }
 });

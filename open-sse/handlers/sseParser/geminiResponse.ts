@@ -2,12 +2,18 @@
 // Extracted verbatim from sseParser.ts (file-size cap): pure parsing, no host
 // state, following the handlers submodule pattern (chatCore/, responseSanitizer/).
 import { normalizeOpenAICompatibleFinishReasonString } from "../../utils/finishReason.ts";
+import {
+  attachPendingThoughtSignature,
+  geminiUsageMetadataToOpenAIUsage,
+  readPartThoughtSignature,
+} from "../../utils/geminiResponseParts.ts";
 
 type AccumulatedToolCall = {
   id: string;
   index: number;
   type: "function";
   function: { name: string; arguments: string };
+  thought_signature?: string;
 };
 
 /** Mutable accumulator threaded through one SSE payload's worth of parsing. */
@@ -17,6 +23,9 @@ type GeminiSSEAccumulator = {
   usage: Record<string, unknown> | null;
   sawContent: boolean;
   toolCalls: AccumulatedToolCall[];
+  reasoningContent: string;
+  pendingThoughtSignature: string | null;
+  signatureNamespace: string | null;
 };
 
 function stripZeroWidth(value: unknown): unknown {
@@ -51,9 +60,42 @@ function extractGeminiMarkdownShortcut(parsed: Record<string, unknown>): string 
   return typeof response?.markdown === "string" ? response.markdown : null;
 }
 
-/** Append one candidate content part (text or textual tool call) onto the accumulator. */
+/** Append a native `functionCall` part as a tool call (carrying the pending signature). */
+function applyFunctionCallPart(fc: Record<string, unknown>, acc: GeminiSSEAccumulator): void {
+  if (typeof fc.name !== "string" || !fc.name) return;
+  const toolCall: AccumulatedToolCall = {
+    id:
+      typeof fc.id === "string" && fc.id
+        ? fc.id
+        : `${fc.name}-${Date.now()}-${acc.toolCalls.length}`,
+    index: acc.toolCalls.length,
+    type: "function",
+    function: { name: fc.name, arguments: JSON.stringify(stripZeroWidth(fc.args ?? {})) },
+  };
+  attachPendingThoughtSignature(acc, toolCall);
+  acc.toolCalls.push(toolCall);
+  acc.sawContent = true;
+}
+
+/**
+ * Append one candidate content part onto the accumulator: native functionCall →
+ * tool call, `thought: true` → reasoning_content, other text (including a text part
+ * that carries the turn's thoughtSignature) → content or a textual tool call.
+ */
 function applyCandidatePart(part: Record<string, unknown>, acc: GeminiSSEAccumulator): void {
-  if (typeof part.text !== "string" || part.thought || part.thoughtSignature) return;
+  const signature = readPartThoughtSignature(part);
+  if (signature) acc.pendingThoughtSignature = signature;
+  const fc = part.functionCall;
+  if (fc && typeof fc === "object" && !Array.isArray(fc)) {
+    applyFunctionCallPart(fc as Record<string, unknown>, acc);
+    return;
+  }
+  if (typeof part.text !== "string") return;
+  if (part.thought === true) {
+    acc.reasoningContent += part.text;
+    acc.sawContent = true;
+    return;
+  }
 
   const textualToolCall = tryParseTextualToolCall(part.text);
   if (textualToolCall) {
@@ -98,14 +140,10 @@ function applyFinishReason(
 
 /** Extract usageMetadata into the OpenAI-shaped usage object, if present. */
 function applyUsageMetadata(parsed: Record<string, unknown>, acc: GeminiSSEAccumulator): void {
-  const response = parsed.response as Record<string, unknown> | undefined;
+  const response = (parsed.response as Record<string, unknown> | undefined) ?? parsed;
   const um = response?.usageMetadata as Record<string, unknown> | undefined;
   if (!um) return;
-  acc.usage = {
-    prompt_tokens: um.promptTokenCount || 0,
-    completion_tokens: um.candidatesTokenCount || 0,
-    total_tokens: um.totalTokenCount || 0,
-  };
+  acc.usage = geminiUsageMetadataToOpenAIUsage(um);
 }
 
 /** Parse one `data:` line's JSON payload and fold it into the accumulator (best-effort). */
@@ -119,7 +157,7 @@ function applyGeminiSSEDataLine(payload: string, acc: GeminiSSEAccumulator): voi
       acc.sawContent = true;
     }
 
-    const response = parsed.response as Record<string, unknown> | undefined;
+    const response = (parsed.response as Record<string, unknown> | undefined) ?? parsed;
     const candidates = response?.candidates;
     const candidate = Array.isArray(candidates)
       ? (candidates[0] as Record<string, unknown> | undefined)
@@ -142,6 +180,7 @@ function buildChatCompletionFromAccumulator(
     role: "assistant",
     content: acc.textContent || null,
   };
+  if (acc.reasoningContent) message.reasoning_content = acc.reasoningContent;
 
   let finishReason = acc.finishReason;
   if (acc.toolCalls.length > 0) {
@@ -188,7 +227,8 @@ function buildChatCompletionFromAccumulator(
  */
 export function parseSSEToGeminiResponse(
   rawSSE: string,
-  fallbackModel: string
+  fallbackModel: string,
+  signatureNamespace: string | null = null
 ): Record<string, unknown> | null {
   const lines = String(rawSSE || "").split("\n");
   const acc: GeminiSSEAccumulator = {
@@ -197,6 +237,9 @@ export function parseSSEToGeminiResponse(
     usage: null,
     sawContent: false,
     toolCalls: [],
+    reasoningContent: "",
+    pendingThoughtSignature: null,
+    signatureNamespace,
   };
 
   for (const line of lines) {

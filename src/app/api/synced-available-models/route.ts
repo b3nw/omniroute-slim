@@ -1,5 +1,10 @@
-import { getSyncedAvailableModels, getAllSyncedAvailableModels } from "@/lib/db/models";
+import {
+  getSyncedAvailableModels,
+  getAllSyncedAvailableModels,
+  type SyncedAvailableModel,
+} from "@/lib/db/models";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
+import { getProviderStorageKeysRequestedFirst } from "@/shared/utils/providerStorageKeys";
 
 /**
  * GET /api/synced-available-models?provider=<id>
@@ -18,8 +23,13 @@ export async function GET(request: Request) {
     const provider = searchParams.get("provider");
 
     if (provider) {
-      const models = await getSyncedAvailableModels(provider);
-      return Response.json({ models });
+      const byId = new Map<string, SyncedAvailableModel>();
+      for (const key of getProviderStorageKeysRequestedFirst(provider)) {
+        for (const model of await getSyncedAvailableModels(key)) {
+          if (model.id && !byId.has(model.id)) byId.set(model.id, model);
+        }
+      }
+      return Response.json({ models: [...byId.values()] });
     }
 
     const allModels = await getAllSyncedAvailableModels();

@@ -104,8 +104,9 @@ export async function loadOptionalNoAuthApiKeyCredentials(
   const isConnectionEligible = (conn: ProviderConnectionView): boolean => {
     if (!isConnectionHealthy(conn)) return false;
     if (requestedModel) {
-      if (isModelExcludedByConnection(requestedModel, conn.providerSpecificData)) return false;
-      if (!isModelAllowedByConnection(requestedModel, conn.providerSpecificData)) return false;
+      const [psd, scope] = [conn.providerSpecificData, conn.provider || providerId];
+      if (isModelExcludedByConnection(requestedModel, psd, scope)) return false;
+      if (!isModelAllowedByConnection(requestedModel, psd, scope)) return false;
     }
     return true;
   };

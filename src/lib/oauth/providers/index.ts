@@ -29,13 +29,15 @@ import { devinDesktop } from "./devin-desktop";
 import { grokCli } from "./grok-cli";
 import { xaiOauth } from "./xai-oauth";
 import { openference } from "./openference";
+import { renderhour } from "./renderhour";
 import { codebuddyCn } from "./codebuddy-cn";
 import { zed } from "./zed";
 import { zedHosted } from "./zed-hosted";
+import { privateOAuthProviders } from "@/extensions/oauthProviders";
 
 export { geminiCli };
 
-export const PROVIDERS = {
+const BUILTIN_PROVIDERS = {
   claude,
   codex,
   antigravity,
@@ -65,10 +67,18 @@ export const PROVIDERS = {
   "grok-cli": grokCli,
   "xai-oauth": xaiOauth,
   openference,
+  renderhour,
   "codebuddy-cn": codebuddyCn,
   // Zed IDE credential bridge — uses keychain import, not standard OAuth
   zed,
   "zed-hosted": zedHosted,
+};
+
+// Extension providers (empty in public builds) are merged at runtime only; the
+// static type stays the built-in map's.
+export const PROVIDERS: typeof BUILTIN_PROVIDERS = {
+  ...BUILTIN_PROVIDERS,
+  ...privateOAuthProviders,
 };
 
 export default PROVIDERS;

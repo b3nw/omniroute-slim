@@ -19,8 +19,11 @@ const PUBLIC_API_ROUTE_PREFIXES = [
   "/api/auth/oidc/",
   "/api/v1/",
   "/api/oauth/",
-  // Public, ticket-gated Codex device-flow completion (validate + persist).
-  // The handler enforces its own single-use ticket check; no dashboard auth.
+  // Public, ticket-gated remote OAuth link completion (validate + exchange/persist).
+  // The handler enforces its own per-token rate limit and single-use ticket check;
+  // no dashboard auth.
+  "/api/connect/",
+  // Legacy Codex-only public connect prefix (kept for backwards compatibility).
   "/api/codex/connect/",
   // Telegram Bot API update webhook + Mini App proxy. Telegram POSTs updates
   // here without any dashboard cookie/API key; the handler enforces its own
@@ -112,6 +115,26 @@ const LOCAL_ONLY_OAUTH_IMPORT_ROUTES = [
   "/api/oauth/kiro/auto-import",
 ];
 
+// Remote auth link issuance and polling routes mint/inspect OAuth tickets and
+// must enforce MANAGEMENT policy + manage scope rather than PUBLIC prefix.
+const MANAGEMENT_OAUTH_ACTIONS = new Set(["public-link", "public-link-status"]);
+
+function isManagementOAuthActionRoute(pathname: string): boolean {
+  if (!pathname.startsWith("/api/oauth/")) return false;
+  const segments = pathname
+    .slice("/api/oauth/".length)
+    .split("/")
+    .filter((segment) => segment.length > 0);
+  if (segments.length < 2) return false;
+  try {
+    const decodedAction = decodeURIComponent(segments[1]).toLowerCase();
+    return MANAGEMENT_OAUTH_ACTIONS.has(decodedAction);
+  } catch {
+    // Malformed percent-encoding in the dynamic [action] segment: fail closed.
+    return true;
+  }
+}
+
 /**
  * Whether the route classifies as read-only PUBLIC *with* the CORS origin
  * relaxation (authz/classify.ts reason `public_readonly_prefix`). Exported as a
@@ -129,6 +152,10 @@ export function isPublicApiRoute(pathname: string, method = "GET"): boolean {
       (route) => pathname === route || pathname.startsWith(`${route}/`)
     )
   ) {
+    return false;
+  }
+
+  if (isManagementOAuthActionRoute(pathname)) {
     return false;
   }
 

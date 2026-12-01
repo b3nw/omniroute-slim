@@ -13,8 +13,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { isGeminiDecisionProbe } from "@/lib/api/geminiDecisionProbe";
 import { DEFAULT_MODEL_TEST_TIMEOUT_MS, runSingleModelTest } from "@/lib/api/modelTestRunner";
-import { setModelIsHidden } from "@/lib/db/models";
+import { setModelIsHiddenAcrossKeysSync } from "@/lib/db/models";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 import { getSettings } from "@/lib/db/settings";
 import { isFreeModel, providerHasFreeModels } from "@/shared/utils/freeModels";
@@ -151,13 +152,18 @@ export async function POST(request: Request) {
       }
       // `runSingleModelTest` only engages the Bottleneck rate limiter when
       // `connectionId` is provided. To honor `respectRateLimit=false`, we
-      // omit the connectionId so the runner bypasses `withRateLimit`.
+      // omit the connectionId so the runner bypasses `withRateLimit` — except for
+      // a Gemini Decision probe (#20648), which keeps its pinned connection and
+      // passes `respectRateLimit` through instead.
       const effectiveConnectionId =
-        connectionId && respectRateLimit !== false ? connectionId : undefined;
+        connectionId && (respectRateLimit !== false || isGeminiDecisionProbe(providerId, modelId))
+          ? connectionId
+          : undefined;
       const result = await runSingleModelTest({
         providerId,
         modelId,
         ...(effectiveConnectionId ? { connectionId: effectiveConnectionId } : {}),
+        respectRateLimit,
         timeoutMs: DEFAULT_MODEL_TEST_TIMEOUT_MS,
         streamChat: true,
       });
@@ -205,7 +211,7 @@ export async function POST(request: Request) {
       !entry.isQuota
     ) {
       try {
-        await setModelIsHidden(providerId, modelId, true);
+        setModelIsHiddenAcrossKeysSync(providerId, modelId, true);
         entry.hidden = true;
         log.info("MODEL_TEST_ALL", `Auto-hidden model ${modelId} after test failure`, {
           providerId,

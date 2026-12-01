@@ -23,9 +23,13 @@ export function createGeminiToolCallIdPairing(newId: () => string) {
   return {
     /** Call once per Gemini `content`, before its parts. */
     beginContent(content: { role?: unknown; parts?: unknown }): void {
+      // Both spellings: the /v1beta ingress accepts snake_case `function_call` parts too.
       const madeCalls =
         Array.isArray(content?.parts) &&
-        content.parts.some((part) => Boolean((part as { functionCall?: unknown })?.functionCall));
+        content.parts.some((part) => {
+          const p = part as { functionCall?: unknown; function_call?: unknown } | null;
+          return Boolean(p?.functionCall ?? p?.function_call);
+        });
       if (madeCalls && roundEnded) openCalls.clear();
       if (madeCalls) roundEnded = false;
       else if (content?.role !== "model") roundEnded = true;

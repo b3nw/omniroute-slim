@@ -10,7 +10,9 @@ import { getHeaderValueCaseInsensitive } from "./headers.ts";
 export function parseNonStreamingSSEPayload(
   rawBody: string,
   preferredFormat: string,
-  fallbackModel: string
+  fallbackModel: string,
+  // Connection id: Gemini thought signatures are cached under `<namespace>:<toolCallId>`.
+  signatureNamespace: string | null = null
 ): { body: Record<string, unknown>; format: string } | null {
   const formatsToTry: string[] = [];
   const seen = new Set<string>();
@@ -33,7 +35,7 @@ export function parseNonStreamingSSEPayload(
         : format === FORMATS.CLAUDE
           ? parseSSEToClaudeResponse(rawBody, fallbackModel)
           : format === FORMATS.GEMINI || format === FORMATS.ANTIGRAVITY
-            ? parseSSEToGeminiResponse(rawBody, fallbackModel)
+            ? parseSSEToGeminiResponse(rawBody, fallbackModel, signatureNamespace)
             : parseSSEToOpenAIResponse(rawBody, fallbackModel);
     if (parsed && typeof parsed === "object") {
       return {
@@ -101,7 +103,12 @@ function isNonStreamingSseTerminalType(eventType: string): boolean {
 export type NonStreamingSseTerminalState = {
   currentEvent: string;
   pendingLine: string;
+  sawFirstData?: boolean;
 };
+
+function isKeepaliveSseEvent(eventType: string): boolean {
+  return eventType === "ping" || eventType === "keepalive" || eventType === "heartbeat";
+}
 
 function hasClaudeTerminalMessageDelta(parsed: unknown, eventType: string): boolean {
   if (eventType !== "message_delta" || !parsed || typeof parsed !== "object") return false;
@@ -142,10 +149,19 @@ function processNonStreamingSseTerminalLine(
     return false;
   }
 
-  if (!trimmed.startsWith("data:")) return false;
+  if (!trimmed.startsWith("data:")) {
+    // NDJSON streams emit raw JSON lines without an SSE `data:` prefix.
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      state.sawFirstData = true;
+    }
+    return false;
+  }
   const data = trimmed.slice(5).trim();
   if (data === "[DONE]") return true;
   if (!data) return false;
+  if (!isKeepaliveSseEvent(state.currentEvent)) {
+    state.sawFirstData = true;
+  }
 
   // Hot-path optimization: the terminal SSE events we look for (message_stop,
   // response.completed, …) all carry a top-level "type" field, OR are signalled by a

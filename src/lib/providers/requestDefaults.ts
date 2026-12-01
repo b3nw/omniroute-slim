@@ -59,13 +59,15 @@ export function normalizeCodexReasoningEffort(value: unknown): CodexReasoningEff
   return normalized as CodexReasoningEffort;
 }
 
-export type CodexServiceTier = "default" | "priority" | "flex";
+export type CodexServiceTier = "default" | "priority" | "flex" | "ultrafast";
 
 export function normalizeCodexServiceTier(value: unknown): CodexServiceTier | undefined {
   const normalized = normalizeString(value);
   if (!normalized) return undefined;
   if (normalized === "fast" || normalized === "priority") return "priority";
-  if (normalized === "default" || normalized === "flex") return normalized;
+  if (normalized === "default" || normalized === "flex" || normalized === "ultrafast") {
+    return normalized;
+  }
   return undefined;
 }
 
@@ -339,6 +341,8 @@ export function sanitizeProviderSpecificDataForResponse(value: unknown): JsonRec
   delete sanitized.refreshToken;
   delete sanitized.idToken;
   delete sanitized.apiKey;
+  delete sanitized.clientSecret;
+  delete sanitized.oauthClientSecret;
   delete sanitized.consoleApiKey;
   delete sanitized.secretAccessKey;
   delete sanitized.awsSecretAccessKey;
@@ -351,6 +355,8 @@ export function sanitizeProviderSpecificDataForResponse(value: unknown): JsonRec
   delete sanitized.ollamaCloudUsageCookie;
   delete sanitized.ollamaCloudCookie;
   delete sanitized.usageCookie;
+  delete sanitized.inferxSessionCookie;
+  delete sanitized.inferxCookie;
   delete sanitized.runtimeKey;
   delete sanitized.validationId;
   // System-managed Codex fingerprint seed: never exposed through the API

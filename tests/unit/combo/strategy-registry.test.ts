@@ -79,7 +79,7 @@ const LEGACY_DECISIONS: { [K in keyof StrategyTraits]: (s: string) => StrategyTr
     s === "random" ? "shuffle" : s === "weighted" ? "weighted-pick" : "declared",
   // runtimeUnits.ts / combo.ts attempt loop protected priority target
   honorsFallbackOnlyTargets: (s) => s === "priority",
-  // upstream targetResolution.ts respectDeclaredOrder (#15241) — no consumer in this fork yet
+  // targetResolution.ts applyContinuityFilters → applySessionStickiness respectDeclaredOrder (#15241, #46)
   stickinessRespectsDeclaredOrder: (s) => s === "priority",
   // targetResolution.ts preScreenTargets
   preScreensTargets: (s) => s === "priority",

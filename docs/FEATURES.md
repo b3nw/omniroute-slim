@@ -16,6 +16,26 @@ Code-feature presence across lineages. Runtime feature flags are tracked separat
 | **call-log-dedupe-correlation-fallback**<br>Call-log in-memory dedupe correlation fallback | unknown | · | · | ✅ `008082e7` | ✅ present | `call-logs-inmemory-dedupe.test.ts` |
 | **call-log-artifact-preview**<br>Oversized call-log artifact prompt preview | — | · | ✅ `6ca1a9c9` | · | ✅ present | `call-log-artifact-preview.test.ts` |
 | **v3852-phase-a-core-upgrades**<br>OmniRoute v3.8.52 Phase A core upgrades | imported#3.8.52 | · | ✅ `9453d225` | · | ✅ present | `handler-auth-bypass.test.ts`<br>`safety-stop-latch.test.ts`<br>`phase-a-flagship-model-context.test.ts`<br>`cc-discovery-alias-resolve.test.ts`<br>`usage-analytics-route.test.ts`<br>`test-all-route-skipped.test.ts` |
+| **inferx-credit-monitor**<br>InferX session-cookie credit monitoring | — | · | ✅ `00f25041` | · | ✅ present | `inferx-credit-monitor.test.ts` |
+| **kilocode-credit-monitor**<br>Kilo Code OAuth credit monitoring | — | · | ✅ `2293b325` | · | ✅ present | `kilocode-credit-monitor.test.ts` |
+| **mistral-vibe-quota-monitor**<br>Mistral Vibe and subscription quota monitoring | — | · | · | · | ✅ present | `mistral-quota-monitor.test.ts`<br>`mistral-quota-cache-refresh.test.ts` |
+| **modular-provider-extensions**<br>Modular provider extension points and custom modal step hooks | — | · | · | · | ✅ present | `core-extension-hooks.test.ts`<br>`edit-connection-modal-extension.test.ts`<br>`oauth-server-host.test.ts`<br>`oauth-extension-parity.test.ts` |
+| **combo-nonstreaming-target-timeout**<br>Per-target non-streaming completion timeout for combos | — | · | · | · | ✅ present | `combo-nonstreaming-target-timeout.test.ts`<br>`combo-config.test.ts` |
+| **codex-external-link-24h**<br>24-hour Codex external connection link | — | · | · | · | ✅ present | `codex-device-flow-tickets.test.ts` |
+| **gemini-cli-504-reliability**<br>Gemini CLI 504 reliability and combo timeout failover hardening | — | · | · | · | ✅ present | `gemini-cli-504-reliability.test.ts`<br>`flash-lite-combo-failover-fixes.test.ts` |
+| **logs-persistent-filters**<br>Persistent visibility filters on /dashboard/logs | — | · | · | · | ✅ present | `call-logs-persistent-filters.test.ts`<br>`request-logger-preferences.test.ts` |
+| **v1beta-agy-compat**<br>Native Gemini /v1beta compatibility for agy and @google/genai | — | · | · | · | ✅ present | `v1beta-model-path-parser.test.ts`<br>`v1beta-agy-parity.test.ts`<br>`v1beta-agy-parity-response.test.ts`<br>`v1beta-agy-parity-remediation.test.ts`<br>`v1beta-agy-parity-r2-remediation.test.ts`<br>`v1beta-agy-parity-r3-remediation.test.ts`<br>`v1beta-agy-parity-r4-remediation.test.ts`<br>`v1beta-agy-parity-r5-remediation.test.ts`<br>`v1beta-agy-parity-r6-remediation.test.ts`<br>`v1beta-agy-parity-r7-remediation.test.ts`<br>`v1beta-agy-parity-r8-remediation.test.ts`<br>`v1beta-agy-parity-r9-remediation.test.ts`<br>`v1beta-agy-parity-r10-remediation.test.ts`<br>`v1beta-agy-parity-r11-remediation.test.ts`<br>`v1beta-agy-parity-r12-remediation.test.ts`<br>`v1beta-agy-parity-r13-remediation.test.ts`<br>`v1beta-agy-parity-r14-remediation.test.ts` |
+| **v3853-a-group-imports**<br>OmniRoute v3.8.53 A-group imports | imported#3.8.53 | · | · | · | ✅ present | `opencode-go-kimi-k3.1-pro-5147.test.ts`<br>`search-nimble-cost.test.ts`<br>`grok-web-labels-17963.test.ts`<br>`mistral-devstral-retired-18755.test.ts`<br>`pricing-cc-claude-5-5.test.ts`<br>`auggie-validation-local-spawn.test.ts`<br>`qoder-pat-validation-local-spawn.test.ts`<br>`provider-models-upstream-unreachable-4843.test.ts`<br>`synced-effort-suffix-learned-validation.test.ts`<br>`proxySubscription.defaultPorts.test.ts`<br>`call-log-artifact-worker-exit.test.ts`<br>`private-host-reserved-ranges.test.ts`<br>`embeddings-combo-pinned-dimensions.test.ts`<br>`responses-gemini-developer-instructions.test.ts` |
+| **embeddings-combo-metadata-attribution**<br>Embeddings combo metadata attribution | — | · | · | · | ✅ present | `embeddings-combo-metadata-logging.test.ts`<br>`embeddings-combo-allowlist-scope.test.ts`<br>`embeddings-combo-abort-classification.test.ts`<br>`call-logs-row-filter.test.ts` |
+| **gemini-web-argon**<br>Opt-in Gemini 4 Argon model support for gemini-web | imported #16573 | · | · | · | ✅ present | `gemini-web.test.ts`<br>`gemini-web-argon-16573.test.ts` |
+| **docker-model-runner-discovery-defaults**<br>Docker Model Runner discovery defaults and keyless embeddings | imported #16670 | · | · | · | ✅ present | `local-provider-base-url.test.ts`<br>`docker-model-runner-discovery-16670.test.ts` |
+| **operator-error-rules-editor**<br>Dashboard editor and catch-all for operator error cooldown rules | imported #16734 | · | · | · | ✅ present | `provider-error-rules-operator.test.ts`<br>`operator-error-rules-cooldown-guard.test.ts`<br>`provider-error-rules-model.test.ts` |
+| **cache-write-tier-diagnostics**<br>Cache-write token pricing tiers (5m / 1h) in usage and Cache Health | imported #17307 | · | · | · | ✅ present | `cache-write-diagnostics.test.ts`<br>`cache-write-persistence.test.ts`<br>`cache-write-tiers.test.ts`<br>`cache-write-snapshots.test.ts`<br>`cache-write-r2-regressions.test.ts`<br>`cache-write-tiers-migration.test.ts` |
+| **renderhour-provider**<br>RenderHour image, video and speech provider | imported #18103 | · | · | · | ✅ present | `renderhour-media-provider.test.ts`<br>`renderhour-media-routes.test.ts`<br>`renderhour-oauth-provider.test.ts` |
+| **github-copilot-embeddings**<br>GitHub Copilot embeddings | imported #18291 | · | · | · | ✅ present | `embeddings-github-copilot.test.ts` |
+| **grok-cli-catalog-refresh**<br>Grok CLI catalog refresh | imported #18318 | · | · | · | ✅ present | `grok-cli-unadvertised-models-5134.test.ts`<br>`grok-cli-responses-compat.test.ts`<br>`grok-cli-reasoning-strip-6288.test.ts` |
+| **compatible-free-only-import**<br>Free-only model import on OpenAI/Anthropic-compatible nodes | imported #18320 | · | · | · | ✅ present | `free-models-import-compatible.test.ts`<br>`free-models-paid-veto-17028.test.ts`<br>`free-catalog-retired-offers-17028.test.ts`<br>`sync-models-free-only-empty-18320.test.ts` |
+| **chatgpt-siwc-provider**<br>Official Sign in with ChatGPT provider | imported #15201 | · | · | · | ✅ present | `chatgpt-siwc.test.ts`<br>`chatgpt-siwc-lifecycle-contract-15201.test.ts`<br>`chatgpt-siwc-r2-remediation-15201.test.ts`<br>`chatgpt-siwc-reauth-race-15201.test.ts`<br>`chatgpt-base-executor-reauth-race-15201.test.ts`<br>`chatgpt-account-routing.test.ts`<br>`chatgpt-manual-callback.test.ts`<br>`connection-local-usage.test.ts` |
 
 ## Details
 
@@ -60,3 +80,143 @@ Upstream v3.8.52 Phase A imports across 6 lanes: security/auth, SSE safety latch
 
 - Surfaces: `auth`, `sse`, `providers`, `combos`, `usage`, `dashboard`
 - Verify: `tests/unit/authz/handler-auth-bypass.test.ts`, `tests/unit/open-sse/safety-stop-latch.test.ts`, `tests/unit/phase-a-flagship-model-context.test.ts`, `tests/unit/cc-discovery-alias-resolve.test.ts`, `tests/unit/usage-analytics-route.test.ts`, `tests/unit/test-all-route-skipped.test.ts`
+
+### inferx-credit-monitor
+
+Informational InferX account credit balance monitoring in the Usage dashboard using session-cookie authenticated billing-summary.
+
+- Surfaces: `usage:inferx`, `open-sse/services/usage/inferx`, `ui:QuotaCard`
+- Verify: `tests/unit/inferx-credit-monitor.test.ts`
+
+### kilocode-credit-monitor
+
+Informational Kilo Code account credit balance monitoring in the Usage dashboard using the OAuth bearer token against api.kilo.ai/api/profile/balance.
+
+- Surfaces: `usage:kilocode`, `open-sse/services/usage/kilocode`, `ui:QuotaCard`
+- Verify: `tests/unit/kilocode-credit-monitor.test.ts`
+
+### mistral-vibe-quota-monitor
+
+Informational Mistral Vibe Code and API Studio monthly budget plus plan monitoring in the Usage dashboard using the connection API key against api.mistral.ai/v1/billing/budget and /v1/billing/subscription (multi-currency, PAYG overage, Team/Enterprise RBAC), with Kong per-minute rate-limit header aliases for passive pacing.
+
+- Surfaces: `usage:mistral`, `open-sse/services/usage/mistral`, `open-sse/services/rateLimitManager/headers`, `ui:QuotaCard`
+- Verify: `tests/unit/mistral-quota-monitor.test.ts`, `tests/unit/mistral-quota-cache-refresh.test.ts`
+
+### modular-provider-extensions
+
+Generic provider extension hooks on RegistryEntry, static fallback stub barrels across open-sse and src/extensions, per-flow OAuth client credentials from extension config steps (reused from the stored connection on re-auth), PKCE loopback callback-server support for extension providers, and auth-type-scoped edit-connection fields.
+
+- Surfaces: `open-sse/config/providers/shared`, `open-sse/extensions`, `src/extensions`, `api:/api/oauth/[provider]/[action]`, `ui:OAuthModal`, `ui:EditConnectionModal`
+- Verify: `tests/unit/core-extension-hooks.test.ts`, `tests/unit/edit-connection-modal-extension.test.ts`, `tests/unit/oauth-server-host.test.ts`, `tests/unit/oauth-extension-parity.test.ts`
+
+### combo-nonstreaming-target-timeout
+
+Optional nonStreamingTargetTimeoutMs combo config field bounding total per-target completion time on buffered stream:false dispatches after startup targetTimeoutMs disarms on first SSE/NDJSON chunk, returning 504 combo_target_timeout for clean intra-request failover.
+
+- Surfaces: `combo.config.nonStreamingTargetTimeoutMs`, `open-sse/services/combo/targetTimeoutRunner`, `open-sse/services/comboConfig`
+- Verify: `tests/unit/combo-nonstreaming-target-timeout.test.ts`, `tests/unit/combo-config.test.ts`
+
+### codex-external-link-24h
+
+Single-use external Codex connection links (device-flow tickets) stay valid for 24 hours instead of 15 minutes, decoupled from the upstream device-code expiry; the external-link modal copy is updated across the Tier-1 locales.
+
+- Surfaces: `src/lib/oauth/deviceFlowTickets`, `ui:ExternalLinkModal`
+- Verify: `tests/unit/codex-device-flow-tickets.test.ts`
+
+### gemini-cli-504-reliability
+
+Non-streaming SSE collection with explicit deadlines, promptCacheAffinityMaxPerTarget capping, combo global-timeout 504 diagnostics, 2-strike timeout pin eviction with per-connection timeout demotion, bounded timeout-only rotation for standalone requests, idle pooled-connection split retries, and a Gemini 3 minimal-thinking clamp for models that reject it.
+
+- Surfaces: `open-sse/executors/geminiCli`, `open-sse/executors/antigravity/sseCollect`, `open-sse/services/combo/connectionTimeoutHealth`, `open-sse/services/combo/promptCacheAffinity`, `src/sse/handlers/postDispatchTimeoutAction`, `combo.config.promptCacheAffinityMaxPerTarget`
+- Verify: `tests/unit/gemini-cli-504-reliability.test.ts`, `tests/unit/flash-lite-combo-failover-fixes.test.ts`
+
+### logs-persistent-filters
+
+localStorage-backed Hide internal (model-sync, connection-test, model-test, combo-test; default on), Hide embeddings and per-category hiding on /dashboard/logs, filtered server-side with SQL/in-memory parity via hideInternal and excludeCategories on GET /api/usage/call-logs. Internal test rows are tagged through AsyncLocalStorage plus a process-secret loopback token so external callers cannot hide their own traffic.
+
+- Surfaces: `api:/api/usage/call-logs?hideInternal&excludeCategories`, `ui:RequestLoggerFilterLayer`, `src/lib/usage/callLogs/classification`, `src/lib/usage/callLogRequestTypeContext`, `localStorage:omniroute:logs:persistentFilters:v1`
+- Verify: `tests/unit/call-logs-persistent-filters.test.ts`, `tests/unit/request-logger-preferences.test.ts`
+
+### v1beta-agy-compat
+
+/v1beta/models/{model}:{action} parses multi-segment and models/-prefixed model ids safely (501 for unimplemented RPCs) and keeps OpenAI-format detection for antigravity ids; native thinkingConfig, generation/response-format fields, toolConfig, media parts, thoughts, thought signatures and functionResponse turns survive the OpenAI pivot to Gemini, Gemini CLI and Antigravity targets and back.
+
+- Surfaces: `route:/v1beta/models/[...path]`, `src/shared/validation/schemas/gemini`, `open-sse/services/provider.detectFormatFromEndpoint`, `open-sse/translator/helpers/geminiV1betaHints`, `open-sse/translator/helpers/geminiThinkingAdaptation`, `open-sse/translator/helpers/dataUri`, `open-sse/translator/helpers/geminiSchemaToJsonSchema`, `open-sse/translator/request/openai-to-gemini`, `open-sse/translator/request/geminiCli`, `open-sse/translator/response/openai-to-gemini-sse`, `open-sse/executors/antigravity`
+- Verify: `tests/unit/v1beta-model-path-parser.test.ts`, `tests/unit/v1beta-agy-parity.test.ts`, `tests/unit/v1beta-agy-parity-response.test.ts`, `tests/unit/v1beta-agy-parity-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r2-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r3-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r4-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r5-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r6-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r7-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r8-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r9-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r10-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r11-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r12-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r13-remediation.test.ts`, `tests/unit/v1beta-agy-parity-r14-remediation.test.ts`
+
+### v3853-a-group-imports
+
+Upstream v3.8.53 A-group: OpenCode Go Kimi K3.1 Pro, Nimble Lite search cost, Grok Web 4.7 labels, Mistral Devstral retirement, CC Sonnet 5.5 pricing; remote callers can no longer make provider validation spawn the Auggie/Qoder CLIs; fetch-timeout errors no longer echo query-string credentials; public-only outbound fetch refuses names resolving to reserved ranges; pinned combo embedding dimensions; Gemini merged tool-result turns keep functionResponse parts last.
+
+- Surfaces: `providers`, `pricing`, `search`, `provider.validation.allowLocalSpawn`, `network.safeOutboundFetch`, `embeddings`, `translator`, `proxySubscription`, `usage`
+- Verify: `tests/unit/opencode-go-kimi-k3.1-pro-5147.test.ts`, `tests/unit/search-nimble-cost.test.ts`, `tests/unit/grok-web-labels-17963.test.ts`, `tests/unit/mistral-devstral-retired-18755.test.ts`, `tests/unit/pricing-cc-claude-5-5.test.ts`, `tests/unit/auggie-validation-local-spawn.test.ts`, `tests/unit/qoder-pat-validation-local-spawn.test.ts`, `tests/unit/provider-models-upstream-unreachable-4843.test.ts`, `tests/unit/synced-effort-suffix-learned-validation.test.ts`, `tests/unit/proxySubscription.defaultPorts.test.ts`, `tests/unit/call-log-artifact-worker-exit.test.ts`, `tests/unit/private-host-reserved-ranges.test.ts`, `tests/unit/embeddings-combo-pinned-dimensions.test.ts`, `tests/unit/responses-gemini-developer-instructions.test.ts`
+
+### embeddings-combo-metadata-attribution
+
+POST /v1/embeddings combo requests keep the client's requested model, combo name, step, execution key and one shared correlation id on every attempt in call_logs and artifact summaries; usage_history records failed and winning attempts with the combo strategy; exhausted or dimension-conflict combos and pre-dispatch rejections write a rejected-request row; responses carry X-Correlation-Id, X-OmniRoute-Selected-Connection-Id and the X-OmniRoute-Decision strategy; the logs Combo filter (combo=1) matches every combo in both SQL and in-memory rows.
+
+- Surfaces: `route:/v1/embeddings`, `route:/v1/providers/[provider]/embeddings`, `src/lib/embeddings/service`, `src/lib/embeddings/attribution`, `open-sse/handlers/embeddings`, `src/sse/handlers/rejectedRequestUsage`, `api:/api/usage/call-logs?combo`, `src/lib/usage/callLogs/classification`, `headers:X-Correlation-Id`
+- Verify: `tests/unit/embeddings-combo-metadata-logging.test.ts`, `tests/unit/embeddings-combo-allowlist-scope.test.ts`, `tests/unit/embeddings-combo-abort-classification.test.ts`, `tests/unit/call-logs-row-filter.test.ts`
+
+### gemini-web-argon
+
+Adds opt-in gemini-4-argon (gweb/gemini-4-argon) registration in the gemini-web provider catalog and fail-closed UI mode selection verification behind OMNIROUTE_GEMINI_WEB_ARGON_ENABLED=1 (or true/yes), preserving Slim's pre-browser reasoning_effort guard.
+
+- Surfaces: `open-sse/config/providers/registry/gemini/web`, `open-sse/executors/gemini-web`, `open-sse/executors/gemini-web/modeSelection`
+- Verify: `tests/unit/gemini-web.test.ts`, `tests/unit/gemini-web-argon-16573.test.ts`
+
+### docker-model-runner-discovery-defaults
+
+Uses registered local-provider base URLs for model discovery and synchronized embedding routes, aligns Docker Model Runner's default with http://localhost:12434/engines/v1, and accepts keyless DMR embedding requests while forwarding configured credentials, honoring capability checks, and preserving Slim auth/allowlist gates.
+
+- Surfaces: `src/shared/constants/providers/local`, `src/shared/utils/localProviderBaseUrl`, `api:/api/providers/[id]/models`, `src/lib/embeddings/service`, `open-sse/handlers/embeddings`, `open-sse/executors/default`
+- Verify: `tests/unit/local-provider-base-url.test.ts`, `tests/unit/docker-model-runner-discovery-16670.test.ts`
+
+### operator-error-rules-editor
+
+Adds optional status/match conditions on operator error cooldown rules, an opt-in per-provider catch-all cooldown default (providerErrorDefaults) that yields to longer upstream retry hints, and the Error cooldown rules editor card under Settings → Resilience.
+
+- Surfaces: `open-sse/config/providerErrorRules`, `open-sse/services/accountFallback`, `src/lib/config/runtimeSettings`, `src/shared/validation/settingsSchemas`, `ui:ProviderErrorRulesCard`
+- Verify: `tests/unit/provider-error-rules-operator.test.ts`, `tests/unit/operator-error-rules-cooldown-guard.test.ts`, `tests/unit/provider-error-rules-model.test.ts`
+
+### cache-write-tier-diagnostics
+
+Preserves provider-reported 5-minute and 1-hour cache-write tiers (usage.cache_creation) through streaming and non-streaming translation, stores them with call-log rows alongside an API-equivalent known-tier price estimate, and shows reported, unknown and invalid tiers in the Analytics Cache Health panel. Legacy combined-only counters stay an explicit unknown tier and existing quota/cost deductions are unchanged.
+
+- Surfaces: `open-sse/utils/cacheWriteUsage`, `open-sse/utils/usageTracking`, `open-sse/utils/stream`, `src/lib/usage/callLogs`, `src/lib/usage/cacheHealth`, `src/lib/usage/cacheWriteEstimate`, `ui:CacheHealthTab`
+- Verify: `tests/unit/cache-write-diagnostics.test.ts`, `tests/unit/cache-write-persistence.test.ts`, `tests/unit/cache-write-tiers.test.ts`, `tests/unit/cache-write-snapshots.test.ts`, `tests/unit/cache-write-r2-regressions.test.ts`, `tests/unit/db/cache-write-tiers-migration.test.ts`
+
+### renderhour-provider
+
+Adds RenderHour (renderhour.com) as one dual-auth provider card: an rh_… API key or a PKCE OAuth sign-in (rotating refresh tokens in their own refresh lane) routes renderhour/<model> image, video and text-to-speech requests through RenderHour's async upload → generation → poll job API.
+
+- Surfaces: `open-sse/config/providers/registry/renderhour/mediaModels`, `open-sse/handlers/mediaGeneration/renderhour`, `open-sse/handlers/imageGeneration/providers/renderhour`, `open-sse/handlers/videoGeneration/renderhourHandler`, `open-sse/handlers/renderhourSpeech`, `open-sse/services/tokenRefresh/providers/renderhour`, `src/lib/oauth/providers/renderhour`, `src/sse/services/mediaConnectionDispatch`, `ui:OAuthModal`
+- Verify: `tests/unit/renderhour-media-provider.test.ts`, `tests/unit/renderhour-media-routes.test.ts`, `tests/unit/renderhour-oauth-provider.test.ts`
+
+### github-copilot-embeddings
+
+Serves github/text-embedding-3-small and github/text-embedding-ada-002 (gh/ alias) through api.githubcopilot.com/embeddings with the exchanged copilotToken (renewed or minted and persisted before dispatch), the Copilot identity headers, and string input wrapped into a one-element array.
+
+- Surfaces: `open-sse/config/embeddingRegistry`, `open-sse/handlers/embeddings`, `src/lib/embeddings/copilotToken`, `src/lib/embeddings/service`, `route:/v1/providers/[provider]/embeddings`
+- Verify: `tests/unit/embeddings-github-copilot.test.ts`
+
+### grok-cli-catalog-refresh
+
+The grok-cli static catalog lists grok-4.7-build-fast (500k window, low–xhigh efforts) and grok-code-fast-1; GrokCliExecutor and Grok Build discovery forward a model's registry-declared efforts (xhigh on grok-4.7-build-fast) while undeclared models keep the low/medium/high baseline.
+
+- Surfaces: `open-sse/config/providers/registry/grok-cli`, `open-sse/executors/grok-cli`, `src/app/api/providers/[id]/models/discovery/providerModelsConfig`
+- Verify: `tests/unit/grok-cli-unadvertised-models-5134.test.ts`, `tests/unit/grok-cli-responses-compat.test.ts`, `tests/unit/grok-cli-reasoning-strip-6288.test.ts`
+
+### compatible-free-only-import
+
+The "Import only free models" connection option also applies to OpenAI/Anthropic-compatible nodes, keeping only models the endpoint's own /models list marks as free with no paid signal. Positive discovery prices and explicit paid flags veto free catalog entries on every provider; retired free grants were removed from the catalog while Slim's fingerprinted OpenCode free offers are kept.
+
+- Surfaces: `src/shared/utils/freeModels`, `src/lib/providerModels/modelDiscovery`, `open-sse/config/freeModelCatalog`, `ui:AddApiKeyModal`, `ui:EditConnectionModal`
+- Verify: `tests/unit/free-models-import-compatible.test.ts`, `tests/unit/free-models-paid-veto-17028.test.ts`, `tests/unit/free-catalog-retired-offers-17028.test.ts`, `tests/unit/sync-models-free-only-empty-18320.test.ts`
+
+### chatgpt-siwc-provider
+
+Adds the official "Sign in with ChatGPT" provider (chatgpt), separate from codex: dynamic registration with PKCE and a pasted loopback callback, RS256-pinned ID-token verification, live per-registration model discovery, inference through the public Responses API, and refresh that honors earliest_refresh_at. Routing fails closed to the registration whose synced catalog advertises the model, and the ChatGPT listing never inherits Cursor auto* aliases.
+
+- Surfaces: `open-sse/executors/chatgpt`, `open-sse/services/tokenRefresh/providers/chatgpt`, `src/lib/oauth/chatgptProtocol`, `src/lib/providerModels/chatgptDiscovery`, `src/sse/services/chatgptInventory`, `route:/api/oauth/chatgpt/session`, `route:/api/usage/local-summary`, `ui:ChatGptOAuthModal`
+- Verify: `tests/unit/chatgpt-siwc.test.ts`, `tests/unit/chatgpt-siwc-lifecycle-contract-15201.test.ts`, `tests/unit/chatgpt-siwc-r2-remediation-15201.test.ts`, `tests/unit/chatgpt-siwc-reauth-race-15201.test.ts`, `tests/unit/chatgpt-base-executor-reauth-race-15201.test.ts`, `tests/unit/chatgpt-account-routing.test.ts`, `tests/unit/chatgpt-manual-callback.test.ts`, `tests/unit/connection-local-usage.test.ts`

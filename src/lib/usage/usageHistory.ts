@@ -26,6 +26,7 @@ import {
   truncatePendingPreview,
 } from "./usageHistory/helpers";
 import type { ModelLatencyStatsEntry } from "./usageHistory/helpers";
+import { registerPendingDetailsPressureHooks } from "./usageHistory/pendingPressure";
 import {
   clearCompletedDetails,
   maybeEnrichCompletedDetail,
@@ -34,7 +35,9 @@ import {
 } from "./completedRequestDetails";
 import { shouldPersistToDisk } from "./migrations";
 import { emitUsageRecorded } from "./usageEvents";
+import { extractExactCostUsd } from "./costCalculator";
 import { getCallLogApiKeyContext } from "./callLogApiKeyContext";
+import { getCallLogRequestTypeContext } from "./callLogRequestTypeContext";
 import {
   getLoggedInputTokens,
   getLoggedOutputTokens,
@@ -58,6 +61,7 @@ export type PendingRequestMetadata = {
   correlationId?: string | null;
   sessionTag?: string | null;
   callLogId?: string | null;
+  skipArtifactEnrichment?: boolean;
 };
 export type PendingRequestDetail = {
   id: string;
@@ -83,6 +87,7 @@ export type PendingRequestDetail = {
   // Id of the persisted call_logs row for this request (chatCore traceId). Differs
   // from `id`, so the call-log list/detail routes use it to pair in-memory copies.
   callLogId?: string | null;
+  requestType?: string | null; // internal test tag (model-test/combo-test) for log filters
   streamChunks?: {
     provider?: string[];
     openai?: string[];
@@ -193,8 +198,9 @@ const pendingRequests = pendingState.pendingRequests;
 const pendingById = pendingState.pendingById;
 
 const DEFAULT_MAX_PENDING_REQUEST_AGE_MS = 60 * 60 * 1000;
-const MAX_PENDING_DETAILS = 5000;
+const MAX_PENDING_DETAILS = 1000;
 const PENDING_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+registerPendingDetailsPressureHooks(pendingById, sweepStalePendingRequests, MAX_PENDING_DETAILS);
 let _pendingSweepTimer: ReturnType<typeof setInterval> | null = null;
 
 export function getMaxPendingRequestAgeMs(
@@ -248,14 +254,10 @@ export function sweepStalePendingRequests(
     if (now - detail.startedAt > maxAgeMs) remove(detail);
   }
 
-  // Hard backstop: if entries are still piling up faster than they age out, drop the oldest
-  // beyond the cap.
-  if (pendingById.size > MAX_PENDING_DETAILS) {
-    const overflow = pendingById.size - MAX_PENDING_DETAILS;
-    const oldest = [...pendingById.values()]
-      .sort((a, b) => a.startedAt - b.startedAt)
-      .slice(0, overflow);
-    for (const detail of oldest) remove(detail);
+  // Hard backstop (also run on insert): drop the oldest beyond the cap (Map = creation order).
+  for (const detail of pendingById.values()) {
+    if (pendingById.size <= MAX_PENDING_DETAILS) break;
+    remove(detail);
   }
 
   return removed;
@@ -326,10 +328,12 @@ export function trackPendingRequest(
         provider,
         connectionId,
         startedAt: now,
+        requestType: getCallLogRequestTypeContext() ?? null,
         ...normalizedMetadata,
       };
       pendingRequests.details[connectionId][modelKey].push(newDetail);
       pendingById.set(newDetail.id, newDetail);
+      if (pendingById.size > MAX_PENDING_DETAILS) sweepStalePendingRequests();
       return newDetail.id;
     } else if (!started && nextCount >= 0) {
       if (pendingRequests.details[connectionId]?.[modelKey]?.length) {
@@ -427,9 +431,11 @@ function finalizePendingDetailAt(
     completedAt,
     durationMs: Math.max(0, completedAt - details[index].startedAt),
   };
-  storeCompletedDetail(updated);
-  maybeEnrichCompletedDetail(updated, connectionId);
-  scheduleCompletedDetailCleanup(updated.id);
+  // #51: a rejected (oversized/uncloneable) detail is not cached — no enrichment, no timer.
+  if (storeCompletedDetail(updated)) {
+    if (!metadata.skipArtifactEnrichment) maybeEnrichCompletedDetail(updated, connectionId);
+    scheduleCompletedDetailCleanup(updated.id);
+  }
 
   details.splice(index, 1);
   pendingById.delete(updated.id);
@@ -642,6 +648,8 @@ export interface UsageEntry {
   /** @deprecated legacy snake_case fallback, read only if `comboStrategy` is unset. */
   combo_strategy?: string | null;
   endpoint?: string | null;
+  /** Metered request units (batched embedding item count, #53); defaults to 1. */
+  requestUnits?: number | null;
 }
 
 /**
@@ -722,13 +730,11 @@ export async function saveRequestUsage(entry: UsageEntry) {
       }
 
       db.prepare(
-        `
-        INSERT INTO usage_history (provider, model, connection_id, account_key, account_label,
+        `INSERT INTO usage_history (provider, model, connection_id, account_key, account_label,
           account_label_priority, api_key_id, api_key_name, tokens_input, tokens_output,
           tokens_cache_read, tokens_cache_creation, tokens_reasoning, service_tier, status, success,
-          latency_ms, ttft_ms, error_code, combo_strategy, endpoint, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
+          latency_ms, ttft_ms, error_code, combo_strategy, endpoint, provider_cost_usd, request_units, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         entry.provider || null,
         entry.model || null,
@@ -755,6 +761,8 @@ export async function saveRequestUsage(entry: UsageEntry) {
         entry.errorCode || null,
         entry.comboStrategy || entry.combo_strategy || null,
         entry.endpoint || null,
+        extractExactCostUsd(entry.tokens),
+        Math.max(1, Math.trunc(Number(entry.requestUnits)) || 1),
         timestamp
       );
 

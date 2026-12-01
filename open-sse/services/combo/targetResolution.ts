@@ -27,7 +27,10 @@
 import { isModelLocked } from "../accountFallback.ts";
 import { parseAutoPrefix } from "../autoCombo/autoPrefix.ts";
 import { handlePipelineCombo, buildPipelineResponse } from "../autoCombo/pipelineRouter.ts";
-import type { resolveComboSetupConfig } from "../comboConfig.ts";
+import {
+  resolvePromptCacheAffinityMaxPerTarget,
+  type resolveComboSetupConfig,
+} from "../comboConfig.ts";
 import { orderTargetsByEvalScores } from "../evalRouting.ts";
 import { parseModel } from "../model.ts";
 import { isProviderInCooldown } from "../providerCooldownTracker.ts";
@@ -50,6 +53,7 @@ import {
   resolveWeightedStepGroups,
   resolveWeightedTargets,
 } from "./comboStructure.ts";
+import { isConnectionTimeoutDemoted } from "./connectionTimeoutHealth.ts";
 import { applyContextRequirements } from "./contextRequirements.ts";
 import { recordComboFailure } from "./failureTracker.ts";
 import { buildEmptyComboTargetsPayload, buildRecoveryHint } from "./pinRecovery.ts";
@@ -59,10 +63,7 @@ import {
   resolvePromptCacheAffinityKey,
   shouldProtectOriginalFirst,
 } from "./promptCacheAffinity.ts";
-import {
-  expandProviderWildcardsInCombo,
-  expandProviderWildcardsInCollection,
-} from "./providerWildcard.ts";
+import { expandComboWildcards } from "./providerWildcard.ts";
 import { preScreenTargets, type PreScreenResult } from "./quotaStrategies.ts";
 import { resolveAutoStrategyOrder, type ResolveAutoStrategyDeps } from "./resolveAutoStrategy.ts";
 import {
@@ -74,6 +75,7 @@ import {
 import {
   applySessionStickiness,
   clearStickyBindingsForCombo,
+  isEmbeddingsEndpointPath,
   normalizeStickinessMessages,
   resolveDisableSessionStickiness,
   type ApplyStickinessResult,
@@ -113,6 +115,8 @@ export interface ResolveComboTargetPipelineDeps {
    */
   buildAutoCandidates: ResolveAutoStrategyDeps["buildAutoCandidates"];
   hiddenModelsByProvider?: HiddenModelsByProvider;
+  /** Request endpoint — provider wildcards expand into the models serving its surface. */
+  endpointPath?: string | null;
 }
 
 export interface ResolvedComboTargetPipeline {
@@ -175,31 +179,6 @@ async function isTargetSelectableForWeighted(
     }
   }
   return isModelAvailable ? await isModelAvailable(target.modelStr, target) : true;
-}
-
-/**
- * #2562: Expand provider-wildcard steps (e.g. `fta/*`, `openai/gpt-4*`) into
- * concrete model entries sourced from the live synced-models catalog + registry.
- * Must run before any step-group / target resolution so that wildcard-originated
- * steps are treated identically to hand-authored entries by all downstream logic
- * (including the sticky-weighted eligibility pass below).
- */
-async function expandComboWildcards(
-  combo: ComboLike,
-  allCombos: ComboCollectionLike
-): Promise<{ expandedCombo: ComboLike; expandedAllCombos: ComboCollectionLike }> {
-  const expandedCombo = await expandProviderWildcardsInCombo(combo);
-  const expandedAllCombos = allCombos
-    ? Array.isArray(allCombos)
-      ? await expandProviderWildcardsInCollection(allCombos as ComboLike[])
-      : {
-          ...allCombos,
-          combos: await expandProviderWildcardsInCollection(
-            ((allCombos as { combos?: ComboLike[] }).combos || []) as ComboLike[]
-          ),
-        }
-    : allCombos;
-  return { expandedCombo, expandedAllCombos };
 }
 
 /** LRU-evict the oldest sticky-weighted entry once the counter map is at capacity. */
@@ -316,6 +295,7 @@ function buildWeightedStepKeyMapper(
     const step = weightedResolution.orderedSteps.find(
       (entry) =>
         target.executionKey === entry.executionKey ||
+        target.executionKey.startsWith(`${entry.executionKey}@`) ||
         target.executionKey.startsWith(entry.executionKey + ">")
     );
     return step?.executionKey || null;
@@ -441,6 +421,7 @@ async function orderByStrategy(
       log,
       apiKeyAllowedConnections: deps.apiKeyAllowedConnections,
       sessionKey: deps.relayOptions?.sessionId,
+      settings: deps.settings,
     }
   );
   return { orderedTargets, autoUsedExplicitRouter: false, quotaShareRelease };
@@ -489,15 +470,22 @@ async function applyContinuityFilters(
   if (disableSessionStickiness) {
     clearStickyBindingsForCombo(combo.name);
   }
-  const sticky: ApplyStickinessResult = disableSessionStickiness
-    ? { targets: initialOrderedTargets, messageHash: null, stuck: false }
-    : await applySessionStickiness(
-        initialOrderedTargets,
-        // #7270: normalize both wire shapes (.messages / Responses-API .input) so the
-        // stickiness key is derivable on the /v1/responses surface, not just Chat Completions.
-        normalizeStickinessMessages(body as { messages?: unknown; input?: unknown }),
-        combo.name
-      );
+  const embeddingsEndpoint = isEmbeddingsEndpointPath(deps.endpointPath);
+  const sticky: ApplyStickinessResult =
+    disableSessionStickiness || embeddingsEndpoint
+      ? { targets: initialOrderedTargets, messageHash: null, stuck: false }
+      : await applySessionStickiness(
+          initialOrderedTargets,
+          // #7270 / #46: normalize wire shapes (.messages / Responses-API .input scoped
+          // strictly to /v1/responses) so stickiness works on Responses while never
+          // firing on stateless /v1/embeddings payloads.
+          normalizeStickinessMessages(
+            body as { messages?: unknown; input?: unknown },
+            deps.endpointPath
+          ),
+          combo.name,
+          { respectDeclaredOrder: getStrategyTraits(strategy).stickinessRespectsDeclaredOrder }
+        );
   let orderedTargets = sticky.targets;
   if (!cacheStrategyAffinityApplied) {
     orderedTargets = orderTargetsByEvalScores(orderedTargets, config.evalRouting, log);
@@ -625,17 +613,25 @@ function isPromptCacheAffinityEnabled(
  * Keep the stronger continuity decision (session pin / explicit auto-router pin) at
  * the head of the cache-affinity ordering rather than letting affinity override it.
  */
-function protectFirstTarget(
+export function protectFirstTarget(
   affinityTargets: ResolvedComboTarget[],
   protectedOriginal: ResolvedComboTarget | false | undefined
 ): ResolvedComboTarget[] {
-  const protectedFirst = protectedOriginal
-    ? (affinityTargets.find(
+  const matches = protectedOriginal
+    ? affinityTargets.filter(
         (target) =>
           target === protectedOriginal ||
           target.executionKey === protectedOriginal.executionKey ||
           target.executionKey.startsWith(`${protectedOriginal.executionKey}@`)
-      ) ?? protectedOriginal)
+      )
+    : [];
+  // An unpinned step expands to one clone per account: prefer an account that is
+  // not stalling on first-byte timeouts, falling back to a demoted one.
+  const protectedFirst = protectedOriginal
+    ? (!protectedOriginal.connectionId &&
+        matches.find((target) => !isConnectionTimeoutDemoted(target.connectionId))) ||
+      matches[0] ||
+      protectedOriginal
     : null;
   return protectedFirst
     ? [protectedFirst, ...affinityTargets.filter((target) => target !== protectedFirst)]
@@ -677,9 +673,22 @@ async function applyPromptCacheStage(
     body,
     promptCacheAffinityEnabled,
     getStrategyTraits(strategy).promptCacheAffinityScope,
-    deps.relayOptions?.sessionId
+    deps.relayOptions?.sessionId,
+    resolvePromptCacheAffinityMaxPerTarget(config as Record<string, unknown>, settings)
   );
-  if (!promptCacheAffinity.applied) return orderedTargets;
+  // An uncapped model-scope pass whose rendezvous order already matches DB priority
+  // reports applied=false, but the connection-bound clones must still be kept —
+  // falling back would hand back the unbound steps. Already-bound targets are only
+  // shallow-cloned by expansion, so compare bindings rather than object identity.
+  const targetsExpanded =
+    promptCacheAffinity.source !== null &&
+    (promptCacheAffinityTargets.length !== orderedTargets.length ||
+      promptCacheAffinityTargets.some(
+        (target, i) =>
+          target.connectionId !== orderedTargets[i]?.connectionId ||
+          target.executionKey !== orderedTargets[i]?.executionKey
+      ));
+  if (!promptCacheAffinity.applied && !targetsExpanded) return orderedTargets;
   const protectedOriginal =
     shouldProtectOriginalFirst(stickyStuck, autoUsedExplicitRouter, strategy) && orderedTargets[0];
   const nextTargets = protectFirstTarget(promptCacheAffinity.targets, protectedOriginal);
@@ -694,10 +703,16 @@ async function applyPromptCacheStage(
 export async function resolveComboTargetPipeline(
   deps: ResolveComboTargetPipelineDeps
 ): Promise<ResolveComboTargetPipelineResult> {
-  const { body, combo, strategy, config, allCombos, log, isModelAvailable, settings } = deps;
+  const { body, combo, strategy, config, allCombos, log, settings } = deps;
   const traits = getStrategyTraits(strategy);
 
-  const { expandedCombo, expandedAllCombos } = await expandComboWildcards(combo, allCombos);
+  // #2562: wildcard steps become concrete entries before any step-group / target
+  // resolution (including the sticky-weighted eligibility pass below).
+  const { expandedCombo, expandedAllCombos } = await expandComboWildcards(
+    combo,
+    allCombos,
+    deps.endpointPath
+  );
   const stickyWeightedLimit = clampStickyWeightedTargetLimit(
     (config as Record<string, unknown>).stickyWeightedLimit
   );

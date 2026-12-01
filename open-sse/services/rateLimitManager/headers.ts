@@ -28,6 +28,36 @@ export const ANTHROPIC_HEADERS = {
 };
 
 /**
+ * Kong gateway per-minute aliases (Mistral `api.mistral.ai` / codestral). Read only
+ * as a fallback when the matching standard header is absent, so a provider that
+ * sends both keeps the standard `x-ratelimit-*-requests` / `-tokens` value.
+ */
+export const KONG_MINUTE_HEADER_ALIASES = {
+  limit: "x-ratelimit-limit-req-minute",
+  remaining: "x-ratelimit-remaining-req-minute",
+  limitTokens: "x-ratelimit-limit-tokens-minute",
+  remainingTokens: "x-ratelimit-remaining-tokens-minute",
+};
+
+type RateLimitHeaderMap = Record<string, string>;
+
+/**
+ * Value of `field` from lowercased `plainHeaders` (see toPlainHeaders): the
+ * provider's own header first, then the Kong per-minute alias for that field.
+ */
+export function getRateLimitHeaderValue(
+  plainHeaders: Record<string, string>,
+  headerMap: RateLimitHeaderMap,
+  field: string
+): string | null {
+  const primary = headerMap[field];
+  const value = primary ? plainHeaders[primary.toLowerCase()] : undefined;
+  if (value) return value;
+  const alias = (KONG_MINUTE_HEADER_ALIASES as RateLimitHeaderMap)[field];
+  return (alias && plainHeaders[alias]) || null;
+}
+
+/**
  * Parse a reset time string into milliseconds.
  * Formats: "1s", "1m", "1h", "1ms", "60", ISO date, Unix timestamp
  */

@@ -7,7 +7,10 @@ import {
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 import { v1betaGeminiGenerateSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
+import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
 import { convertGeminiToInternal } from "./convertGeminiToInternal";
+import { readRequestedIncludeThoughts } from "./geminiRequestConfig";
+import { parseV1BetaModelPath } from "./parseV1BetaModelPath";
 
 let initialized = false;
 
@@ -49,6 +52,11 @@ export async function OPTIONS() {
  * Ported from upstream decolua/9router#225 by @SteelMorgan.
  */
 export async function POST(request, { params }) {
+  // Defence in depth: the proxy matcher can miss path variants, so the handler
+  // authenticates independently (same guard as /v1/chat/completions).
+  const authRejection = await enforceClientApiRouteAuth(request);
+  if (authRejection) return authRejection;
+
   await ensureInitialized();
 
   let rawBody;
@@ -68,29 +76,19 @@ export async function POST(request, { params }) {
 
   try {
     const { path } = await params;
-    // path = ["provider", "model:action"] or ["model:action"]
-
-    let model;
-    let action: ":generateContent" | ":streamGenerateContent";
-    if (path.length >= 2) {
-      // Format: /v1beta/models/provider/model:action
-      const provider = path[0];
-      const modelAction = path[1];
-      action = modelAction.includes(":streamGenerateContent")
-        ? ":streamGenerateContent"
-        : ":generateContent";
-      const modelName = modelAction
-        .replace(":streamGenerateContent", "")
-        .replace(":generateContent", "");
-      model = `${provider}/${modelName}`;
-    } else {
-      // Format: /v1beta/models/model:action
-      const modelAction = path[0];
-      action = modelAction.includes(":streamGenerateContent")
-        ? ":streamGenerateContent"
-        : ":generateContent";
-      model = modelAction.replace(":streamGenerateContent", "").replace(":generateContent", "");
+    // path = ["provider", ..., "model:action"], ["model:action"] or with a leading
+    // "models" segment (["models", "provider", "model:action"]).
+    const parsed = parseV1BetaModelPath(path);
+    if (!parsed.ok) {
+      return Response.json(
+        { error: { message: parsed.message, code: parsed.status } },
+        { status: parsed.status }
+      );
     }
+    // Streaming is determined by URL action suffix:
+    //   :streamGenerateContent => stream: true  (SSE)
+    //   :generateContent       => stream: false (plain JSON)
+    const { model, stream } = parsed;
 
     const validation = validateBody(v1betaGeminiGenerateSchema, rawBody);
     if (isValidationFailure(validation)) {
@@ -98,13 +96,12 @@ export async function POST(request, { params }) {
     }
     const body = validation.data;
 
-    // Streaming is determined by URL action suffix:
-    //   :streamGenerateContent => stream: true  (SSE)
-    //   :generateContent       => stream: false (plain JSON)
-    const stream = action === ":streamGenerateContent";
-
     // Convert Gemini format to OpenAI/internal format
     const convertedBody = convertGeminiToInternal(body, model, stream);
+    // includeThoughts: false asks Gemini not to return thought parts at all.
+    const includeThoughts = readRequestedIncludeThoughts(
+      body.generationConfig ?? body.generation_config
+    );
 
     // Create new request with converted body
     const newRequest = new Request(request.url, {
@@ -120,10 +117,10 @@ export async function POST(request, { params }) {
       // Transform OpenAI SSE => Gemini SSE on the fly. The @google/genai SDK
       // always uses :streamGenerateContent?alt=sse and expects Gemini SSE
       // chunks (no [DONE] sentinel — stream just closes).
-      return transformOpenAISSEToGeminiSSE(response, model);
+      return transformOpenAISSEToGeminiSSE(response, model, { includeThoughts });
     }
     // Convert OpenAI JSON => Gemini GenerateContentResponse JSON.
-    return await convertOpenAIResponseToGemini(response, model);
+    return await convertOpenAIResponseToGemini(response, model, { includeThoughts });
   } catch (error) {
     console.log("Error handling Gemini request:", error);
     return Response.json(

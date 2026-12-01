@@ -14,11 +14,16 @@ import {
   buildOAuthConnectionCreatePayload,
   findExistingOAuthConnectionMatch,
 } from "@/lib/oauth/connectionPersistence";
-import { createDeviceFlowTicket, getDeviceFlowTicketStatus } from "@/lib/oauth/deviceFlowTickets";
+import {
+  createRemoteAuthLink,
+  getRemoteAuthLinkStatus,
+  isRemoteAuthLinkError,
+} from "@/lib/oauth/remoteLinkService";
 import {
   createProviderConnection,
   updateProviderConnection,
   getProviderConnections,
+  getProviderConnectionById,
   isCloudEnabled,
   resolveProxyForProvider,
 } from "@/models";
@@ -35,11 +40,14 @@ import {
   oauthExchangeSchema,
   oauthImportTokenSchema,
   oauthPollSchema,
+  oauthPublicLinkSchema,
 } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { isAuthRequired, isAuthenticated } from "@/shared/utils/apiAuth";
+import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 import { GITLAB_DUO_OAUTH_SETUP_MESSAGE } from "@/shared/constants/gitlabDuoSetupMessage";
+import { syncExtensionModelsOnConnect } from "@/lib/providerModels/extensionDiscovery";
 import { keychainImportOnlyGuard } from "./keychainImportOnly";
 import { buildRemoteOAuthHint } from "./remoteOAuthHint";
 
@@ -50,6 +58,81 @@ if (!globalThis.__pkceCallbackStates) {
 
 /** Providers that use the PKCE browser callback flow (like Codex). */
 const PKCE_CALLBACK_PROVIDERS = new Set(["codex", "xai-oauth", "grok-cli", "openference"]);
+
+/**
+ * Built-in PKCE callback providers, plus any registered PKCE provider (e.g. an
+ * extension) that declares the loopback host its OAuth client is registered with.
+ */
+function supportsPkceCallbackServer(provider: string): boolean {
+  if (PKCE_CALLBACK_PROVIDERS.has(provider)) return true;
+  let providerData: any;
+  try {
+    providerData = getProvider(provider);
+  } catch {
+    return false;
+  }
+  return (
+    providerData?.flowType === "authorization_code_pkce" &&
+    typeof providerData.callbackHost === "string" &&
+    providerData.callbackHost.length > 0
+  );
+}
+
+function trimmedOrUndefined(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+type FlowClientCredentials = { clientId?: string; clientSecret?: string };
+
+/**
+ * Per-flow OAuth client credentials. On re-auth (`connectionId` supplied), a blank
+ * client ID or secret falls back to the one stored on that connection, so the
+ * operator never has to re-enter a secret the API never returns. A connectionId
+ * that belongs to another provider is rejected.
+ */
+async function resolveFlowClientCredentials(
+  provider: string,
+  connectionId: unknown,
+  clientId: unknown,
+  clientSecret: unknown
+): Promise<FlowClientCredentials | { error: string }> {
+  const resolved: FlowClientCredentials = {
+    clientId: trimmedOrUndefined(clientId),
+    clientSecret: trimmedOrUndefined(clientSecret),
+  };
+  if (typeof connectionId !== "string" || !connectionId) return resolved;
+
+  const existing: any = await getProviderConnectionById(connectionId);
+  if (!existing) return resolved;
+  if (existing.provider !== provider) {
+    return { error: `connectionId does not belong to provider: ${provider}` };
+  }
+  const stored = existing.providerSpecificData;
+  resolved.clientId ??= trimmedOrUndefined(stored?.clientId);
+  resolved.clientSecret ??= trimmedOrUndefined(stored?.clientSecret);
+  return resolved;
+}
+
+/**
+ * Persist the per-flow client credentials used for the token exchange on the
+ * connection (for later refreshes). Values the provider's mapTokens set win.
+ */
+function withFlowClientCredentials(tokenData: any, credentials: FlowClientCredentials) {
+  const { clientId, clientSecret } = credentials;
+  if (!clientId && !clientSecret) return tokenData;
+  const providerSpecificData =
+    tokenData.providerSpecificData && typeof tokenData.providerSpecificData === "object"
+      ? tokenData.providerSpecificData
+      : {};
+  return {
+    ...tokenData,
+    providerSpecificData: {
+      ...(clientId ? { clientId } : {}),
+      ...(clientSecret ? { clientSecret } : {}),
+      ...providerSpecificData,
+    },
+  };
+}
 
 /**
  * Providers whose device flow runs in the user's browser (auth.openai.com blocks
@@ -126,8 +209,10 @@ export async function GET(
   // The action permanently does not exist for these providers regardless of who
   // is asking — answering 401 first would mislead callers into thinking the
   // route is gated rather than gone. See spec
+  let earlyAction: string | undefined;
   try {
     const earlyParams = await params;
+    earlyAction = earlyParams.action;
     if (
       RETIRED_PKCE_PROVIDERS.has(earlyParams.provider) &&
       (earlyParams.action === "authorize" ||
@@ -152,7 +237,10 @@ export async function GET(
     /* fall through to normal handling */
   }
 
-  const authResponse = await requireOAuthRouteAuth(request);
+  const authResponse =
+    earlyAction === "public-link" || earlyAction === "public-link-status"
+      ? await requireManagementAuth(request)
+      : await requireOAuthRouteAuth(request);
   if (authResponse) return authResponse;
 
   try {
@@ -163,7 +251,10 @@ export async function GET(
       const requestedRedirectUri =
         searchParams.get("redirect_uri") || "http://localhost:8080/callback";
       const redirectUri = resolveBrowserOAuthRedirectUri(provider, requestedRedirectUri);
-      const authData = generateAuthData(provider, redirectUri);
+      // Optional per-flow client ID (e.g. from an extension config step). The
+      // client secret is never accepted here — it travels only in the POST /exchange body.
+      const clientId = searchParams.get("client_id")?.trim() || undefined;
+      const authData = generateAuthData(provider, redirectUri, { clientId });
       if (provider === "qoder" && !authData.authUrl) {
         return NextResponse.json({
           ...authData,
@@ -270,14 +361,15 @@ export async function GET(
     }
 
     if (action === "public-link-status") {
-      // Dashboard polls this (authenticated) to learn when the external visitor
-      // finished the device flow, so it can notify + refresh the connections.
       const token = searchParams.get("token");
       if (!token) {
         return NextResponse.json({ error: "Missing token" }, { status: 400 });
       }
-      const { status, result } = getDeviceFlowTicketStatus(token);
-      return NextResponse.json({ status, connection: result });
+      const statusResult = getRemoteAuthLinkStatus(provider, token);
+      if (isRemoteAuthLinkError(statusResult)) {
+        return NextResponse.json({ error: statusResult.error }, { status: statusResult.status });
+      }
+      return NextResponse.json(statusResult.data);
     }
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
@@ -301,11 +393,23 @@ async function handleStartCallbackServer(
   searchParams: URLSearchParams,
   request?: Request
 ) {
-  if (!PKCE_CALLBACK_PROVIDERS.has(provider)) {
+  if (!supportsPkceCallbackServer(provider)) {
     return NextResponse.json(
       { error: `Callback server not supported for provider: ${provider}` },
       { status: 400 }
     );
+  }
+
+  // Optional per-flow client credentials (falling back to the re-authed
+  // connection's stored ones). Kept server-side for poll-callback; never echoed.
+  const credentials = await resolveFlowClientCredentials(
+    provider,
+    searchParams.get("connection_id"),
+    searchParams.get("client_id"),
+    searchParams.get("client_secret")
+  );
+  if ("error" in credentials) {
+    return NextResponse.json({ error: credentials.error }, { status: 400 });
   }
 
   const callbackStates = globalThis.__pkceCallbackStates;
@@ -325,14 +429,33 @@ async function handleStartCallbackServer(
     const serverPort = providerData.fixedPort || 0;
     const callbackPath = providerData.callbackPath || "/callback";
     const callbackHost = providerData.callbackHost || "localhost";
-    const { port, close } = await startLocalServer((params) => {
-      if (callbackStates[provider]) {
-        callbackStates[provider].callbackParams = params;
-      }
-    }, serverPort);
+    const { port, close } = await startLocalServer(
+      (params) => {
+        if (callbackStates[provider]) {
+          callbackStates[provider].callbackParams = params;
+        }
+      },
+      serverPort,
+      callbackHost === "127.0.0.1" ? "127.0.0.1" : "0.0.0.0"
+    );
 
     const redirectUri = `http://${callbackHost}:${port}${callbackPath}`;
-    const authData = generateAuthData(provider, redirectUri);
+    const authData = generateAuthData(provider, redirectUri, { clientId: credentials.clientId });
+
+    // Fail closed: without an auth URL (e.g. no client ID supplied or stored),
+    // release the listener now instead of holding it for the 5-minute timeout.
+    if (!authData?.authUrl) {
+      try {
+        close();
+      } catch (e) {
+        /* ignore */
+      }
+      delete callbackStates[provider];
+      return NextResponse.json(
+        { error: "Missing OAuth authorization URL or client credentials" },
+        { status: 400 }
+      );
+    }
 
     callbackStates[provider] = {
       callbackParams: null,
@@ -341,6 +464,8 @@ async function handleStartCallbackServer(
       redirectUri,
       codeVerifier: authData.codeVerifier,
       state: authData.state,
+      clientId: credentials.clientId,
+      clientSecret: credentials.clientSecret,
       startedAt: Date.now(),
     };
 
@@ -389,8 +514,10 @@ export async function POST(
 ) {
   // Phase 1 hotfix (2026-05-29): retired PKCE flows return 410 Gone BEFORE auth.
   // See GET handler comment.
+  let earlyAction: string | undefined;
   try {
     const earlyParams = await params;
+    earlyAction = earlyParams.action;
     if (
       RETIRED_PKCE_PROVIDERS.has(earlyParams.provider) &&
       earlyParams.action === "poll-callback"
@@ -412,7 +539,10 @@ export async function POST(
     /* fall through to normal handling */
   }
 
-  const authResponse = await requireOAuthRouteAuth(request);
+  const authResponse =
+    earlyAction === "public-link" || earlyAction === "public-link-status"
+      ? await requireManagementAuth(request)
+      : await requireOAuthRouteAuth(request);
   if (authResponse) return authResponse;
 
   try {
@@ -481,10 +611,25 @@ export async function POST(
         return NextResponse.json({ error: validation.error }, { status: 400 });
       }
       body = validation.data;
+    } else if (action === "public-link") {
+      const validation = validateBody(oauthPublicLinkSchema, rawBody || {});
+      if (isValidationFailure(validation)) {
+        return NextResponse.json({ error: validation.error }, { status: 400 });
+      }
+      body = validation.data;
     }
 
     if (action === "exchange") {
-      const { code, redirectUri, connectionId, codeVerifier, state, projectId } = body;
+      const {
+        code,
+        redirectUri,
+        connectionId,
+        codeVerifier,
+        state,
+        projectId,
+        clientId,
+        clientSecret,
+      } = body;
       const normalizedState = typeof state === "string" && state.length > 0 ? state : undefined;
       const providerData = getProvider(provider);
 
@@ -513,6 +658,16 @@ export async function POST(
         );
       }
 
+      const credentials = await resolveFlowClientCredentials(
+        provider,
+        connectionId,
+        clientId,
+        clientSecret
+      );
+      if ("error" in credentials) {
+        return NextResponse.json({ error: credentials.error }, { status: 400 });
+      }
+
       // Resolve proxy for this provider (provider-level → global → direct)
       const proxy = await resolveProxyForProvider(provider);
 
@@ -522,8 +677,10 @@ export async function POST(
         tokenData = await runWithProxyContextOrDirect(proxy, () =>
           exchangeTokens(provider, code, redirectUri, codeVerifier, normalizedState, {
             projectId,
+            ...credentials,
           })
         );
+        tokenData = withFlowClientCredentials(tokenData, credentials);
       } catch (exchangeError: any) {
         console.error(`OAuth ${provider} token exchange error:`, exchangeError);
         const rawMessage = exchangeError?.message || "Token exchange failed";
@@ -572,6 +729,8 @@ export async function POST(
           buildOAuthConnectionCreatePayload(provider, tokenData, expiresAt, degradedProject)
         );
       }
+
+      void syncExtensionModelsOnConnect(provider, connection?.id, proxy).catch(() => {});
 
       // Auto sync to Cloud if enabled
       await syncToCloudIfEnabled();
@@ -692,7 +851,7 @@ export async function POST(
       const { connectionId } = body;
 
       // poll-callback is supported for all PKCE callback providers
-      if (!PKCE_CALLBACK_PROVIDERS.has(provider)) {
+      if (!supportsPkceCallbackServer(provider)) {
         return NextResponse.json(
           {
             error: `poll-callback only supported for PKCE callback providers: ${[...PKCE_CALLBACK_PROVIDERS].join(", ")}`,
@@ -716,8 +875,13 @@ export async function POST(
       }
 
       // Callback received! Extract code and exchange for tokens
-      const params = callbackStates[provider].callbackParams;
-      const { redirectUri, codeVerifier, state, close } = callbackStates[provider];
+      const callbackState = callbackStates[provider];
+      const params = callbackState.callbackParams;
+      const { redirectUri, codeVerifier, state, close } = callbackState;
+      const credentials: FlowClientCredentials = {
+        clientId: callbackState.clientId,
+        clientSecret: callbackState.clientSecret,
+      };
 
       // Clean up server
       try {
@@ -756,9 +920,17 @@ export async function POST(
         const proxy = await resolveProxyForProvider(provider);
 
         // Exchange code for tokens (through proxy if configured)
-        const tokenData = await runWithProxyContextOrDirect(proxy, () =>
-          exchangeTokens(provider, params.code, redirectUri, codeVerifier, params.state)
+        const exchanged = await runWithProxyContextOrDirect(proxy, () =>
+          exchangeTokens(
+            provider,
+            params.code,
+            redirectUri,
+            codeVerifier,
+            params.state,
+            credentials
+          )
         );
+        const tokenData = withFlowClientCredentials(exchanged, credentials);
 
         // #11284: when Cloud Code projectId discovery failed at connect time,
         // SAVE the connection but mark it degraded (maintainer direction).
@@ -801,6 +973,8 @@ export async function POST(
             buildOAuthConnectionCreatePayload(provider, tokenData, expiresAt, degradedProject)
           );
         }
+
+        void syncExtensionModelsOnConnect(provider, connection?.id, proxy).catch(() => {});
 
         await syncToCloudIfEnabled();
 
@@ -893,26 +1067,14 @@ export async function POST(
     }
 
     if (action === "public-link") {
-      // Generate a single-use, short-lived public link so a third party can
-      // complete the Codex device flow in their own browser (see Fase 6).
-      if (!BROWSER_DEVICE_FLOW_PROVIDERS.has(provider)) {
-        return NextResponse.json(
-          {
-            error: `public-link not supported for provider: ${provider}. Supported: ${[...BROWSER_DEVICE_FLOW_PROVIDERS].join(", ")}`,
-          },
-          { status: 400 }
-        );
-      }
-
-      const connectionId =
-        rawBody && typeof rawBody.connectionId === "string" ? rawBody.connectionId : undefined;
-      const { token, expiresAt } = createDeviceFlowTicket(provider, connectionId);
-
-      return NextResponse.json({
-        url: `${resolvePublicBaseUrl(request)}/connect/codex/${token}`,
-        token,
-        expiresAt: new Date(expiresAt).toISOString(),
+      const linkResult = await createRemoteAuthLink(provider, {
+        connectionId: body?.connectionId,
+        baseUrl: resolvePublicBaseUrl(request),
       });
+      if (isRemoteAuthLinkError(linkResult)) {
+        return NextResponse.json({ error: linkResult.error }, { status: linkResult.status });
+      }
+      return NextResponse.json(linkResult.data);
     }
 
     if (action === "device-complete") {

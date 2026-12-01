@@ -3,6 +3,7 @@ import { ANTIGRAVITY_RUNTIME_BASE_URLS } from "@omniroute/open-sse/config/antigr
 import { getAntigravityContentHeaders } from "@omniroute/open-sse/services/antigravityHeaders.ts";
 import { getAntigravityClientProfile } from "@omniroute/open-sse/services/antigravityClientProfile.ts";
 import { isGeoBlockedError } from "@omniroute/open-sse/services/errorClassifier.ts";
+import { privateOAuthTestConfig } from "@/extensions/oauthTestConfig";
 
 // Real model-surface probe for antigravity/agy. The previous probe only hit the
 // OAuth userinfo endpoint, which is NOT geo-restricted — so "Test Connection"
@@ -124,6 +125,14 @@ export function classifyOAuthProbeInconclusive(
 }
 
 export const OAUTH_TEST_CONFIG: Record<string, OAuthTestConfigEntry> = {
+  chatgpt: {
+    // Sign in with ChatGPT (#15201): testOAuthConnection() runs the live-catalog probe
+    // (chatgptTest.ts) first, which reports expired/revoked registrations precisely. This
+    // entry is the registered capability and the fallback contract: token present and not
+    // expired, refreshable through the refresh token.
+    checkExpiry: true,
+    refreshable: true,
+  },
   claude: {
     // Claude doesn't have userinfo, we verify token exists and not expired
     checkExpiry: true,
@@ -310,4 +319,14 @@ export const OAUTH_TEST_CONFIG: Record<string, OAuthTestConfigEntry> = {
     refreshable: true,
     acceptStatuses: [402],
   },
+  // RenderHour: the account's balance is a free authenticated read (credits and dollars).
+  renderhour: {
+    url: "https://renderhour.com/v1/balance",
+    method: "GET",
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    refreshable: true,
+  },
+  // Extension test configs (empty in public builds).
+  ...privateOAuthTestConfig,
 };

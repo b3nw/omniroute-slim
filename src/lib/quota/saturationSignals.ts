@@ -11,6 +11,10 @@
  *                      Falls back to the per-minute REQUEST rate-limit headers
  *                      (anthropic-ratelimit-requests-*) only when no OAuth plan
  *                      window is available (e.g. API-key Claude connections).
+ *   inferx           → always 0: the InferX credit balance (built-in provider or
+ *                      an InferX compatible node) is informational-only.
+ *   kilocode         → always 0: the Kilo Code OAuth credit balance is
+ *                      informational-only (Kilo also serves free/anonymous models).
  *   default          → getUsageForProvider (open-sse/services/usage.ts)
  *
  * Cache: in-memory Map, TTL = 30 seconds. The 30s TTL is what keeps the
@@ -24,6 +28,10 @@
  */
 
 import { createLogger } from "@/shared/utils/logger";
+import {
+  isInformationalCreditProvider,
+  isInformationalCreditResult,
+} from "@/shared/utils/informationalQuotaSources";
 import { boundedMap } from "./boundedMap";
 import { updateAccountBuckets, type ClaudeUsageResult } from "./accountBuckets";
 import type { QuotaUnit, QuotaWindow } from "./dimensions";
@@ -489,13 +497,28 @@ async function defaultGenericUsageFetch(connectionId: string, provider: string):
   return mod.getUsageForProvider(conn);
 }
 
-async function fetchGenericSaturation(connectionId: string, provider: string): Promise<number> {
+/**
+ * Informational-only credit balances (Kilo Code, InferX) are shown in the Provider
+ * Limits dashboard but must never feed headroom ordering, session stickiness or fairShare.
+ * The predicates live in `@/shared/utils/informationalQuotaSources` so this path,
+ * `providerLimits.ts` and `quotaCache.ts` share one definition and cannot drift.
+ */
+
+async function fetchGenericSaturation(
+  connectionId: string,
+  provider: string,
+  connection?: Record<string, unknown>
+): Promise<number> {
+  if (isInformationalCreditProvider(provider, connection)) return 0;
+
   // 1. Real usage percent is authoritative when present (a provider that
   //    actually reports utilization beats the burst-window token headers).
   try {
     const fetcher = _genericUsageFetcherOverride ?? defaultGenericUsageFetch;
     const result = await fetcher(connectionId, provider);
-    if (result && typeof result === "object") {
+    // An informational credit balance (Kilo Code / InferX) is not a saturation
+    // signal — skip it and use only the token-header complement below.
+    if (result && typeof result === "object" && !isInformationalCreditResult(result)) {
       const obj = result as Record<string, unknown>;
 
       // Prefer the normalized quota shape (handles nested `quotas` map for
@@ -544,6 +567,8 @@ export async function getSaturation(
   dim: DimensionSpec,
   connection?: Record<string, unknown>
 ): Promise<number> {
+  if (isInformationalCreditProvider(provider, connection)) return 0;
+
   const key = cacheKey(connectionId, provider, dim);
   const cached = _cache.get(key);
   if (cached !== undefined) {
@@ -567,7 +592,7 @@ export async function getSaturation(
           value = await fetchAnthropicSaturation(connectionId, dim);
           break;
         default:
-          value = await fetchGenericSaturation(connectionId, provider);
+          value = await fetchGenericSaturation(connectionId, provider, connection);
           break;
       }
     } catch (err) {

@@ -222,7 +222,10 @@ export function parseZedCallbackPayload(input: unknown): ZedCallbackPayload {
 }
 
 /** Decrypt the RSA-encrypted access token Zed returned, using our stored private key. */
-export function decryptZedAccessToken(encryptedAccessToken: unknown, privateKeyVerifier: unknown): string {
+export function decryptZedAccessToken(
+  encryptedAccessToken: unknown,
+  privateKeyVerifier: unknown
+): string {
   const privateKey = decodeZedPrivateKeyVerifier(privateKeyVerifier);
   const encrypted = Buffer.from(String(encryptedAccessToken), "base64url");
   try {
@@ -274,7 +277,8 @@ async function fetchJson(url: string, options: RequestInit) {
     }
   }
   if (!res.ok) {
-    const message = data?.message || data?.error?.message || data?.error || text || `HTTP ${res.status}`;
+    const message =
+      data?.message || data?.error?.message || data?.error || text || `HTTP ${res.status}`;
     const err = new Error(String(message)) as Error & { status?: number; body?: unknown };
     err.status = res.status;
     err.body = data;
@@ -313,10 +317,7 @@ function normalizeOrganizationId(value: unknown): string {
   return String(value);
 }
 
-export function resolveZedOrganizationId(
-  credentials: ZedCredentials,
-  userInfo = null
-): string {
+export function resolveZedOrganizationId(credentials: ZedCredentials, userInfo = null): string {
   const psd = credentials?.providerSpecificData || {};
   const explicit = normalizeOrganizationId(psd.organizationId || psd.defaultOrganizationId);
   if (explicit) return explicit;
@@ -373,12 +374,15 @@ export async function fetchZedLlmToken(
   const systemId = getSystemId(credentials);
   if (systemId) headers[ZED_HEADERS.systemId] = systemId;
 
-  const data = await fetchJson(zedUrl(config, "cloudBaseUrl", "/client/llm_tokens", ZED_CLOUD_BASE_URL), {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ organization_id: organizationId }),
-    signal: options.signal ?? undefined,
-  });
+  const data = await fetchJson(
+    zedUrl(config, "cloudBaseUrl", "/client/llm_tokens", ZED_CLOUD_BASE_URL),
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ organization_id: organizationId }),
+      signal: options.signal ?? undefined,
+    }
+  );
   const token =
     typeof data?.token === "string" ? data.token : data?.token?.[0] || data?.token?.value;
   if (!token) throw new Error("Zed did not return an LLM token");
@@ -426,15 +430,26 @@ export async function zedLlmFetch(
   return response;
 }
 
+export class ZedInvalidModelsResponseError extends Error {
+  readonly status = 502;
+  readonly code = "UPSTREAM_INVALID_RESPONSE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ZedInvalidModelsResponseError";
+  }
+}
+
 function normalizeZedModelId(id: unknown): string {
   if (!id) return "";
-  if (typeof id === "string") return id;
+  if (typeof id === "string") return id.trim();
   if (typeof id === "object" && id !== null) {
+    if (Array.isArray(id) && typeof id[0] === "string") return id[0].trim();
     const rec = id as Record<string, unknown>;
-    if (typeof rec[0] === "string") return rec[0] as string;
-    if (typeof rec.id === "string") return rec.id;
+    if (typeof rec[0] === "string") return rec[0].trim();
+    if (typeof rec.id === "string") return rec.id.trim();
   }
-  return String(id);
+  return "";
 }
 
 export function mapZedModel(model: ZedRawModel): ZedModel | null {
@@ -494,8 +509,28 @@ export async function resolveZedModels(
       const text = await response.text().catch(() => "");
       throw new Error(`Zed models failed: ${response.status} ${text}`);
     }
-    const data = await response.json();
-    const rawModels: ZedRawModel[] = Array.isArray(data?.models) ? data.models : [];
+    let rawData: unknown;
+    try {
+      rawData = await response.json();
+    } catch {
+      throw new ZedInvalidModelsResponseError("Zed models response was not valid JSON");
+    }
+    if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) {
+      throw new ZedInvalidModelsResponseError("Zed models response was not a JSON object");
+    }
+    const data = rawData as Record<string, unknown>;
+    if (!Array.isArray(data.models)) {
+      throw new ZedInvalidModelsResponseError("Zed models response missing models array");
+    }
+    const rawModels = data.models as ZedRawModel[];
+    const hasValidRawId = rawModels.some(
+      (raw) =>
+        Boolean(raw && typeof raw === "object" && !Array.isArray(raw)) &&
+        normalizeZedModelId(raw?.id).length > 0
+    );
+    if (rawModels.length > 0 && !hasValidRawId) {
+      throw new ZedInvalidModelsResponseError("Zed models response contained no valid model ids");
+    }
     const models = rawModels
       .map(mapZedModel)
       .filter((m): m is ZedModel => !!m)
@@ -505,16 +540,19 @@ export async function resolveZedModels(
       const id = normalizeZedModelId(raw?.id);
       if (id) rawById.set(id, raw);
     }
+    const rawRecommended = Array.isArray(data.recommended_models)
+      ? data.recommended_models
+      : Array.isArray(data.recommendedModels)
+        ? data.recommendedModels
+        : [];
     const entry: ZedModelCatalog = {
       expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
       models,
       rawModels,
       rawById,
-      defaultModel: normalizeZedModelId(data?.default_model ?? data?.defaultModel),
-      defaultFastModel: normalizeZedModelId(data?.default_fast_model ?? data?.defaultFastModel),
-      recommendedModels: (data?.recommended_models || data?.recommendedModels || [])
-        .map(normalizeZedModelId)
-        .filter(Boolean),
+      defaultModel: normalizeZedModelId(data.default_model ?? data.defaultModel),
+      defaultFastModel: normalizeZedModelId(data.default_fast_model ?? data.defaultFastModel),
+      recommendedModels: rawRecommended.map(normalizeZedModelId).filter(Boolean),
     };
     modelCache.set(key, entry);
     return entry;

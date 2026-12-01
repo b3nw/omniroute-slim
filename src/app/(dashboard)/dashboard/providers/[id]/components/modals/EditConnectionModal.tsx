@@ -14,7 +14,7 @@ import {
   normalizeAntigravityClientProfileSetting,
 } from "@/shared/constants/antigravityClientProfile";
 import { parseExtraApiKeys } from "@/shared/utils/parseApiKeys";
-import { providerHasFreeModels } from "@/shared/utils/freeModels";
+import { freeOnlyImportHintKey, showsFreeOnlyImportToggle } from "@/shared/utils/freeModels";
 import { maskEmail } from "@/shared/utils/maskEmail";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { useNotificationStore } from "@/store/notificationStore";
@@ -68,6 +68,11 @@ import {
 } from "./geminiCliTier";
 import ProviderTierField from "./ProviderTierField";
 import AgentrouterConsoleFields from "./AgentrouterConsoleFields";
+import ExtensionConnectionFields from "./ExtensionConnectionFields";
+import {
+  applyEditConnectionFieldValues,
+  getInitialEditConnectionFieldValues,
+} from "./connectionExtensionFields";
 import QuotaScrapingFields, { EMPTY_QUOTA_SCRAPING_FIELDS } from "./QuotaScrapingFields";
 import GlmTeamQuotaFields, { EMPTY_GLM_TEAM_QUOTA_FIELDS } from "./GlmTeamQuotaFields";
 import ProviderRegionField, { getProviderRegionConfig } from "./AlibabaProviderRegionField";
@@ -98,6 +103,8 @@ export interface EditConnectionModalProps {
   connection: EditConnectionModalConnection | null;
   providerId: string;
   providerWebsite?: string;
+  /** Base URL of the compatible node backing this provider (detection only; never persisted). */
+  nodeBaseUrl?: string;
   onSave: (data: unknown) => Promise<void | unknown>;
   /** Triggered after a successful save when the "import only free models" flag changed. */
   onResyncModels?: (connectionId: string) => void | Promise<void>;
@@ -109,6 +116,7 @@ export default function EditConnectionModal({
   connection,
   providerId,
   providerWebsite,
+  nodeBaseUrl,
   onSave,
   onResyncModels,
   onClose,
@@ -118,7 +126,7 @@ export default function EditConnectionModal({
   const provider = connection?.provider || providerId;
   const connectionAuthType = connection?.authType;
   const connectionProviderSpecificData = connection?.providerSpecificData;
-  const showFreeModelsToggle = providerHasFreeModels(provider);
+  const showFreeModelsToggle = showsFreeOnlyImportToggle(provider, connectionProviderSpecificData);
   const [formData, setFormData] = useState({
     name: "",
     priority: 1,
@@ -204,6 +212,7 @@ export default function EditConnectionModal({
     >
   >({});
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [extensionFieldValues, setExtensionFieldValues] = useState<Record<string, string>>({});
   const showEmail = useEmailPrivacyStore((state) => state.emailsVisible);
   // #6147 — built-in providers can opt in to an advanced base-URL override.
   // OAuth connections are excluded: their save path does not persist
@@ -359,7 +368,7 @@ export default function EditConnectionModal({
             : "",
         apiKey: "",
         healthCheckInterval: connection.healthCheckInterval ?? 60,
-        baseUrl: existingBaseUrl || defaultBaseUrl,
+        baseUrl: existingBaseUrl || defaultBaseUrl || nodeBaseUrl || "",
         targetFormat: existingTargetFormat || "",
         cx: existingCx,
         region:
@@ -404,6 +413,9 @@ export default function EditConnectionModal({
         alibabaConsoleSecToken: stringField(
           connection.providerSpecificData?.alibabaConsoleSecToken
         ),
+        inferxTenantId: stringField(connection.providerSpecificData?.inferxTenantId),
+        // Blank on edit so the stored cookie is preserved unless replaced.
+        inferxSessionCookie: "",
         ccCompatibleContext1m: ccRequestDefaults.context1m,
         ccCompatibleRedactThinking: ccRequestDefaults.redactThinking,
         ccCompatibleSummarizeThinking: ccRequestDefaults.summarizeThinking,
@@ -457,6 +469,13 @@ export default function EditConnectionModal({
           >
         | undefined;
       setApiKeyHealth(health || {});
+      setExtensionFieldValues(
+        getInitialEditConnectionFieldValues(
+          effectiveProvider,
+          connection.authType,
+          connection.providerSpecificData
+        )
+      );
       setNewExtraKey("");
       setOpenRouterPreset(existingOpenRouterPreset);
       setShowAdvanced(
@@ -473,6 +492,7 @@ export default function EditConnectionModal({
     connection,
     providerId,
     defaultBaseUrl,
+    nodeBaseUrl,
     showsRegion,
     defaultRegion,
     setOpenRouterPreset,
@@ -775,6 +795,12 @@ export default function EditConnectionModal({
         if (showProtocolSelector) {
           updates.providerSpecificData.targetFormat = formData.targetFormat || null;
         }
+        applyEditConnectionFieldValues(
+          provider,
+          connectionAuthType,
+          extensionFieldValues,
+          updates.providerSpecificData
+        );
       }
       if (isResponsesConnection && updates.providerSpecificData) {
         if (isCustomResponsesConnection) {
@@ -910,7 +936,7 @@ export default function EditConnectionModal({
               checked={formData.importFreeModelsOnly}
               onChange={(checked) => setFormData({ ...formData, importFreeModelsOnly: checked })}
               label={t("importFreeModelsOnlyLabel")}
-              description={t("importFreeModelsOnlyHint")}
+              description={t(freeOnlyImportHintKey(provider))}
             />
           )}
           {preserveEncryptedReasoningToggle}
@@ -938,6 +964,7 @@ export default function EditConnectionModal({
           onChange={(patch) => setFormData({ ...formData, ...patch })}
           t={t}
           editMode
+          baseUrl={formData.baseUrl || nodeBaseUrl}
         />
         {supportsCloudCodeProjectId && (
           <div className="flex flex-col gap-4 rounded-lg border border-border/50 bg-surface/20 p-4">
@@ -990,6 +1017,13 @@ export default function EditConnectionModal({
             </p>
           </div>
         )}
+        <ExtensionConnectionFields
+          provider={provider}
+          authType={connectionAuthType}
+          values={extensionFieldValues}
+          onChange={(key, value) => setExtensionFieldValues((prev) => ({ ...prev, [key]: value }))}
+          t={t}
+        />
         {isOAuth && (
           <Input
             label={t("healthCheckMinutes")}

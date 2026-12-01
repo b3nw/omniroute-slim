@@ -9,6 +9,7 @@
  * `provider`/`providerSpecificData` once and delegates here.
  */
 
+import { scopeCodexServiceTierDefault } from "@/lib/providers/codexServiceTierModels";
 import {
   getCodexRequestDefaults,
   normalizeCodexServiceTier,
@@ -38,7 +39,12 @@ export function resolveEffectiveServiceTier(
     const normalizedServiceTier = normalizeCodexServiceTier(rawServiceTier);
     if (normalizedServiceTier) return normalizedServiceTier;
   }
-  return getCodexRequestDefaults(providerSpecificData).serviceTier ?? "standard";
+  return (
+    scopeCodexServiceTierDefault(
+      getCodexRequestDefaults(providerSpecificData).serviceTier,
+      requestRecord.model
+    ) ?? "standard"
+  );
 }
 
 /**

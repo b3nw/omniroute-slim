@@ -1,12 +1,13 @@
 import { getDbInstance } from "@/lib/db/core";
 import type { ProviderLimitsCacheEntry } from "@/lib/db/providerLimits";
 import { getProviderQuotaWindowStartIso } from "@/lib/db/quotaResetEvents";
-import { calculateCost } from "./costCalculator";
+import { calculateCost, computeCostFromPricing, resolveCostPricing } from "./costCalculator";
 import { buildErrorBody, sanitizeErrorMessage } from "@omniroute/open-sse/utils/error.ts";
 
 const FORTALEZA_UTC_OFFSET_MS = 3 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+export const FIVE_HOUR_WINDOW_MS = 5 * 60 * 60 * 1000;
 
 export interface ApiKeyUsageLimitMetadata {
   id: string;
@@ -15,6 +16,7 @@ export interface ApiKeyUsageLimitMetadata {
   usageLimitEnabled?: boolean;
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
+  fiveHourUsageLimitUsd?: number | null;
 }
 
 export interface ApiKeyUsageLimitStatus {
@@ -29,6 +31,20 @@ export interface ApiKeyUsageLimitStatus {
   weeklyResetAtIso: string | null;
   dailyExceeded: boolean;
   weeklyExceeded: boolean;
+  /**
+   * Rolling 5-hour window (mirrors the Claude/Codex session window). Spend ages out 5 h
+   * after each individual request. When under the limit, `fiveHourResetAtIso` is the
+   * oldest priced in-window request + 5 h (now + 5 h when there is no spend in window).
+   * When at or over the limit, `fiveHourResetAtIso` is the true quota recovery timestamp:
+   * walking individual usage_history rows chronologically, the earliest timestamp + 5 h at
+   * which enough spend has aged out for remaining in-window spend to drop strictly below
+   * `fiveHourLimitUsd`. Only queried when a 5 h limit is configured.
+   */
+  fiveHourLimitUsd?: number | null;
+  fiveHourSpentUsd?: number;
+  fiveHourWindowStartIso?: string;
+  fiveHourResetAtIso?: string | null;
+  fiveHourExceeded?: boolean;
 }
 
 export interface ApiKeyUsageLimitDeps {
@@ -48,6 +64,10 @@ interface UsageCostRow {
   cacheReadTokens: number | null;
   cacheCreationTokens: number | null;
   reasoningTokens: number | null;
+}
+
+interface FiveHourUsageRow extends UsageCostRow {
+  timestamp: string | null;
 }
 
 interface WeeklyResetCandidate {
@@ -424,6 +444,140 @@ async function getApiKeyUsdSpendSince(apiKeyId: string, sinceIso: string): Promi
   return roundUsd(total);
 }
 
+interface TimedSpendEntry {
+  timestampMs: number;
+  costUsd: number;
+}
+
+interface FiveHourWindow {
+  windowStartIso: string;
+  resetAtIso: string | null;
+  totalUsd: number;
+}
+
+function computeFiveHourResetAtIso(
+  entries: TimedSpendEntry[],
+  totalRawUsd: number,
+  totalUsd: number,
+  limitUsd: number,
+  nowMs: number
+): string {
+  if (totalUsd >= limitUsd) {
+    let agedOut = 0;
+    for (const entry of entries) {
+      agedOut += entry.costUsd;
+      if (roundUsd(Math.max(0, totalRawUsd - agedOut)) < limitUsd) {
+        return new Date(entry.timestampMs + FIVE_HOUR_WINDOW_MS).toISOString();
+      }
+    }
+    return new Date(nowMs + FIVE_HOUR_WINDOW_MS).toISOString();
+  }
+
+  const oldestCosted = entries.find((entry) => entry.costUsd > 0);
+  const baseMs = oldestCosted ? oldestCosted.timestampMs : nowMs;
+  return new Date(baseMs + FIVE_HOUR_WINDOW_MS).toISOString();
+}
+
+async function getFiveHourWindow(
+  apiKeyId: string,
+  limitUsd: number | null,
+  nowMs: number
+): Promise<FiveHourWindow> {
+  const windowStartIso = new Date(nowMs - FIVE_HOUR_WINDOW_MS).toISOString();
+  // Skipped without a 5 h limit: no extra usage_history scan per request.
+  if (limitUsd === null) return { windowStartIso, resetAtIso: null, totalUsd: 0 };
+  if (!apiKeyId) {
+    return {
+      windowStartIso,
+      resetAtIso: new Date(nowMs + FIVE_HOUR_WINDOW_MS).toISOString(),
+      totalUsd: 0,
+    };
+  }
+
+  const db = getDbInstance();
+  const rows = db
+    .prepare(
+      `
+      SELECT
+        LOWER(provider) as provider,
+        LOWER(model) as model,
+        COALESCE(NULLIF(service_tier, ''), 'standard') as serviceTier,
+        COALESCE(tokens_input, 0) as promptTokens,
+        COALESCE(tokens_output, 0) as completionTokens,
+        COALESCE(tokens_cache_read, 0) as cacheReadTokens,
+        COALESCE(tokens_cache_creation, 0) as cacheCreationTokens,
+        COALESCE(tokens_reasoning, 0) as reasoningTokens,
+        timestamp
+      FROM usage_history
+      WHERE api_key_id = @apiKeyId
+        AND timestamp >= @sinceIso
+        AND success = 1
+      ORDER BY timestamp ASC, id ASC
+    `
+    )
+    .all({ apiKeyId, sinceIso: windowStartIso }) as FiveHourUsageRow[];
+
+  const pricingCache = new Map<string, Record<string, unknown> | null>();
+  const entries: TimedSpendEntry[] = [];
+  let totalRawUsd = 0;
+
+  for (const row of rows) {
+    const provider = typeof row.provider === "string" ? row.provider : "";
+    const model = typeof row.model === "string" ? row.model : "";
+    if (!provider || !model) continue;
+
+    const cacheKey = `${provider}\0${model}`;
+    let pricing = pricingCache.get(cacheKey);
+    if (pricing === undefined) {
+      pricing = await resolveCostPricing(provider, model);
+      pricingCache.set(cacheKey, pricing);
+    }
+
+    const costUsd = pricing
+      ? computeCostFromPricing(
+          pricing,
+          {
+            input: toNumber(row.promptTokens),
+            output: toNumber(row.completionTokens),
+            cacheRead: toNumber(row.cacheReadTokens),
+            cacheCreation: toNumber(row.cacheCreationTokens),
+            reasoning: toNumber(row.reasoningTokens),
+          },
+          {
+            provider,
+            model,
+            serviceTier: row.serviceTier || "standard",
+          }
+        )
+      : 0;
+
+    totalRawUsd += costUsd;
+    const timestampMs = Date.parse(row.timestamp ?? "");
+    if (Number.isFinite(timestampMs)) {
+      entries.push({ timestampMs, costUsd });
+    }
+  }
+
+  entries.sort((left, right) => left.timestampMs - right.timestampMs);
+  const totalUsd = roundUsd(totalRawUsd);
+  return {
+    windowStartIso,
+    resetAtIso: computeFiveHourResetAtIso(entries, totalRawUsd, totalUsd, limitUsd, nowMs),
+    totalUsd,
+  };
+}
+
+function fiveHourStatusFields(window: FiveHourWindow, limitUsd: number | null, enabled: boolean) {
+  const { totalUsd } = window;
+  return {
+    fiveHourLimitUsd: limitUsd,
+    fiveHourSpentUsd: totalUsd,
+    fiveHourWindowStartIso: window.windowStartIso,
+    fiveHourResetAtIso: window.resetAtIso,
+    fiveHourExceeded: enabled && limitUsd !== null && totalUsd >= limitUsd,
+  };
+}
+
 export async function getApiKeyUsageLimitStatus(
   metadata: ApiKeyUsageLimitMetadata,
   deps: ApiKeyUsageLimitDeps = {}
@@ -441,11 +595,13 @@ export async function getApiKeyUsageLimitStatus(
       : getRollingWeekStartIso(now);
   const dailyLimitUsd = normalizeLimitUsd(metadata.dailyUsageLimitUsd);
   const weeklyLimitUsd = normalizeLimitUsd(metadata.weeklyUsageLimitUsd);
+  const fiveHourLimitUsd = normalizeLimitUsd(metadata.fiveHourUsageLimitUsd);
   const enabled = metadata.usageLimitEnabled === true;
 
-  const [dailySpentUsd, weeklySpentUsd] = await Promise.all([
+  const [dailySpentUsd, weeklySpentUsd, fiveHour] = await Promise.all([
     getApiKeyUsdSpendSince(metadata.id, dailyWindowStartIso),
     getApiKeyUsdSpendSince(metadata.id, weeklyWindowStartIso),
+    getFiveHourWindow(metadata.id, fiveHourLimitUsd, now),
   ]);
 
   return {
@@ -460,7 +616,39 @@ export async function getApiKeyUsageLimitStatus(
     weeklyResetAtIso,
     dailyExceeded: enabled && dailyLimitUsd !== null && dailySpentUsd >= dailyLimitUsd,
     weeklyExceeded: enabled && weeklyLimitUsd !== null && weeklySpentUsd >= weeklyLimitUsd,
+    ...fiveHourStatusFields(fiveHour, fiveHourLimitUsd, enabled),
   };
+}
+
+function hasFiveHourLimit(status: ApiKeyUsageLimitStatus): boolean {
+  return typeof status.fiveHourLimitUsd === "number" && status.fiveHourLimitUsd > 0;
+}
+
+function fiveHourTextLines(status: ApiKeyUsageLimitStatus, now: number): string[] {
+  if (!hasFiveHourLimit(status)) return [];
+  const spentUsd = status.fiveHourSpentUsd ?? 0;
+  return [
+    "5-hour quota",
+    formatUsd(status.fiveHourLimitUsd ?? null),
+    "5-hour spent",
+    formatUsd(spentUsd),
+    "5-hour used",
+    formatUsagePercent(getUsagePercent(spentUsd, status.fiveHourLimitUsd ?? null)),
+    `Resets in ${formatResetIn(status.fiveHourResetAtIso ?? null, now)}`,
+    "",
+  ];
+}
+
+function fiveHourPercentLines(status: ApiKeyUsageLimitStatus, now: number): string[] {
+  if (!hasFiveHourLimit(status)) return [];
+  return [
+    "5-hour",
+    formatLeftPercent(
+      getUsagePercent(status.fiveHourSpentUsd ?? 0, status.fiveHourLimitUsd ?? null)
+    ),
+    `⏱ reset in ${formatResetIn(status.fiveHourResetAtIso ?? null, now)}`,
+    "",
+  ];
 }
 
 export function buildApiKeyUsageLimitText(
@@ -468,6 +656,7 @@ export function buildApiKeyUsageLimitText(
   now = Date.now()
 ): string {
   return [
+    ...fiveHourTextLines(status, now),
     "Daily quota",
     formatUsd(status.dailyLimitUsd),
     "Daily spent",
@@ -491,6 +680,7 @@ export function buildApiKeyUsageLimitPercentText(
   now = Date.now()
 ): string {
   return [
+    ...fiveHourPercentLines(status, now),
     "Daily",
     formatLeftPercent(getUsagePercent(status.dailySpentUsd, status.dailyLimitUsd)),
     `⏱ reset in ${formatResetIn(status.dailyResetAtIso, now)}`,
@@ -501,27 +691,79 @@ export function buildApiKeyUsageLimitPercentText(
   ].join("\n");
 }
 
+interface UsageWindowView {
+  label: "daily" | "weekly" | "5-hour";
+  exceeded: boolean;
+  limit: number | null;
+  spent: number;
+  resetAtIso: string | null;
+}
+
+/** Every per-key window, in the order they are reported when several are over. */
+function usageWindowViews(status: ApiKeyUsageLimitStatus): UsageWindowView[] {
+  return [
+    {
+      label: "daily",
+      exceeded: status.dailyExceeded,
+      limit: status.dailyLimitUsd,
+      spent: status.dailySpentUsd,
+      resetAtIso: status.dailyResetAtIso,
+    },
+    {
+      label: "weekly",
+      exceeded: status.weeklyExceeded,
+      limit: status.weeklyLimitUsd,
+      spent: status.weeklySpentUsd,
+      resetAtIso: status.weeklyResetAtIso,
+    },
+    {
+      label: "5-hour",
+      exceeded: status.fiveHourExceeded === true,
+      limit: status.fiveHourLimitUsd ?? null,
+      spent: status.fiveHourSpentUsd ?? 0,
+      resetAtIso: status.fiveHourResetAtIso ?? null,
+    },
+  ];
+}
+
+function isPricedOverLimit(window: UsageWindowView): boolean {
+  return window.exceeded && window.limit !== null && window.spent >= window.limit;
+}
+
+/** "daily", "daily and weekly", "daily, weekly and 5-hour". */
+function joinWindowLabels(labels: string[]): string {
+  if (labels.length < 2) return labels.join("");
+  return `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+}
+
+function selectReportedWindow(status: ApiKeyUsageLimitStatus): UsageWindowView | null {
+  const windows = usageWindowViews(status);
+  return windows.find(isPricedOverLimit) ?? windows.find((w) => w.exceeded) ?? null;
+}
+
+function buildNextStep(reported: UsageWindowView, others: UsageWindowView[], now: number): string {
+  if (others.length === 0) {
+    return `Resets in ${formatResetIn(reported.resetAtIso, now)}. Choose another allowed model after reset.`;
+  }
+  const blockers = others.length === 1 ? "window also blocks" : "windows also block";
+  return `The ${joinWindowLabels(others.map((w) => w.label))} ${blockers} this key; its ${reported.label} reset alone will not restore access.`;
+}
+
 function buildUsageLimitExceededMessage(
   status: ApiKeyUsageLimitStatus,
   now = Date.now(),
   options: { showUsd?: boolean } = {}
 ): string {
   const showUsd = options.showUsd !== false;
-  if (status.dailyExceeded && status.dailyLimitUsd !== null) {
-    const percent = formatUsagePercent(getUsagePercent(status.dailySpentUsd, status.dailyLimitUsd));
+  const reported = selectReportedWindow(status);
+  if (reported && reported.limit !== null) {
+    const percent = formatUsagePercent(getUsagePercent(reported.spent, reported.limit));
+    const others = usageWindowViews(status).filter((w) => w.exceeded && w.label !== reported.label);
+    const nextStep = buildNextStep(reported, others, now);
     if (!showUsd) {
-      return `This API key reached its daily usage quota (${percent}). Resets in ${formatResetIn(status.dailyResetAtIso, now)}. Choose another allowed model after reset.`;
+      return `This API key reached its ${reported.label} usage quota (${percent}). ${nextStep}`;
     }
-    return `This API key reached its daily USD usage quota (${formatUsd(status.dailySpentUsd)} of ${formatUsd(status.dailyLimitUsd)}, ${percent}). Resets in ${formatResetIn(status.dailyResetAtIso, now)}. Choose another allowed model after reset.`;
-  }
-  if (status.weeklyExceeded && status.weeklyLimitUsd !== null) {
-    const percent = formatUsagePercent(
-      getUsagePercent(status.weeklySpentUsd, status.weeklyLimitUsd)
-    );
-    if (!showUsd) {
-      return `This API key reached its weekly usage quota (${percent}). Resets in ${formatResetIn(status.weeklyResetAtIso, now)}. Choose another allowed model after reset.`;
-    }
-    return `This API key reached its weekly USD usage quota (${formatUsd(status.weeklySpentUsd)} of ${formatUsd(status.weeklyLimitUsd)}, ${percent}). Resets in ${formatResetIn(status.weeklyResetAtIso, now)}. Choose another allowed model after reset.`;
+    return `This API key reached its ${reported.label} USD usage quota (${formatUsd(reported.spent)} of ${formatUsd(reported.limit)}, ${percent}). ${nextStep}`;
   }
   return showUsd
     ? "This API key reached its USD usage quota. Choose another allowed model or wait for quota reset."
@@ -571,7 +813,12 @@ export async function buildApiKeyUsageLimitPolicyRejection(
   metadata: ApiKeyUsageLimitMetadata
 ): Promise<Response | null> {
   const status = await getApiKeyUsageLimitStatus(metadata);
-  if (!status.enabled || (!status.dailyExceeded && !status.weeklyExceeded)) return null;
+  if (
+    !status.enabled ||
+    (!status.dailyExceeded && !status.weeklyExceeded && !status.fiveHourExceeded)
+  ) {
+    return null;
+  }
   return buildApiKeyUsageLimitRejection(request, status, Date.now(), {
     showUsd: false,
   });

@@ -80,15 +80,26 @@ export async function fetchWithTimeout(url, options = {}, timeoutMs = CLOUD_SYNC
   }
 }
 
+export interface SyncToCloudOptions {
+  /** When false, push local state to Cloud without mutating local provider connections. */
+  applyRemoteProviderUpdates?: boolean;
+}
+
 /**
  * Sync data to Cloud (shared utility)
  * @param {string} machineId
  * @param {string|null} createdKey - Key created during enable
+ * @param {SyncToCloudOptions} [options]
  */
-export async function syncToCloud(machineId, createdKey = null) {
+export async function syncToCloud(
+  machineId: string,
+  createdKey: string | null = null,
+  options: SyncToCloudOptions = {}
+) {
   if (!CLOUD_URL) {
     return { error: "NEXT_PUBLIC_CLOUD_URL is not configured" };
   }
+  const applyRemoteProviderUpdates = options.applyRemoteProviderUpdates !== false;
 
   // Keep legacy field names for upstream compatibility, but derive them
   // from a canonical sync bundle with deterministic version hashing.
@@ -134,7 +145,7 @@ export async function syncToCloud(machineId, createdKey = null) {
   }
 
   // Update local db with tokens from Cloud (providers stored by ID)
-  if (result?.data?.providers) {
+  if (applyRemoteProviderUpdates && result?.data?.providers) {
     await updateLocalTokens(result.data.providers);
   }
 

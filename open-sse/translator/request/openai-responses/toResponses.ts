@@ -6,6 +6,16 @@
 import { isOpenAIResponsesStoreEnabled } from "@/lib/providers/requestDefaults";
 import { isInternalReasoningPlaceholder } from "../../../utils/reasoningPlaceholder.ts";
 import { getReadableReasoningValue } from "../../../utils/reasoningFields.ts";
+import { normalizeBaseMimeType, parseBase64DataUri } from "../../helpers/dataUri.ts";
+import { applyGeminiV1betaHintsForNonGemini } from "../../helpers/geminiV1betaHints.ts";
+import {
+  describeMediaFallback,
+  describeUnsupportedBlockFallback,
+  fileUrlFallbackText,
+  formatFileUrlFallback,
+  isDataUri,
+  readFileUrlBlock,
+} from "../../helpers/internalContentMetadata.ts";
 import { generateToolCallId } from "../../helpers/toolCallHelper.ts";
 import {
   JsonRecord,
@@ -55,6 +65,169 @@ function mapChatResponseFormatToResponsesText(body: JsonRecord, result: JsonReco
   result.text = { ...existingText, format };
 }
 
+// Chat `file_url` part (the /v1beta non-image fileData shape) → Responses input part:
+// a fetchable http(s) URL → `input_file.file_url`, a data: URI → `input_file.file_data`.
+// gs:// / Files API URIs have no Responses equivalent and become `input_text` (never a
+// raw `file_url` part, which the Responses API rejects).
+function responsesFileUrlPart(part: JsonRecord): JsonRecord | null {
+  const info = readFileUrlBlock(part);
+  if (!info) return null;
+  if (/^https?:\/\//i.test(info.url)) return { type: "input_file", file_url: info.url };
+  if (isDataUri(info.url)) return { type: "input_file", file_data: info.url };
+  return { type: "input_text", text: formatFileUrlFallback(info.url, info.mime) };
+}
+
+const HTTP_URL_RE = /^https?:\/\//i;
+
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === "string" && value ? value : undefined;
+
+const withDetail = (part: JsonRecord, detail: unknown): JsonRecord =>
+  detail !== undefined ? { ...part, detail } : part;
+
+// AI-SDK `image` (base64 data: URI or http(s) URL) and Claude `image.source` → input_image;
+// anything else (e.g. a non-base64 data: URI) is not an image reference → input_text.
+function responsesImagePart(part: JsonRecord): JsonRecord {
+  if (typeof part.image === "string") {
+    // AI SDK-style image part: { type: "image", image: "data:...;base64,..." } (#1330)
+    if (parseBase64DataUri(part.image) !== null) {
+      return {
+        type: "input_image",
+        image_url: part.image,
+        detail: part.detail !== undefined ? part.detail : "auto",
+      };
+    }
+    const url = part.image.trim();
+    if (HTTP_URL_RE.test(url)) {
+      return withDetail({ type: "input_image", image_url: url }, part.detail);
+    }
+  }
+  const source = toRecord(part.source);
+  const data = nonEmptyString(source.data);
+  const mime = normalizeBaseMimeType(source.media_type);
+  if (source.type === "base64" && data && mime) {
+    return withDetail(
+      { type: "input_image", image_url: `data:${mime};base64,${data}` },
+      part.detail
+    );
+  }
+  const sourceUrl = toString(source.url).trim();
+  if (source.type === "url" && HTTP_URL_RE.test(sourceUrl)) {
+    return withDetail({ type: "input_image", image_url: sourceUrl }, part.detail);
+  }
+  return { type: "input_text", text: describeMediaFallback(part) ?? "[Attached image]" };
+}
+
+// OpenAI `file`, Gemini-style `document` and Responses `input_file` → input_file, mapping
+// the bare `data` / `url` fields too (#2515). `input_file.file_url` only takes http(s): a
+// data: URI moves to `file_data`, and a gs:// / Files API reference with no data / id
+// keeps its reference as input_text.
+function responsesFilePart(part: JsonRecord): JsonRecord {
+  const file =
+    part.type === "input_file"
+      ? part
+      : toRecord(
+          part.type === "document" ? (part.document ?? part.file) : (part.file ?? part.document)
+        );
+  let fileData = nonEmptyString(file.file_data) ?? nonEmptyString(file.data);
+  let fileUrl = nonEmptyString(file.file_url) ?? nonEmptyString(file.url);
+  if (fileUrl && isDataUri(fileUrl)) {
+    fileData = fileData ?? fileUrl;
+    fileUrl = undefined;
+  } else if (fileUrl && !HTTP_URL_RE.test(fileUrl.trim())) {
+    fileUrl = undefined;
+  }
+  const fileId = nonEmptyString(file.file_id);
+  if (!fileData && !fileId && !fileUrl) {
+    const content = file.content ?? file.text;
+    if (typeof content === "string" && content.length > 0) {
+      return { type: "input_text", text: `[${toString(file.name, "attachment")}]\n${content}` };
+    }
+    return { type: "input_text", text: describeMediaFallback(part) ?? "[Attached file]" };
+  }
+  const fileResult: JsonRecord = { type: "input_file" };
+  if (fileData) fileResult.file_data = fileData;
+  if (fileId) fileResult.file_id = fileId;
+  if (fileUrl) fileResult.file_url = fileUrl;
+  if (file.filename !== undefined) fileResult.filename = file.filename;
+  else if (file.name !== undefined) fileResult.filename = file.name;
+  return fileResult;
+}
+
+/**
+ * One Chat content part → a Responses user / tool-output part: only `input_text`,
+ * `input_image` or `input_file`, never internal metadata. Audio (`input_audio`,
+ * `audio_url`) and any other block become readable `input_text` (no base64 dump).
+ */
+export function toResponsesInputPart(contentValue: unknown): JsonRecord {
+  if (typeof contentValue === "string") return { type: "input_text", text: contentValue };
+  const part = toRecord(contentValue);
+  switch (part.type) {
+    case "text":
+    case "input_text":
+      return { type: "input_text", text: toString(part.text) };
+    case "image_url": {
+      const imgUrl = part.image_url;
+      const url = typeof imgUrl === "string" ? imgUrl : toString(toRecord(imgUrl).url);
+      if (!url) return { type: "input_text", text: describeMediaFallback(part) ?? "[Image]" };
+      const detail = typeof imgUrl === "object" ? toRecord(imgUrl).detail : undefined;
+      return withDetail({ type: "input_image", image_url: url }, detail);
+    }
+    case "input_image": {
+      const imageUrl = typeof part.image_url === "string" ? part.image_url : undefined;
+      const fileId = nonEmptyString(part.file_id);
+      if (!imageUrl && !fileId) {
+        return { type: "input_text", text: describeMediaFallback(part) ?? "[Attached image]" };
+      }
+      const imgResult: JsonRecord = { type: "input_image" };
+      if (imageUrl) imgResult.image_url = imageUrl;
+      if (fileId) imgResult.file_id = fileId;
+      return withDetail(imgResult, part.detail);
+    }
+    case "image":
+      return responsesImagePart(part);
+    case "file":
+    case "document":
+    case "input_file":
+      return responsesFilePart(part);
+    case "file_url":
+      return responsesFileUrlPart(part) as JsonRecord;
+    default:
+      return { type: "input_text", text: describeUnsupportedBlockFallback(part) };
+  }
+}
+
+/**
+ * One Chat content part → a Responses assistant part: only `output_text` or `refusal`
+ * (null for thinking, which is emitted as a reasoning item, and for tool_use, which is
+ * carried by tool_calls). Media becomes readable text (never a base64 dump).
+ */
+export function toResponsesAssistantPart(contentValue: unknown): JsonRecord | null {
+  if (typeof contentValue === "string") return { type: "output_text", text: contentValue };
+  const part = toRecord(contentValue);
+  switch (part.type) {
+    case "text":
+    case "output_text":
+    case "input_text":
+      return { type: "output_text", text: toString(part.text) };
+    case "refusal":
+      return { type: "refusal", refusal: toString(part.refusal) };
+    case "thinking":
+    case "redacted_thinking":
+    case "tool_use":
+      return null;
+    case "image_url": {
+      const url = imageUrlToText(part.image_url);
+      if (url && !isDataUri(url)) return { type: "output_text", text: `[Image: ${url}]` };
+      return { type: "output_text", text: describeMediaFallback(part) ?? "[Image]" };
+    }
+    case "file_url":
+      return { type: "output_text", text: fileUrlFallbackText(part) ?? "[Attached file]" };
+    default:
+      return { type: "output_text", text: describeUnsupportedBlockFallback(part) };
+  }
+}
+
 // Flatten a Chat-Completions content block into the single string the Responses
 // API `instructions` field takes. `instructions` is a string, not a part array,
 // so the text parts are joined; anything non-textual has no representation there
@@ -88,7 +261,11 @@ function buildResponsesTextParts(content: unknown): unknown[] {
       const part = toRecord(partValue);
       if (part.type === "text" || typeof part.text === "string") {
         parts.push({ type: "input_text", text: toString(part.text) });
+        continue;
       }
+      // Media in a system / developer turn keeps a readable reference (never base64).
+      const mediaText = describeMediaFallback(part);
+      if (mediaText !== null) parts.push({ type: "input_text", text: mediaText });
     }
     return parts.length > 0 ? parts : [{ type: "input_text", text: "" }];
   }
@@ -103,7 +280,9 @@ export function openaiToOpenAIResponsesRequest(
 ): unknown {
   void stream;
 
-  const root = toRecord(body);
+  // Native /v1beta hints: expose only the allowed tools and carry a non-portable response
+  // format as system guidance (shallow copy).
+  const root = toRecord(applyGeminiV1betaHintsForNonGemini(body));
   const credentialRecord = toRecord(credentials);
   const storeEnabled = isOpenAIResponsesStoreEnabled(credentialRecord.providerSpecificData);
   const result: JsonRecord = {
@@ -156,55 +335,7 @@ export function openaiToOpenAIResponsesRequest(
         typeof msg.content === "string"
           ? [{ type: "input_text", text: msg.content }]
           : Array.isArray(msg.content)
-            ? msg.content.map((contentValue) => {
-                const contentItem = toRecord(contentValue);
-                if (contentItem.type === "text") {
-                  return { type: "input_text", text: toString(contentItem.text) };
-                }
-                if (contentItem.type === "image_url") {
-                  const imgUrl = contentItem.image_url as
-                    string | { url?: string; detail?: string };
-                  const imgResult: JsonRecord = {
-                    type: "input_image",
-                    image_url: typeof imgUrl === "string" ? imgUrl : imgUrl?.url || "",
-                  };
-                  if (typeof imgUrl === "object" && imgUrl?.detail !== undefined) {
-                    imgResult.detail = imgUrl.detail;
-                  }
-                  return imgResult;
-                }
-                if (
-                  contentItem.type === "image" &&
-                  typeof contentItem.image === "string" &&
-                  /^data:([^;]+);base64,(.+)$/.test(contentItem.image)
-                ) {
-                  // AI SDK-style image part: { type: "image", image: "data:...;base64,..." } (#1330)
-                  const imgResult: JsonRecord = {
-                    type: "input_image",
-                    image_url: contentItem.image,
-                    detail: contentItem.detail !== undefined ? contentItem.detail : "auto",
-                  };
-                  return imgResult;
-                }
-                if (contentItem.type === "file" || contentItem.type === "document") {
-                  // Accept both the OpenAI `file` shape and the Gemini-style `document` shape,
-                  // and map the bare `data`/`url` fields too, so a PDF reaches Codex/Responses
-                  // regardless of which content-part name the client used (#2515).
-                  const file = toRecord(
-                    contentItem.type === "document" ? contentItem.document : contentItem.file
-                  );
-                  const fileResult: JsonRecord = { type: "input_file" };
-                  if (file.file_data !== undefined) fileResult.file_data = file.file_data;
-                  else if (file.data !== undefined) fileResult.file_data = file.data;
-                  if (file.file_id !== undefined) fileResult.file_id = file.file_id;
-                  if (file.file_url !== undefined) fileResult.file_url = file.file_url;
-                  else if (file.url !== undefined) fileResult.file_url = file.url;
-                  if (file.filename !== undefined) fileResult.filename = file.filename;
-                  else if (file.name !== undefined) fileResult.filename = file.name;
-                  return fileResult;
-                }
-                return contentValue;
-              })
+            ? msg.content.map(toResponsesInputPart)
             : [{ type: "input_text", text: "" }];
 
       input.push({
@@ -243,18 +374,9 @@ export function openaiToOpenAIResponsesRequest(
         outputContent.push({ type: "output_text", text: msg.content });
       } else if (Array.isArray(msg.content)) {
         for (const contentValue of msg.content) {
-          const contentItem = toRecord(contentValue);
-          if (contentItem.type === "text") {
-            outputContent.push({ type: "output_text", text: toString(contentItem.text) });
-          } else if (contentItem.type === "image_url") {
-            const url = imageUrlToText(contentItem.image_url);
-            outputContent.push({ type: "output_text", text: url ? `[Image: ${url}]` : "[Image]" });
-          } else if (contentItem.type === "thinking" || contentItem.type === "redacted_thinking") {
-            // Reasoning already moved above
-            continue;
-          } else {
-            outputContent.push(contentValue);
-          }
+          // Reasoning already moved above (thinking parts map to null).
+          const outputPart = toResponsesAssistantPart(contentValue);
+          if (outputPart) outputContent.push(outputPart);
         }
       }
 
@@ -313,12 +435,7 @@ export function openaiToOpenAIResponsesRequest(
           typeof msg.content === "string"
             ? msg.content
             : Array.isArray(msg.content)
-              ? msg.content.map((c) => {
-                  const part = toRecord(c);
-                  if (part.type === "text")
-                    return { type: "input_text", text: toString(part.text) };
-                  return c;
-                })
+              ? msg.content.map(toResponsesInputPart)
               : String(msg.content ?? ""),
         status: "completed",
       });

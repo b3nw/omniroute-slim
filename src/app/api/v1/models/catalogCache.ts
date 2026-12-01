@@ -16,7 +16,10 @@ import { createHmac } from "node:crypto";
 
 import { after } from "next/server";
 
-import { registerMemoryPressureEvictor } from "@omniroute/open-sse/utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "@omniroute/open-sse/utils/heapPressure.ts";
 import { getModelCatalogCacheVersion } from "@/lib/db/readCache";
 import { extractApiKey } from "@/sse/services/auth";
 
@@ -243,6 +246,10 @@ registerMemoryPressureEvictor("models.catalogCache", () => {
   catalogCache.clear();
   stopCatalogCacheSweep();
 });
+registerMemoryStoreInspector("models.catalogCache", () => ({
+  entries: catalogCache.size,
+  cap: MAX_CATALOG_CACHE_ENTRIES,
+}));
 
 function buildCatalogCacheKey(request: Request, catalogSettings?: CatalogCacheOptions): string {
   const url = new URL(request.url);
@@ -311,7 +318,7 @@ function storePayload(
     status: payload.status,
     expiresAt: Date.now() + payload.cacheTTL,
   };
-  if (buildGeneration === getModelCatalogCacheVersion()) {
+  if (payload.status === 200 && buildGeneration === getModelCatalogCacheVersion()) {
     setCatalogCacheEntry(cacheKey, entry);
   }
   return entry;

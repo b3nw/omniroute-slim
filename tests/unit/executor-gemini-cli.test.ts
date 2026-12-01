@@ -714,7 +714,8 @@ test("Tier 3: handleReasoningParameters default behavior for Gemini 2.5 and Gemi
 });
 
 test("Tier 3: handleReasoningParameters OpenAI reasoning_effort mapping", () => {
-  // Effort: none/disable -> budget 0 / minimal
+  // Effort: none/disable -> budget 0 / lowest accepted level (MINIMAL on gemini-3-flash,
+  // "low" on Flash generations that reject THINKING_LEVEL_MINIMAL)
   const gem25Disabled = handleReasoningParameters({ reasoning_effort: "none" }, "gemini-2.5-pro");
   assert.deepEqual(gem25Disabled, {
     thinkingBudget: 0,
@@ -724,6 +725,10 @@ test("Tier 3: handleReasoningParameters OpenAI reasoning_effort mapping", () => 
   const gem3Disabled = handleReasoningParameters({ reasoning_effort: "disable" }, "gemini-3-flash");
   assert.deepEqual(gem3Disabled, {
     thinkingLevel: "minimal",
+    include_thoughts: true,
+  });
+  assert.deepEqual(handleReasoningParameters({ reasoning_effort: "disable" }, "gemini-3.8-flash"), {
+    thinkingLevel: "low",
     include_thoughts: true,
   });
 
@@ -926,7 +931,8 @@ test("Tier 2: GeminiCliExecutor.execute scrubs extra headers, supports customUse
       accessToken: "ya29.test",
       providerSpecificData: {
         projectId: "my-proj",
-        customUserAgent: "GeminiCLI/0.67.0-custom/gemini-3-flash (linux; x64; terminal) google-api-nodejs-client/10.9.0",
+        customUserAgent:
+          "GeminiCLI/0.67.0-custom/gemini-3-flash (linux; x64; terminal) google-api-nodejs-client/10.9.0",
       },
     },
     upstreamExtraHeaders: {
@@ -967,12 +973,7 @@ test("Tier 2: GeminiCliExecutor.execute scrubs extra headers, supports customUse
   // Verify body key ordering and _omniroute* strip
   const parsedBody = JSON.parse(capturedBodyRaw);
   assert.equal(parsedBody._omnirouteInternalMarker, undefined);
-  assert.deepEqual(Object.keys(parsedBody), [
-    "model",
-    "project",
-    "user_prompt_id",
-    "request",
-  ]);
+  assert.deepEqual(Object.keys(parsedBody), ["model", "project", "user_prompt_id", "request"]);
   assert.deepEqual(Object.keys(parsedBody.request), [
     "contents",
     "systemInstruction",

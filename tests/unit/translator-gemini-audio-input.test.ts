@@ -6,12 +6,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-const { convertOpenAIContentToParts } = await import(
-  "../../open-sse/translator/helpers/geminiHelper.ts"
-);
-const { VALID_OPENAI_CONTENT_TYPES, filterToOpenAIFormat } = await import(
-  "../../open-sse/translator/helpers/openaiHelper.ts"
-);
+const { convertOpenAIContentToParts } =
+  await import("../../open-sse/translator/helpers/geminiHelper.ts");
+const { VALID_OPENAI_CONTENT_TYPES, filterToOpenAIFormat } =
+  await import("../../open-sse/translator/helpers/openaiHelper.ts");
 
 type Part = { inlineData?: { mimeType: string; data: string } };
 
@@ -58,11 +56,12 @@ test("convertOpenAIContentToParts handles audio_url data URI (#913)", () => {
   assert.equal(inline!.inlineData!.data, "UklGRiQ");
 });
 
-test("input_audio and audio_url are preserved by filterToOpenAIFormat (#913)", () => {
-  // For OpenAI-target routes (passthrough), audio parts must not be stripped
-  // out by the content-type allowlist.
+test("user audio survives filterToOpenAIFormat as valid OpenAI input_audio (#913)", () => {
+  // For OpenAI-target routes (passthrough), audio parts must not be stripped out by the
+  // content-type allowlist. OpenAI Chat Completions has no `audio_url` content type, so a
+  // base64 WAV `audio_url` data URI is normalized to `input_audio` instead of leaking.
   assert.ok(VALID_OPENAI_CONTENT_TYPES.includes("input_audio"));
-  assert.ok(VALID_OPENAI_CONTENT_TYPES.includes("audio_url"));
+  assert.equal(VALID_OPENAI_CONTENT_TYPES.includes("audio_url"), false);
 
   const body = {
     messages: [
@@ -77,8 +76,9 @@ test("input_audio and audio_url are preserved by filterToOpenAIFormat (#913)", (
     ],
   };
   const filtered = filterToOpenAIFormat(body);
-  const content = filtered.messages[0].content as Array<Record<string, unknown>>;
-  const types = content.map((c) => c.type);
-  assert.ok(types.includes("input_audio"), "input_audio survives passthrough filter");
-  assert.ok(types.includes("audio_url"), "audio_url survives passthrough filter");
+  assert.deepEqual(filtered.messages[0].content, [
+    { type: "text", text: "What is this?" },
+    { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } },
+    { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } },
+  ]);
 });

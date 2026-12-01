@@ -17,6 +17,7 @@ import {
   isGithubTemperatureUnsupportedModel,
   stripUnsupportedParams,
 } from "../translator/paramSupport.ts";
+import { parseTokenExpiryMs } from "@/lib/tokenHealthCheckExpiry";
 
 /** Correlation-id fallback for runtimes without crypto.randomUUID — still CSPRNG-backed. */
 function randomIdFallback(): string {
@@ -55,11 +56,11 @@ export class GithubExecutor extends BaseExecutor {
   }
 
   getCopilotTokenExpiresAt(credentials: Record<string, any> | null | undefined) {
-    return (
-      credentials?.copilotTokenExpiresAt ||
-      credentials?.providerSpecificData?.copilotTokenExpiresAt ||
-      null
-    );
+    const top = credentials?.copilotTokenExpiresAt;
+    if (top !== undefined && top !== null && top !== "") return top;
+    const nested = credentials?.providerSpecificData?.copilotTokenExpiresAt;
+    if (nested !== undefined && nested !== null && nested !== "") return nested;
+    return null;
   }
 
   // GitHub Copilot's /responses endpoint only serves OpenAI (gpt/codex) models.
@@ -518,14 +519,9 @@ export class GithubExecutor extends BaseExecutor {
     if (!this.getCopilotToken(credentials)) return true;
 
     const copilotTokenExpiresAt = this.getCopilotTokenExpiresAt(credentials);
-    if (copilotTokenExpiresAt) {
-      // Handle both Unix timestamp (seconds) and ISO string
-      let expiresAtMs = copilotTokenExpiresAt;
-      if (typeof expiresAtMs === "number" && expiresAtMs < 1e12) {
-        expiresAtMs = expiresAtMs * 1000; // Convert seconds to ms
-      } else if (typeof expiresAtMs === "string") {
-        expiresAtMs = new Date(expiresAtMs).getTime();
-      }
+    if (copilotTokenExpiresAt !== null) {
+      // Unix seconds, Unix ms, numeric TEXT or ISO-8601; an unparseable value (0) refreshes.
+      const expiresAtMs = parseTokenExpiryMs(copilotTokenExpiresAt);
       if (expiresAtMs - Date.now() < 5 * 60 * 1000) return true;
     }
     return super.needsRefresh(credentials);

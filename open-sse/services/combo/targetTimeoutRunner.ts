@@ -11,12 +11,13 @@
  */
 import { buildErrorBody, errorResponse, sanitizeErrorMessage } from "../../utils/error.ts";
 import {
-  COMBO_HEDGE_CANCELLED_REASON,
   COMBO_PER_MODEL_TIMEOUT_REASON,
   getComboTargetSelectedConnection,
   registerComboTargetTimeoutDisarm,
+  resolveParentAbortReason,
   trackComboTargetSelectedConnection,
 } from "./comboAbortReasons.ts";
+import { recordConnectionTimeoutStrike } from "./connectionTimeoutHealth.ts";
 import type { HandleSingleModel, SingleModelTarget, ComboLogger } from "./types.ts";
 
 /** Stable internal classification for OmniRoute's own combo per-target timer. */
@@ -92,11 +93,65 @@ function ensureDiagnosticListener(): void {
   });
 }
 
+function normalizeFiniteBudget(resolved: number | undefined, fallback: number): number {
+  return typeof resolved === "number" && Number.isFinite(resolved) ? resolved : fallback;
+}
+
+function resolveTargetTimeoutBudgets(params: {
+  body: Record<string, unknown>;
+  startupMs: number;
+  nonStreamingMs: number;
+}): { startupMs: number; nonStreamingCompletionMs: number; initialMs: number } {
+  const { body, startupMs, nonStreamingMs } = params;
+  const isNonStreaming = body?.stream !== true;
+  const nonStreamingCompletionMs = isNonStreaming && nonStreamingMs > 0 ? nonStreamingMs : 0;
+
+  if (startupMs <= 0 && nonStreamingCompletionMs <= 0) {
+    return { startupMs, nonStreamingCompletionMs: 0, initialMs: 0 };
+  }
+  if (startupMs <= 0) {
+    return { startupMs, nonStreamingCompletionMs, initialMs: nonStreamingCompletionMs };
+  }
+  const initialMs =
+    nonStreamingCompletionMs > 0 ? Math.min(startupMs, nonStreamingCompletionMs) : startupMs;
+  return { startupMs, nonStreamingCompletionMs, initialMs };
+}
+
+function buildComboTargetTimeoutResponse(
+  modelStr: string,
+  timeoutSignal: AbortSignal,
+  phase: "startup" | "non-streaming"
+): Response {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const selectedConnectionId = getComboTargetSelectedConnection(timeoutSignal);
+  if (selectedConnectionId) {
+    headers["X-OmniRoute-Selected-Connection-Id"] = selectedConnectionId;
+    // chat.ts only sees this abort as a 499 (no strike there), so the combo timer owns
+    // the strike for a connection that stalled before its first byte; chat.ts clears it
+    // on the next success. A completion timeout after the response started is a slow
+    // generation, not a stalled connection, so it never strikes.
+    if (phase === "startup") recordConnectionTimeoutStrike(selectedConnectionId);
+  }
+  return new Response(
+    JSON.stringify(
+      buildErrorBody(504, sanitizeErrorMessage(`Model ${modelStr} timed out`), undefined, {
+        type: COMBO_TARGET_TIMEOUT_CODE,
+        code: COMBO_TARGET_TIMEOUT_CODE,
+      })
+    ),
+    { status: 504, headers }
+  );
+}
+
 export function buildTargetTimeoutRunner(deps: {
   handleSingleModel: HandleSingleModel;
   comboTargetTimeoutMs: number;
+  comboNonStreamingTargetTimeoutMs?: number;
   log: ComboLogger;
   resolveTargetTimeoutMs?: (
+    target?: SingleModelTarget
+  ) => Promise<number | undefined> | number | undefined;
+  resolveNonStreamingTargetTimeoutMs?: (
     target?: SingleModelTarget
   ) => Promise<number | undefined> | number | undefined;
 }): (
@@ -104,7 +159,14 @@ export function buildTargetTimeoutRunner(deps: {
   modelStr: string,
   target?: SingleModelTarget
 ) => Promise<Response> {
-  const { handleSingleModel, comboTargetTimeoutMs, log, resolveTargetTimeoutMs } = deps;
+  const {
+    handleSingleModel,
+    comboTargetTimeoutMs,
+    comboNonStreamingTargetTimeoutMs = 0,
+    log,
+    resolveTargetTimeoutMs,
+    resolveNonStreamingTargetTimeoutMs,
+  } = deps;
   ensureDiagnosticListener();
   return async (
     b: Record<string, unknown>,
@@ -112,11 +174,21 @@ export function buildTargetTimeoutRunner(deps: {
     target?: SingleModelTarget
   ): Promise<Response> => {
     const resolvedTimeoutMs = await resolveTargetTimeoutMs?.(target);
-    const effectiveTimeoutMs =
-      typeof resolvedTimeoutMs === "number" && Number.isFinite(resolvedTimeoutMs)
-        ? resolvedTimeoutMs
-        : comboTargetTimeoutMs;
-    if (effectiveTimeoutMs <= 0) {
+    const effectiveTimeoutMs = normalizeFiniteBudget(resolvedTimeoutMs, comboTargetTimeoutMs);
+    const isNonStreaming = b?.stream !== true;
+    const resolvedNonStreamingMs = isNonStreaming
+      ? await resolveNonStreamingTargetTimeoutMs?.(target)
+      : undefined;
+    const effectiveNonStreamingMs = isNonStreaming
+      ? normalizeFiniteBudget(resolvedNonStreamingMs, comboNonStreamingTargetTimeoutMs)
+      : 0;
+    const budgets = resolveTargetTimeoutBudgets({
+      body: b,
+      startupMs: effectiveTimeoutMs,
+      nonStreamingMs: effectiveNonStreamingMs,
+    });
+
+    if (budgets.initialMs <= 0) {
       // G3 (silent-stop fix): a disabled per-model timeout means a hung upstream
       // stalls the target until the combo loop safety timer (COMBO_LOOP_SAFETY_TIMEOUT_MS)
       // force-terminates — surface that dependency instead of silently running bare.
@@ -131,21 +203,26 @@ export function buildTargetTimeoutRunner(deps: {
 
     const timeoutController = new AbortController();
     trackComboTargetSelectedConnection(timeoutController.signal);
+    const targetStartMs = Date.now();
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
+    let startupDisarmed = false;
     const timeoutPromise = new Promise<Response>((resolve) => {
-      timeoutId = setTimeout(() => {
+      const triggerTimeout = (budgetMs: number, phase: "startup" | "non-streaming") => {
+        if (timedOut) return;
         timedOut = true;
+        timeoutId = undefined;
         const abortErr = new Error(COMBO_PER_MODEL_TIMEOUT_REASON);
         recordTimeoutContext({
           modelStr,
-          timeoutMs: effectiveTimeoutMs,
+          timeoutMs: budgetMs,
           abortError: abortErr,
           timestamp: Date.now(),
         });
+        const phaseLabel = phase === "non-streaming" ? " non-streaming" : "";
         log.warn(
           "COMBO",
-          `Model ${modelStr} exceeded ${effectiveTimeoutMs}ms timeout — falling back`
+          `Model ${modelStr} exceeded ${budgetMs}ms${phaseLabel} timeout — falling back`
         );
         timeoutController.abort(abortErr);
         // HTTP 504 (not proprietary 524): this is OmniRoute's own per-target timer.
@@ -155,32 +232,55 @@ export function buildTargetTimeoutRunner(deps: {
         // Attribute the timeout to the connection actually dispatched (recorded by the
         // chat path on a signal derived from ours), not the target's resolved one — a
         // session-affinity pin swap can make those differ (#5903).
-        const headers: Record<string, string> = { "Content-Type": "application/json" };
-        const selectedConnectionId = getComboTargetSelectedConnection(timeoutController.signal);
-        if (selectedConnectionId) {
-          headers["X-OmniRoute-Selected-Connection-Id"] = selectedConnectionId;
-        }
+        // Strike only when no response had started yet: the initial timer can carry the
+        // non-streaming budget (when it is the shorter one) but still fires pre-first-byte.
         resolve(
-          new Response(
-            JSON.stringify(
-              buildErrorBody(504, sanitizeErrorMessage(`Model ${modelStr} timed out`), undefined, {
-                type: COMBO_TARGET_TIMEOUT_CODE,
-                code: COMBO_TARGET_TIMEOUT_CODE,
-              })
-            ),
-            { status: 504, headers }
+          buildComboTargetTimeoutResponse(
+            modelStr,
+            timeoutController.signal,
+            startupDisarmed ? "non-streaming" : "startup"
           )
         );
-      }, effectiveTimeoutMs);
-    });
-    // Once the upstream response has started (disarmComboTargetTimeout on a signal
-    // derived from timeoutController.signal), this is a startup timeout no longer:
-    // a stream:false target buffering a long generation must not be killed here.
-    registerComboTargetTimeoutDisarm(timeoutController.signal, () => {
-      if (!timedOut && timeoutId !== undefined) {
-        clearTimeout(timeoutId);
-        timeoutId = undefined;
-      }
+      };
+
+      const initialPhase =
+        budgets.startupMs <= 0 ||
+        (budgets.nonStreamingCompletionMs > 0 &&
+          budgets.nonStreamingCompletionMs <= budgets.startupMs)
+          ? "non-streaming"
+          : "startup";
+      timeoutId = setTimeout(
+        () => triggerTimeout(budgets.initialMs, initialPhase),
+        budgets.initialMs
+      );
+
+      // Once the upstream response has started (disarmComboTargetTimeout on a signal
+      // derived from timeoutController.signal), clear the startup timer. Streaming
+      // requests (or combos with nonStreamingTargetTimeoutMs=0) finish disarming here;
+      // non-streaming requests with a completion budget re-arm for the remaining
+      // wall-clock completion window so slow forced-SSE streams still fail over on time.
+      registerComboTargetTimeoutDisarm(timeoutController.signal, () => {
+        if (timedOut || startupDisarmed) return;
+        startupDisarmed = true;
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        if (budgets.nonStreamingCompletionMs <= 0) return;
+
+        const remainingMs = Math.max(
+          0,
+          budgets.nonStreamingCompletionMs - (Date.now() - targetStartMs)
+        );
+        if (remainingMs <= 0) {
+          triggerTimeout(budgets.nonStreamingCompletionMs, "non-streaming");
+          return;
+        }
+        timeoutId = setTimeout(
+          () => triggerTimeout(budgets.nonStreamingCompletionMs, "non-streaming"),
+          remainingMs
+        );
+      });
     });
     const targetWithSignal = {
       ...(target ?? {}),
@@ -189,11 +289,13 @@ export function buildTargetTimeoutRunner(deps: {
     const parentHedgeSignal = target?.modelAbortSignal ?? null;
     let onParentHedgeAbort: (() => void) | null = null;
     if (parentHedgeSignal) {
+      // A combo global-timeout abort keeps its reason (not "hedge-cancelled") so
+      // downstream classification sees OmniRoute's own deadline, not a hedge loss.
       if (parentHedgeSignal.aborted) {
-        timeoutController.abort(new Error(COMBO_HEDGE_CANCELLED_REASON));
+        timeoutController.abort(resolveParentAbortReason(parentHedgeSignal));
       } else {
         onParentHedgeAbort = () => {
-          timeoutController.abort(new Error(COMBO_HEDGE_CANCELLED_REASON));
+          timeoutController.abort(resolveParentAbortReason(parentHedgeSignal));
         };
         parentHedgeSignal.addEventListener("abort", onParentHedgeAbort, { once: true });
       }
@@ -207,15 +309,22 @@ export function buildTargetTimeoutRunner(deps: {
       // this, such a throw would surface as an unhandledRejection tagged
       // "combo-per-model-timeout" in production logs.
       return await Promise.race([
-        handleSingleModel(b, modelStr, targetWithSignal).catch((err) => {
-          if (timedOut) {
-            // Inner call rejected because we aborted it. The synthetic 504 from
-            // timeoutPromise already wins the race; return an empty response so
-            // the loser branch resolves cleanly without leaking err.message.
-            return new Response(null, { status: 599 });
-          }
-          return errorResponse(502, err?.message ?? "Upstream model error");
-        }),
+        handleSingleModel(b, modelStr, targetWithSignal)
+          .then((res) => {
+            // #51: the timeout already won, so nobody reads this late Response. Cancel its
+            // body now — otherwise the undici socket + SSE pipeline stay alive until EOF.
+            if (timedOut) void res?.body?.cancel().catch(() => {});
+            return res;
+          })
+          .catch((err) => {
+            if (timedOut) {
+              // Inner call rejected because we aborted it. The synthetic 504 from
+              // timeoutPromise already wins the race; return an empty response so
+              // the loser branch resolves cleanly without leaking err.message.
+              return new Response(null, { status: 599 });
+            }
+            return errorResponse(502, err?.message ?? "Upstream model error");
+          }),
         timeoutPromise,
       ]).catch((raceErr) => {
         // Defensive: should never fire — both race branches always resolve.

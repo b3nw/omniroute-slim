@@ -23,7 +23,7 @@ import {
  * routes xhigh to OpenAI-shape providers that don't accept the value:
  *
  *   xiaomi-mimo : low|medium|high only — 400 literal_error on xhigh
- *   mistral     : devstral models reject reasoning_effort entirely
+ *   mistral     : devstral models reject reasoning_effort entirely (also mistral-vibe)
  *   github      : claude/haiku/oswe models reject reasoning_effort entirely
  *
  * Each rejection burns a combo fallback attempt before reaching a working
@@ -293,7 +293,8 @@ export function sanitizeReasoningEffortForProvider(
   const githubOptIn =
     provider === "github" && GITHUB_REASONING_EFFORT_OPT_IN_PATTERN.test(modelStr);
   const rejecting =
-    (provider === "mistral" && MISTRAL_NO_REASONING_EFFORT_PATTERN.test(modelStr)) ||
+    ((provider === "mistral" || provider === "mistral-vibe") &&
+      MISTRAL_NO_REASONING_EFFORT_PATTERN.test(modelStr)) ||
     (provider === "github" && !githubOptIn && GITHUB_NO_REASONING_EFFORT_PATTERN.test(modelStr));
   if (rejecting) {
     log?.info?.(

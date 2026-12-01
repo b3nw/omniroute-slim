@@ -1,15 +1,35 @@
 #!/usr/bin/env sh
-# .husky/pre-push — intentionally light.
-# any-budget + tracked-artifacts already run on pre-commit; re-running them on
-# every push only doubles local wall time for the same existence reason (CI still
-# enforces both). Keep this hook as a PATH/npm sanity check + reminder.
-# Intentionally excludes test:unit / typecheck (slow; covered by CI).
+# .husky/pre-push — delegates to the maintainer's local pre-push gate.
+#
+# The gate is not tracked: it lives next to the repository, at
+# <repo-root>/../local-ops/scripts/github-pre-push-gate.sh, resolved from the
+# git common dir so the same path is found from the primary checkout and from
+# every linked worktree. Maintainer pushes fail closed without it; external
+# contributors (who do not have it) pass through. CI still owns lint/tests.
 
-if ! command -v npm >/dev/null 2>&1; then
-  echo "⚠️  npm not found in PATH — skipping pre-push hooks"
-  echo "   Run 'npm run check:any-budget:t11 && npm run check:tracked-artifacts' manually before pushing."
-  exit 0
+COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+REPO_ROOT="$(dirname "$COMMON_DIR")"
+LOCAL_GATE="$(dirname "$REPO_ROOT")/local-ops/scripts/github-pre-push-gate.sh"
+
+if [ -n "$COMMON_DIR" ] && [ -f "$LOCAL_GATE" ]; then
+  exec bash "$LOCAL_GATE" "$@"
 fi
 
-# No-op success: real local gates live in pre-commit; CI owns the rest.
+GIT_USER="$(git config user.name 2>/dev/null || true)"
+GIT_EMAIL="$(git config user.email 2>/dev/null || true)"
+
+require_gate=0
+[ "$GIT_USER" = "b3nw" ] && require_gate=1
+case "$GIT_EMAIL" in *b3nw*) require_gate=1 ;; esac
+[ -n "${OMNIROUTE_REQUIRE_PREPUSH_GATE:-}" ] && require_gate=1
+
+# Always drain the ref list git writes on stdin so it never sees EPIPE.
+cat >/dev/null 2>&1 || true
+
+if [ "$require_gate" -eq 1 ]; then
+  echo "pre-push: local pre-push gate script is missing: $LOCAL_GATE" >&2
+  echo "pre-push: refusing to push without it (fail closed)." >&2
+  exit 1
+fi
+
 exit 0

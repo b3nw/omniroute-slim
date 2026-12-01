@@ -93,7 +93,12 @@ test("Gemini 2.5 Flash 20 RPD hit: 429 classifies as QUOTA_EXHAUSTED", () => {
     "gemini-2.5-flash",
     "gemini",
     null,
-    PROFILE
+    PROFILE,
+    null,
+    null,
+    null,
+    undefined,
+    { tier: "free" }
   );
 
   assert.equal(result.shouldFallback, true);
@@ -137,7 +142,12 @@ test("Gemini 2.5 Flash both RPM and RPD hit: RPD check runs first → QUOTA_EXHA
     "gemini-2.5-flash",
     "gemini",
     null,
-    PROFILE
+    PROFILE,
+    null,
+    null,
+    null,
+    undefined,
+    { tier: "free" }
   );
 
   // RPD check is first in the if-chain, so it takes priority
@@ -230,7 +240,12 @@ test("RPD exhaustion overrides RPM classification (RPD checked first)", () => {
     "gemini-2.5-flash",
     "gemini",
     null,
-    PROFILE
+    PROFILE,
+    null,
+    null,
+    null,
+    undefined,
+    { tier: "free" }
   );
 
   // RPD check runs first in the if-chain
@@ -294,7 +309,12 @@ test("Gemini 2.5 Flash TPM and RPD both hit: RPD takes priority → QUOTA_EXHAUS
     "gemini-2.5-flash",
     "gemini",
     null,
-    PROFILE
+    PROFILE,
+    null,
+    null,
+    null,
+    undefined,
+    { tier: "free" }
   );
 
   // RPD check runs first → QUOTA_EXHAUSTED

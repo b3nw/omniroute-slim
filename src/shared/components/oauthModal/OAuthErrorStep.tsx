@@ -11,6 +11,8 @@ type OAuthErrorStepProps = {
   /** When true, Try Again returns to the GitLab Duo setup recipe (#8688). */
   returnToGitlabDuoSetup: boolean;
   onReturnToGitlabDuoSetup: () => void;
+  /** When set, Try Again returns to the extension config step so credentials can be corrected. */
+  onReturnToConfig?: () => void;
   onTryAgain: () => void;
   onClose: () => void;
 };
@@ -23,6 +25,7 @@ export default function OAuthErrorStep({
   cancelLabel,
   returnToGitlabDuoSetup,
   onReturnToGitlabDuoSetup,
+  onReturnToConfig,
   onTryAgain,
   onClose,
 }: OAuthErrorStepProps) {
@@ -42,6 +45,11 @@ export default function OAuthErrorStep({
             // instead of immediately re-hitting authorize → same red error.
             if (returnToGitlabDuoSetup) {
               onReturnToGitlabDuoSetup();
+              return;
+            }
+            // Retrying with the same mistyped client credentials would fail again.
+            if (onReturnToConfig) {
+              onReturnToConfig();
               return;
             }
             onTryAgain();

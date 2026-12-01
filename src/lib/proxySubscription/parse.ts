@@ -45,6 +45,9 @@ const NEEDS_CORE_PROTOCOLS: ReadonlySet<RawProxyProtocol> = new Set<RawProxyProt
   "snell",
 ]);
 
+export type NodeSource =
+  { kind: "object"; value: Record<string, unknown> } | { kind: "uri"; value: string };
+
 export interface SubscriptionNode {
   name: string;
   type: DirectProxyType;
@@ -53,6 +56,8 @@ export interface SubscriptionNode {
   username?: string;
   password?: string;
   rawProtocol: RawProxyProtocol;
+  /** Original node definition as supplied: memory-only, never persisted. */
+  source?: NodeSource;
 }
 
 export interface NeedsCoreNode {
@@ -61,6 +66,8 @@ export interface NeedsCoreNode {
   host?: string;
   port?: number;
   detail: string;
+  /** Original node definition as supplied: memory-only, never persisted. */
+  source?: NodeSource;
 }
 
 export interface ParsedSubscription {
@@ -124,6 +131,7 @@ function nodeFromClashObject(obj: Record<string, unknown>): SubscriptionNode | N
       username: typeof obj.username === "string" && obj.username ? obj.username : undefined,
       password: typeof obj.password === "string" && obj.password ? obj.password : undefined,
       rawProtocol: type as RawProxyProtocol,
+      source: { kind: "object", value: obj },
     };
   }
   if (NEEDS_CORE_PROTOCOLS.has(type)) {
@@ -133,6 +141,7 @@ function nodeFromClashObject(obj: Record<string, unknown>): SubscriptionNode | N
       host,
       port,
       detail: `${type}://${host}:${port}`,
+      source: { kind: "object", value: obj },
     };
   }
   return null;
@@ -173,12 +182,14 @@ function nodeFromUri(uri: string): SubscriptionNode | NeedsCoreNode | null {
       host,
       port,
       detail,
+      source: { kind: "uri", value: uri },
     };
   }
 
   const name = decodeURIComponent(parsed.hash.replace(/^#/, "")) || parsed.hostname;
   const host = parsed.hostname;
-  const port = Number(parsed.port);
+  const defaultPort = scheme === "http" ? 80 : scheme === "https" ? 443 : 0;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
   if (!host || !port) return null;
 
   if (DIRECT_TYPES.has(scheme)) {
@@ -190,6 +201,7 @@ function nodeFromUri(uri: string): SubscriptionNode | NeedsCoreNode | null {
       username: parsed.username ? decodeURIComponent(parsed.username) : undefined,
       password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
       rawProtocol: scheme as RawProxyProtocol,
+      source: { kind: "uri", value: uri },
     };
   }
 
@@ -203,6 +215,7 @@ function nodeFromUri(uri: string): SubscriptionNode | NeedsCoreNode | null {
       host,
       port,
       detail: `ss://${host}:${port}`,
+      source: { kind: "uri", value: uri },
     };
   }
 
@@ -213,6 +226,7 @@ function nodeFromUri(uri: string): SubscriptionNode | NeedsCoreNode | null {
       host,
       port,
       detail: `${scheme}://${host}:${port}`,
+      source: { kind: "uri", value: uri },
     };
   }
 

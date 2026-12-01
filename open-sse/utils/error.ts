@@ -527,7 +527,11 @@ export async function parseUpstreamError(response: Response, provider: string | 
       const { error: clinepassEnvError } = unwrapClinepassEnvelope(json, provider);
       message = clinepassEnvError
         ? clinepassEnvError.message
-        : json.error?.message || json.message || json.response?.error?.message || json.error || text;
+        : json.error?.message ||
+          json.message ||
+          json.response?.error?.message ||
+          json.error ||
+          text;
       // Nested Responses failures carry the error under `response.error` (#17049).
       errorCode = json.error?.code || json.code || json.response?.error?.code;
       errorType = json.error?.type || json.type || json.response?.error?.type;
@@ -658,6 +662,7 @@ export function createErrorResult(
      * for internal callers that inspect the returned object.
      */
     rawMessage: string;
+    upstreamDetails?: unknown;
     errorType?: string;
     errorCode?: string;
     response: Response;
@@ -667,6 +672,7 @@ export function createErrorResult(
     status: statusCode,
     error: body.error.message,
     rawMessage: message,
+    ...(upstreamDetails !== undefined ? { upstreamDetails } : {}),
     errorType,
     errorCode,
     response: new Response(JSON.stringify(body), {

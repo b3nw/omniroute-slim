@@ -1,4 +1,5 @@
 import type { RegistryEntry } from "./shared.ts";
+import { privateRegistryEntries } from "../../extensions/registry.ts";
 import { unorouterProvider } from "./registry/unorouter/index.ts";
 
 import { aimlapiProvider } from "./registry/aimlapi/index.ts";
@@ -66,6 +67,7 @@ import { oneminaiProvider } from "./registry/oneminai/index.ts";
 import { nvidiaProvider } from "./registry/nvidia/index.ts";
 import { api_airforceProvider } from "./registry/api-airforce/index.ts";
 import { mistralProvider } from "./registry/mistral/index.ts";
+import { mistralVibeProvider } from "./registry/mistral-vibe/index.ts";
 import { togetherProvider } from "./registry/together/index.ts";
 import { cohereProvider } from "./registry/cohere/index.ts";
 import { cursorProvider, cursor_apiProvider } from "./registry/cursor/index.ts";
@@ -158,6 +160,7 @@ import { zed_hostedProvider } from "./registry/zed-hosted/index.ts";
 import { nanogptProvider } from "./registry/nanogpt/index.ts";
 import { scalewayProvider } from "./registry/scaleway/index.ts";
 import { agentrouterProvider } from "./registry/agentrouter/index.ts";
+import { inferxProvider } from "./registry/inferx/index.ts";
 import { zaiProvider } from "./registry/zai/index.ts";
 import { waferProvider } from "./registry/wafer/index.ts";
 import { huggingchatProvider } from "./registry/huggingchat/index.ts";
@@ -210,6 +213,7 @@ import { baiduProvider } from "./registry/baidu/index.ts";
 import { pollinationsProvider } from "./registry/pollinations/index.ts";
 import { veoaifree_webProvider } from "./registry/veoaifree-web/index.ts";
 import { codexProvider } from "./registry/codex/index.ts";
+import { chatgptProvider } from "./registry/chatgpt/index.ts";
 import { codexAppServerProvider } from "./registry/codex-app-server/index.ts";
 import { veniceProvider } from "./registry/venice/index.ts";
 import { kiroProvider } from "./registry/kiro/index.ts";
@@ -333,6 +337,7 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   nvidia: nvidiaProvider,
   "api-airforce": api_airforceProvider,
   mistral: mistralProvider,
+  "mistral-vibe": mistralVibeProvider,
   together: togetherProvider,
   cohere: cohereProvider,
   cursor: cursorProvider,
@@ -426,6 +431,7 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   nanogpt: nanogptProvider,
   scaleway: scalewayProvider,
   agentrouter: agentrouterProvider,
+  inferx: inferxProvider,
   zai: zaiProvider,
   huggingchat: huggingchatProvider,
   "yuanbao-web": yuanbao_webProvider,
@@ -480,6 +486,7 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   pollinations: pollinationsProvider,
   "veoaifree-web": veoaifree_webProvider,
   codex: codexProvider,
+  chatgpt: chatgptProvider,
   "codex-app-server": codexAppServerProvider,
   venice: veniceProvider,
   kiro: kiroProvider,
@@ -540,4 +547,6 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   helixmind: helixmindProvider,
   tabitoken: tabitokenProvider,
   logfare: logfareProvider,
+  // Extension entries (empty in public builds), keyed by their own id.
+  ...Object.fromEntries(privateRegistryEntries.map((entry) => [entry.id, entry])),
 };

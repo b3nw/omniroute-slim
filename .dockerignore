@@ -58,6 +58,10 @@ reports/mutation
 MAX
 quality-ratchet/
 
+# Local build/extension staging markers
+.overlay-backup
+.overlay-applied
+
 # Documentation
 # Issue #2348: The Dashboard Docs viewer reads markdown from `/app/docs` at
 # runtime. The previous `docs/*` block hid every file except openapi.yaml,
@@ -137,6 +141,7 @@ fly.toml
 .omnivscodeagent/
 *.sqlite-*
 *.tsbuildinfo
+.tsbuildinfo*
 next-env.d.ts
 security-analysis/
 .analysis/

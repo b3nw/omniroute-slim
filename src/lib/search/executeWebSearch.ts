@@ -1,9 +1,19 @@
 import { getProviderCredentials } from "@/sse/services/auth";
+import { getApiKeyById } from "@/lib/db/apiKeys";
+import { getSettings } from "@/lib/db/settings";
+import { constrainConnectionsToQuota, resolveQuotaKeyScope } from "@/lib/quota/quotaKey";
+import { isProviderBlockedByIdOrAlias } from "@/shared/utils/noAuthProviders";
+import { isAllRateLimitedCredentials } from "@/app/api/v1/_shared/rateLimit";
+import {
+  orderAutoSearchFallbacks,
+  selectUnbackedOffSearchCredentials,
+} from "@/lib/search/codexSearchAutoFallback";
 import { recordCost } from "@/domain/costRules";
 import * as defaultLog from "@/sse/utils/logger";
 import {
   getAllSearchProviders,
   getSearchProvider,
+  isUnconfiguredLoopbackSearchProvider,
   resolveSearchProvider,
   selectProvider,
   supportsSearchType,
@@ -44,6 +54,8 @@ export interface ExecuteWebSearchInput {
   provider_options?: Record<string, unknown>;
   strict_filters?: boolean;
   apiKeyId?: string | null;
+  allowedConnections?: string[] | null;
+  allowedQuotas?: string[] | null;
   log?: SearchLogger;
 }
 
@@ -61,12 +73,115 @@ export class WebSearchExecutionError extends Error {
   }
 }
 
-async function resolveSearchCredentials(providerId: string) {
-  const creds = await getProviderCredentials(providerId).catch(() => null);
-  if (creds) return creds;
+async function resolveAllowedConnectionsForSearch(
+  input: Pick<ExecuteWebSearchInput, "allowedConnections" | "allowedQuotas" | "apiKeyId">
+): Promise<string[] | null> {
+  if (Array.isArray(input.allowedConnections) && input.allowedConnections.length === 0) {
+    return [];
+  }
+
+  let allowedConnections = input.allowedConnections;
+  let allowedQuotas = input.allowedQuotas;
+
+  if (
+    (allowedConnections === undefined || allowedQuotas === undefined) &&
+    input.apiKeyId &&
+    input.apiKeyId !== "local"
+  ) {
+    let keyRow: Awaited<ReturnType<typeof getApiKeyById>>;
+    try {
+      keyRow = await getApiKeyById(input.apiKeyId);
+    } catch {
+      throw new WebSearchExecutionError("API key policy unavailable", 503);
+    }
+    if (allowedConnections === undefined) {
+      allowedConnections =
+        Array.isArray(keyRow?.allowedConnections) && keyRow.allowedConnections.length > 0
+          ? keyRow.allowedConnections
+          : null;
+    }
+    if (allowedQuotas === undefined) {
+      allowedQuotas =
+        Array.isArray(keyRow?.allowedQuotas) && keyRow.allowedQuotas.length > 0
+          ? keyRow.allowedQuotas
+          : null;
+    }
+  }
+
+  let effective: string[] | null = null;
+  if (Array.isArray(allowedConnections)) {
+    const cleaned = allowedConnections
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .map((id) => id.trim());
+    if (cleaned.length === 0) {
+      return [];
+    }
+    effective = cleaned;
+  }
+
+  if (Array.isArray(allowedQuotas) && allowedQuotas.length > 0) {
+    const cleanedQuotas = allowedQuotas
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+      .map((id) => id.trim());
+    if (cleanedQuotas.length === 0) {
+      return [];
+    }
+    let quotaScope: Awaited<ReturnType<typeof resolveQuotaKeyScope>>;
+    try {
+      quotaScope = await resolveQuotaKeyScope(cleanedQuotas);
+    } catch {
+      throw new WebSearchExecutionError("API key policy unavailable", 503);
+    }
+    if (quotaScope.connectionIds.length === 0) {
+      return [];
+    }
+    effective = constrainConnectionsToQuota(effective ?? [], quotaScope.connectionIds);
+  }
+
+  return effective;
+}
+
+async function resolveSearchCredentials(
+  providerId: string,
+  allowedConnections: string[] | null = null,
+  blockedProviders: unknown = []
+) {
+  if (isProviderBlockedByIdOrAlias(providerId, blockedProviders)) {
+    return null;
+  }
+  if (Array.isArray(allowedConnections) && allowedConnections.length === 0) {
+    return null;
+  }
+  const normalizedAllowed =
+    allowedConnections && allowedConnections.length > 0 ? allowedConnections : null;
+  const creds = await selectUnbackedOffSearchCredentials(
+    providerId,
+    (excludeConnectionIds) =>
+      getProviderCredentials(
+        providerId,
+        null,
+        normalizedAllowed,
+        null,
+        excludeConnectionIds.length > 0 ? { excludeConnectionIds } : {}
+      ).catch(() => null),
+    isAllRateLimitedCredentials
+  );
+  if (creds && !isAllRateLimitedCredentials(creds)) return creds;
   for (const fallbackId of getSearchCredentialFallbacks(providerId)) {
-    const fallback = await getProviderCredentials(fallbackId).catch(() => null);
-    if (fallback) return fallback;
+    if (isProviderBlockedByIdOrAlias(fallbackId, blockedProviders)) continue;
+    const fallback = await selectUnbackedOffSearchCredentials(
+      providerId,
+      (excludeConnectionIds) =>
+        getProviderCredentials(
+          fallbackId,
+          null,
+          normalizedAllowed,
+          null,
+          excludeConnectionIds.length > 0 ? { excludeConnectionIds } : {}
+        ).catch(() => null),
+      isAllRateLimitedCredentials
+    );
+    if (fallback && !isAllRateLimitedCredentials(fallback)) return fallback;
   }
   return null;
 }
@@ -136,10 +251,25 @@ export async function executeWebSearch(
   if (input.provider === "x-search" || input.provider === "xquik-search") input.search_type = "x";
   const searchType = input.search_type || "web";
 
+  const settings = await getSettings().catch(() => ({}) as any);
+  const blockedProviders = settings?.blockedProviders || [];
+
   if (input.provider) {
+    if (isProviderBlockedByIdOrAlias(input.provider, blockedProviders)) {
+      throw new WebSearchExecutionError(
+        `Search provider ${input.provider} is blocked by security policy`,
+        403
+      );
+    }
     const explicitProvider = resolveSearchProvider(input.provider);
     if (!explicitProvider) {
       throw new WebSearchExecutionError(`Unknown search provider: ${input.provider}`, 400);
+    }
+    if (isProviderBlockedByIdOrAlias(explicitProvider.id, blockedProviders)) {
+      throw new WebSearchExecutionError(
+        `Search provider ${explicitProvider.id} is blocked by security policy`,
+        403
+      );
     }
     if (!supportsSearchType(explicitProvider, searchType)) {
       throw new WebSearchExecutionError(
@@ -150,14 +280,50 @@ export async function executeWebSearch(
   }
 
   let providerConfig = selectProvider(input.provider, searchType);
+  if (
+    providerConfig &&
+    !input.provider &&
+    isProviderBlockedByIdOrAlias(providerConfig.id, blockedProviders)
+  ) {
+    const unblockedNonFallback = Object.values(SEARCH_PROVIDERS)
+      .filter(
+        (provider) =>
+          !provider.fallbackOnly &&
+          supportsSearchType(provider, searchType) &&
+          !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
+      )
+      .sort((a, b) => a.costPerQuery - b.costPerQuery)[0];
+    const unblockedFallback = unblockedNonFallback
+      ? null
+      : orderAutoSearchFallbacks(
+          Object.values(SEARCH_PROVIDERS).filter(
+            (provider) =>
+              provider.fallbackOnly &&
+              supportsSearchType(provider, searchType) &&
+              !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
+          ),
+          (a, b) => a.costPerQuery - b.costPerQuery
+        )[0] || null;
+    providerConfig = unblockedNonFallback || unblockedFallback;
+  }
   if (!providerConfig) {
     throw new WebSearchExecutionError(
       input.provider
         ? `Unknown search provider: ${input.provider}`
-        : `No search providers available. Add an API key for a search provider (${getAllSearchProviders()
+        : `No search providers available. Add an API key for a search provider (${getAllSearchProviders(
+            blockedProviders
+          )
             .map((provider) => provider.id)
             .join(", ")}) in the dashboard.`,
       400
+    );
+  }
+
+  const allowedConnections = await resolveAllowedConnectionsForSearch(input);
+  if (Array.isArray(allowedConnections) && allowedConnections.length === 0) {
+    throw new WebSearchExecutionError(
+      "No eligible connections matched the requested search constraints",
+      403
     );
   }
 
@@ -166,7 +332,11 @@ export async function executeWebSearch(
   let alternateCredentials: Record<string, any> | null = null;
 
   if (input.provider) {
-    credentials = await resolveSearchCredentials(providerConfig.id);
+    credentials = await resolveSearchCredentials(
+      providerConfig.id,
+      allowedConnections,
+      blockedProviders
+    );
     if (
       !credentials &&
       providerConfig.authType === "none" &&
@@ -176,6 +346,13 @@ export async function executeWebSearch(
       credentials = {
         providerSpecificData: { baseUrl: input.provider_options.baseUrl.trim() },
       };
+    }
+    if (
+      !credentials &&
+      providerConfig.authType === "none" &&
+      !isUnconfiguredLoopbackSearchProvider(providerConfig)
+    ) {
+      credentials = {};
     }
     if (!credentials) {
       throw new WebSearchExecutionError(
@@ -191,11 +368,20 @@ export async function executeWebSearch(
     // configured paid provider is never skipped just because a cheaper
     // no-credentials provider appears first in the cost sort (issue #11524).
     const candidateProviders = Object.values(SEARCH_PROVIDERS)
-      .filter((provider) => !provider.fallbackOnly && supportsSearchType(provider, searchType))
+      .filter(
+        (provider) =>
+          !provider.fallbackOnly &&
+          supportsSearchType(provider, searchType) &&
+          !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
+      )
       .sort((a, b) => a.costPerQuery - b.costPerQuery);
 
     for (const candidate of candidateProviders) {
-      const candidateCredentials = await resolveSearchCredentials(candidate.id);
+      const candidateCredentials = await resolveSearchCredentials(
+        candidate.id,
+        allowedConnections,
+        blockedProviders
+      );
       if (candidateCredentials) {
         providerConfig = candidate;
         credentials = candidateCredentials;
@@ -206,18 +392,30 @@ export async function executeWebSearch(
     if (!credentials) {
       // Last resort: fallback-only providers so out-of-the-box search
       // still works when no credentialed provider is configured.
-      const fallbackProviders = Object.values(SEARCH_PROVIDERS)
-        .filter((provider) => provider.fallbackOnly && supportsSearchType(provider, searchType))
-        .sort((a, b) => a.costPerQuery - b.costPerQuery);
+      // Codex's subscription fallback is only included when opted in (#17933).
+      const fallbackProviders = orderAutoSearchFallbacks(
+        Object.values(SEARCH_PROVIDERS).filter(
+          (provider) =>
+            provider.fallbackOnly &&
+            supportsSearchType(provider, searchType) &&
+            !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
+        ),
+        (a, b) => a.costPerQuery - b.costPerQuery
+      );
 
       for (const fallbackProvider of fallbackProviders) {
-        providerConfig = fallbackProvider;
         if (fallbackProvider.id === "duckduckgo-free") {
+          providerConfig = fallbackProvider;
           credentials = {};
           break;
         }
-        const fallbackCredentials = await resolveSearchCredentials(fallbackProvider.id);
+        const fallbackCredentials = await resolveSearchCredentials(
+          fallbackProvider.id,
+          allowedConnections,
+          blockedProviders
+        );
         if (fallbackCredentials) {
+          providerConfig = fallbackProvider;
           credentials = fallbackCredentials;
           break;
         }
@@ -236,14 +434,23 @@ export async function executeWebSearch(
     // Exclude fallback-only providers from execution-time alternates.
     // They are reserved for last-resort primary selection.
     const otherIds = Object.values(SEARCH_PROVIDERS)
-      .filter((provider) => !provider.fallbackOnly && supportsSearchType(provider, searchType))
+      .filter(
+        (provider) =>
+          !provider.fallbackOnly &&
+          supportsSearchType(provider, searchType) &&
+          !isProviderBlockedByIdOrAlias(provider.id, blockedProviders)
+      )
       .sort((a, b) => a.costPerQuery - b.costPerQuery)
       .map((provider) => provider.id)
       .filter((providerId) => providerId !== providerConfig!.id);
 
     for (const providerId of otherIds) {
       const altConfig = getSearchProvider(providerId);
-      const altCreds = await resolveSearchCredentials(providerId);
+      const altCreds = await resolveSearchCredentials(
+        providerId,
+        allowedConnections,
+        blockedProviders
+      );
       if (altConfig && altCreds) {
         alternateProviderId = providerId;
         alternateCredentials = altCreds;
@@ -264,6 +471,15 @@ export async function executeWebSearch(
       filters: input.filters,
       offset: input.offset,
       time_range: input.time_range,
+      content: input.content,
+      strict_filters: input.strict_filters,
+      provider_options: input.provider_options,
+    },
+    {
+      allowedConnections,
+      connectionId: credentials?.connectionId ?? null,
+      alternateProvider: alternateProviderId ?? null,
+      alternateConnectionId: alternateCredentials?.connectionId ?? null,
     }
   );
   const ttl = providerConfig.cacheTTLMs ?? SEARCH_CACHE_DEFAULT_TTL_MS;

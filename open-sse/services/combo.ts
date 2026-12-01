@@ -60,6 +60,8 @@ import {
   resolveComboQueueDepth,
   isComboCooldownWaitEligible,
   resolveComboTargetTimeoutMsForCombo,
+  resolveComboNonStreamingTargetTimeoutMs,
+  resolvePromptCacheAffinityMaxPerTarget,
 } from "./comboConfig.ts";
 import {
   maybeGenerateHandoff,
@@ -94,6 +96,7 @@ import { getSessionConnection } from "./sessionManager.ts";
 import { getOAuthSessionAvailability } from "./oauthSessionOccupancy.ts";
 import {
   applySessionStickiness,
+  isEmbeddingsEndpointPath,
   normalizeStickinessMessages,
   recordStickyBinding,
   clearStickyBinding,
@@ -150,7 +153,9 @@ import {
   redactConnectionLabel,
   buildRedactedSummary,
   resolveComboTerminalStatus,
+  buildLoopSafetyTimeoutMessage,
 } from "./combo/comboErrorAggregation.ts";
+import { abortForComboGlobalTimeout, isComboSelfAbort } from "./combo/comboAbortReasons.ts";
 import type { ComboErrorEntry } from "./combo/comboErrorAggregation.ts";
 import type { CompressionMode } from "./compression/types.ts";
 import { getCachedProviderConnections } from "../../src/lib/db/readCache";
@@ -163,7 +168,6 @@ import {
 import { resolveReasoningBufferedMaxTokens, toPositiveInteger } from "./reasoningTokenBuffer.ts";
 import { RESET_WINDOW_NAMES } from "./combo/types.ts";
 import type {
-  ComboLike,
   ComboRetryAfter,
   ComboErrorBody,
   SingleModelTarget,
@@ -224,6 +228,7 @@ import {
   classifyQualityFailure,
   requestScopedReplayKey,
   shouldSkipConnDisable,
+  isUpstreamPreOutputTimeoutResult,
   resolveDelayMs,
   comboModelNotFoundResponse,
   isStreamReadinessFailureErrorBody,
@@ -253,6 +258,7 @@ export {
   isModelScoped400,
 };
 import { applyComboTargetExhaustion } from "./combo/targetExhaustion.ts";
+import { getTrustedGeminiPreDispatchResponse } from "./geminiQuotaSelfHeal.ts";
 import {
   applyNativeCodexTurnPin,
   getNativeCodexTurnPin,
@@ -267,10 +273,7 @@ import {
 } from "./combo/dispatchPrelude.ts";
 import { isRetryAfterEligibleStatus } from "./combo/unavailableRetryGate.ts";
 import { isRecord } from "./combo/comboData.ts";
-import {
-  expandProviderWildcardsInCombo,
-  expandProviderWildcardsInCollection,
-} from "./combo/providerWildcard.ts";
+import { expandComboWildcards } from "./combo/providerWildcard.ts";
 import { resolveShadowTargets, scheduleShadowRouting } from "./combo/shadowRouting.ts";
 import { attemptCompatRejectedFallback } from "./combo/comboCompatFallback.ts";
 import {
@@ -331,6 +334,7 @@ export {
   shouldRecordProviderBreakerFailure,
   isRequestScopedUpstreamFailure,
   shouldSkipConnDisable,
+  isUpstreamPreOutputTimeoutResult,
 };
 export { resolveShadowTargets, scheduleShadowRouting };
 export { preScreenTargets };
@@ -751,11 +755,9 @@ function isEmptyContentResponse(
  * Returns undefined when the connection or its timeout is absent — the runner
  * then falls back to the setup-time comboTargetTimeoutMs.
  */
-export async function resolveTargetTimeoutMsForTarget(
-  config: Record<string, unknown> | null | undefined,
-  strategy: string,
-  comboCooldownWait: Pick<ComboCooldownWaitSettings, "enabled" | "budgetMs">,
-  target?: SingleModelTarget,
+async function lookupConnectionTimeoutMs(
+  target: SingleModelTarget | undefined,
+  callerName: string,
   log?: Pick<ComboLogger, "debug"> | null
 ): Promise<number | undefined> {
   const connectionId = target && "connectionId" in target ? target.connectionId : null;
@@ -763,18 +765,47 @@ export async function resolveTargetTimeoutMsForTarget(
   try {
     const connection = await getCachedProviderConnectionById(connectionId);
     if (!connection) return undefined;
-    const timeoutMs = resolveConnectionTimeoutMs(connection.providerSpecificData);
-    if (timeoutMs === undefined) return undefined;
-    return resolveComboTargetTimeoutMsForCombo(config, timeoutMs, strategy, comboCooldownWait);
+    return resolveConnectionTimeoutMs(connection.providerSpecificData);
   } catch (err) {
     log?.debug?.(
       "COMBO",
-      `resolveTargetTimeoutMsForTarget connection lookup failed: ${
-        err instanceof Error ? err.message : String(err)
-      }`
+      `${callerName} connection lookup failed: ${err instanceof Error ? err.message : String(err)}`
     );
     return undefined;
   }
+}
+
+export async function resolveTargetTimeoutMsForTarget(
+  config: Record<string, unknown> | null | undefined,
+  strategy: string,
+  comboCooldownWait: Pick<ComboCooldownWaitSettings, "enabled" | "budgetMs">,
+  target?: SingleModelTarget,
+  log?: Pick<ComboLogger, "debug"> | null
+): Promise<number | undefined> {
+  const timeoutMs = await lookupConnectionTimeoutMs(target, "resolveTargetTimeoutMsForTarget", log);
+  if (timeoutMs === undefined) return undefined;
+  return resolveComboTargetTimeoutMsForCombo(config, timeoutMs, strategy, comboCooldownWait);
+}
+
+/**
+ * Resolves the non-streaming per-target completion timeout ceiling for a combo target:
+ * when the target's connection carries `providerSpecificData.timeoutMs`, caps
+ * `nonStreamingTargetTimeoutMs` at that connection's timeout ceiling.
+ * Returns undefined when the connection or its timeout is absent — the runner then
+ * falls back to the setup-time comboNonStreamingTargetTimeoutMs.
+ */
+export async function resolveNonStreamingTargetTimeoutMsForTarget(
+  config: Record<string, unknown> | null | undefined,
+  target?: SingleModelTarget,
+  log?: Pick<ComboLogger, "debug"> | null
+): Promise<number | undefined> {
+  const timeoutMs = await lookupConnectionTimeoutMs(
+    target,
+    "resolveNonStreamingTargetTimeoutMsForTarget",
+    log
+  );
+  if (timeoutMs === undefined) return undefined;
+  return resolveComboNonStreamingTargetTimeoutMs(config, timeoutMs);
 }
 
 /**
@@ -870,6 +901,7 @@ async function handleComboChatInner({
     clientRequestedStream,
     config,
     comboTargetTimeoutMs,
+    comboNonStreamingTargetTimeoutMs,
     reasoningTokenBufferEnabled,
   } = phaseComboSetup(comboCtx);
   body = comboCtx.body;
@@ -882,6 +914,7 @@ async function handleComboChatInner({
   const handleSingleModelWithTimeout = buildTargetTimeoutRunner({
     handleSingleModel,
     comboTargetTimeoutMs,
+    comboNonStreamingTargetTimeoutMs,
     resolveTargetTimeoutMs: (target) =>
       resolveTargetTimeoutMsForTarget(
         config,
@@ -890,6 +923,8 @@ async function handleComboChatInner({
         target,
         log
       ),
+    resolveNonStreamingTargetTimeoutMs: (target) =>
+      resolveNonStreamingTargetTimeoutMsForTarget(config, target, log),
     log,
   });
 
@@ -1061,6 +1096,7 @@ async function handleComboChatInner({
     handleSingleModelWithTimeout,
     buildAutoCandidates,
     hiddenModelsByProvider,
+    endpointPath,
   });
   if ("earlyResponse" in targetResolution) return targetResolution.earlyResponse;
   const { stickyWeightedLimit, getWeightedStepKeyForTarget, preScreenMap } = targetResolution;
@@ -1214,6 +1250,11 @@ async function handleComboChatInner({
     strategyTraits.quotaShareConcurrencySlot &&
     resilienceSettings.quotaShareConcurrencyLimit.enabled;
 
+  // #11804/#51: function-scope handle for the current setTry's loop-safety timer, so the
+  // dispatch-level finally below can still release it if anything throws between arming
+  // and the per-setTry finally.
+  let activeLoopSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
   const dispatchWithCooldownRetry = async (): Promise<Response> => {
     // #7360: hoisted OUTSIDE the setTry loop (not reset each iteration) so they
     // persist across set retries. Without this, a combo whose targets all get
@@ -1321,6 +1362,7 @@ async function handleComboChatInner({
           );
         }, loopSafetyMs);
         loopSafetyTimer.unref?.();
+        activeLoopSafetyTimer = loopSafetyTimer;
       });
       const runningTasks = new Set<Promise<void>>();
       let anySuccess = false;
@@ -1332,10 +1374,7 @@ async function handleComboChatInner({
       // abort every in-flight target so a hung upstream actually gets cancelled
       // (not just "response stops").
       const markLoopExpiredIfSafetyFired = () => {
-        if (loopSafetyFired) {
-          comboExpired = true;
-          for (const [, ac] of abortControllers.entries()) ac.abort();
-        }
+        if (loopSafetyFired) comboExpired = abortForComboGlobalTimeout(abortControllers.values());
       };
       const abortControllers = new Map<number, AbortController>();
       const rejectedModelKeys = new Set<string>();
@@ -2277,8 +2316,9 @@ async function handleComboChatInner({
           const isLocalResourcePressure = isLocalResourcePressureErrorBody(errorBody);
 
           // Fix #1681: Status 499 means client disconnected — stop combo loop immediately.
-          // There is no point trying fallback models when nobody is listening.
+          // A 499 from our own comboTimeoutMs abort is NOT a disconnect (→ 504 below).
           if (result.status === 499) {
+            if (isComboSelfAbort(loopSafetyFired, signal)) return null;
             log.info(
               "COMBO",
               `Client disconnected (499) during ${modelLogLabel} — stopping combo loop`
@@ -2353,6 +2393,11 @@ async function handleComboChatInner({
                 }
               : undefined;
           const scopedFailure = isScopedFailure(result, errorText, structuredError);
+          // Account-local Gemini pre-dispatch 429 (trusted WeakMap provenance):
+          // skip combo model lockout / provider cooldown / circuit breaker / provider-wide
+          // exhaustion WITHOUT setting scopedFailure (which would add the model to
+          // rejectedModelKeys and skip healthy sibling accounts for the same model).
+          const isLocalGeminiPreDispatch = getTrustedGeminiPreDispatchResponse(result) !== null;
 
           // #8375: input-bound request-scoped failures (context_length_exceeded) are
           // deterministic for the same input — retrying on other accounts of the same
@@ -2386,16 +2431,23 @@ async function handleComboChatInner({
             if (i > 0) fallbackCount++;
             return { ok: false, response: result };
           }
-          const fallbackResult = checkFallbackError(
-            result.status,
-            errorText,
-            0,
-            protectedPriorityTarget ? rawModel : null,
-            provider,
-            result.headers,
-            profile,
-            structuredError
-          );
+          const fallbackResult = isLocalGeminiPreDispatch
+            ? {
+                shouldFallback: true,
+                cooldownMs: 0,
+                reason: "rate_limit_exceeded",
+                skipProviderBreaker: true,
+              }
+            : checkFallbackError(
+                result.status,
+                errorText,
+                0,
+                protectedPriorityTarget ? rawModel : null,
+                provider,
+                result.headers,
+                profile,
+                structuredError
+              );
           const { cooldownMs } = fallbackResult;
           // #6863: a parsed upstream quota reset (e.g. Antigravity "Resets in 92h27m28s")
           // arrives in `quotaResetHintMs` — it bypasses the operator-gated
@@ -2432,20 +2484,22 @@ async function handleComboChatInner({
 
           // #1731 / #1731v2: classify the upstream error and update the exhaustion sets
           // (shared with handleRoundRobinCombo). Returns whether the provider is fully exhausted.
-          const providerExhausted = applyComboTargetExhaustion(targetWithConnection, {
-            result,
-            fallbackResult,
-            errorText,
-            rawModel,
-            isTokenLimitBreach,
-            allAccountsRateLimited: false,
-            requestScopedFailure: scopedFailure,
-            sets: { exhaustedProviders, exhaustedConnections, transientRateLimitedProviders },
-            log,
-            tag: "COMBO",
-            exhaustedLogLevel: "info",
-            structuredError,
-          });
+          const providerExhausted = isLocalGeminiPreDispatch
+            ? false
+            : applyComboTargetExhaustion(targetWithConnection, {
+                result,
+                fallbackResult,
+                errorText,
+                rawModel,
+                isTokenLimitBreach,
+                allAccountsRateLimited: false,
+                requestScopedFailure: scopedFailure,
+                sets: { exhaustedProviders, exhaustedConnections, transientRateLimitedProviders },
+                log,
+                tag: "COMBO",
+                exhaustedLogLevel: "info",
+                structuredError,
+              });
           // #6692: this connection was just classified as provider/connection-level
           // exhausted — if it's the currently sticky-bound one, release the pin now
           // rather than waiting for the next turn's lazy headroom/status recheck.
@@ -2540,6 +2594,7 @@ async function handleComboChatInner({
           const sameProviderNext =
             typeof nextTarget?.provider === "string" && nextTarget.provider === provider;
           if (
+            !isLocalGeminiPreDispatch &&
             shouldRecordProviderBreakerFailure({
               isStreamReadinessFailure,
               isStreamEarlyEof,
@@ -2560,14 +2615,13 @@ async function handleComboChatInner({
             });
           }
 
-          const quotaExhausted = await isQuotaExhaustionResponse(
-            result,
-            provider,
-            rawModel,
-            profile
-          );
-          recordQuotaExhaustionClassification(result, quotaExhausted);
-          observeFailure(quotaExhausted, target.executionKey);
+          const quotaExhausted = isLocalGeminiPreDispatch
+            ? false
+            : await isQuotaExhaustionResponse(result, provider, rawModel, profile);
+          if (!isLocalGeminiPreDispatch) {
+            recordQuotaExhaustionClassification(result, quotaExhausted);
+          }
+          observeFailure(isLocalGeminiPreDispatch ? true : quotaExhausted, target.executionKey);
 
           // Check if this is a transient error worth retrying on same model.
           // A token-limit 429 is terminal for the client — never retry it.
@@ -2575,6 +2629,7 @@ async function handleComboChatInner({
             !isStreamReadinessFailure &&
             !isTokenLimitBreach &&
             !scopedFailure &&
+            !isLocalGeminiPreDispatch &&
             [408, 429, 500, 502, 503, 504].includes(result.status);
           // failoverBeforeRetry means what it says: prefer the next sibling
           // target over hammering this one again. Without this check, a
@@ -2624,7 +2679,14 @@ async function handleComboChatInner({
             // once the model is cooling down, retrying it would waste an upstream
             // call and extend the cooldown via exponential backoff.
             let lockoutRecorded = false;
-            if (!protectedPriorityTarget && provider && rawModel && retry === 0 && !scopedFailure) {
+            if (
+              !protectedPriorityTarget &&
+              provider &&
+              rawModel &&
+              retry === 0 &&
+              !scopedFailure &&
+              !isLocalGeminiPreDispatch
+            ) {
               const mlSettings = resolveModelLockoutSettings(settings);
               if (mlSettings.enabled && mlSettings.errorCodes.includes(result.status)) {
                 recordModelLockoutFailure(
@@ -2703,7 +2765,7 @@ async function handleComboChatInner({
           if (i > 0) fallbackCount++;
           // Wire combo failures into the resilience dashboard (model-level lockout)
           // alongside the provider-level cooldown below — they govern different scopes.
-          if (provider && rawModel && !scopedFailure) {
+          if (provider && rawModel && !scopedFailure && !isLocalGeminiPreDispatch) {
             const mlSettings = resolveModelLockoutSettings(settings);
             if (mlSettings.enabled && mlSettings.errorCodes.includes(result.status)) {
               recordModelLockoutFailure(
@@ -2740,6 +2802,7 @@ async function handleComboChatInner({
             provider &&
             provider !== "unknown" &&
             !scopedFailure &&
+            !isLocalGeminiPreDispatch &&
             !(
               (result.status === 500 || result.status === 429) &&
               hasPerModelQuota(provider, rawModel)
@@ -2780,85 +2843,100 @@ async function handleComboChatInner({
         return null;
       };
 
-      for (let i = 0; i < orderedTargets.length; i++) {
-        if (anySuccess || comboExpired) break;
+      try {
+        for (let i = 0; i < orderedTargets.length; i++) {
+          if (anySuccess || comboExpired) break;
 
-        const abortController = new AbortController();
-        abortControllers.set(i, abortController);
-        const onClientAbort = () => abortController.abort();
-        signal?.addEventListener("abort", onClientAbort);
+          const abortController = new AbortController();
+          abortControllers.set(i, abortController);
+          const onClientAbort = () => abortController.abort();
+          signal?.addEventListener("abort", onClientAbort);
 
-        const task = (async () => {
-          try {
-            const res = await executeTarget(i);
-            if (res && !anySuccess) {
-              if (res.ok) {
-                anySuccess = true;
-                globalResolve!(res.response!);
-                for (const [idx, ac] of abortControllers.entries()) {
-                  if (idx !== i) ac.abort();
+          const task = (async () => {
+            try {
+              const res = await executeTarget(i);
+              if (res && !anySuccess) {
+                if (res.ok) {
+                  anySuccess = true;
+                  globalResolve!(res.response!);
+                  for (const [idx, ac] of abortControllers.entries()) {
+                    if (idx !== i) ac.abort();
+                  }
+                } else if (res.response && !isComboSelfAbort(loopSafetyFired, signal)) {
+                  // Fatal error, abort combo (never for our own global-timeout aborts)
+                  anySuccess = true;
+                  globalResolve!(res.response);
                 }
-              } else if (res.response) {
-                // Fatal error, abort combo
-                anySuccess = true;
-                globalResolve!(res.response);
+              } else if (res?.response && anySuccess) {
+                // #51: a hedged/speculative leg that resolved after another leg won. Nobody
+                // reads this body, so cancel it now instead of streaming the upstream to EOF.
+                void res.response.body?.cancel().catch(() => {});
               }
+            } finally {
+              signal?.removeEventListener("abort", onClientAbort);
             }
-          } finally {
-            signal?.removeEventListener("abort", onClientAbort);
-          }
-        })().catch((err) => {
-          const logError = log.error ?? log.warn;
-          logError("COMBO", `Speculative task error for target ${i}`, err);
-          // G2 (silent-stop fix): never leave the speculative loop waiting on an
-          // unresolved globalPromise. If a task throws unexpectedly (outside
-          // executeTarget's error handling) and no other task succeeds, the post-loop
-          // `Promise.race([globalPromise, ...])` would hang forever. Resolve with a
-          // 502 so the request terminates with an actionable error.
-          if (!anySuccess && globalResolve) {
-            anySuccess = true;
-            globalResolve(errorResponse(502, `Combo target ${i} failed with an unexpected error`));
-          }
-        });
-
-        runningTasks.add(task);
-        task.finally(() => runningTasks.delete(task));
-
-        if (
-          zeroLatencyOptimizationsEnabled &&
-          config.hedging &&
-          !hasProtectedPriorityTarget &&
-          i + 1 < orderedTargets.length
-        ) {
-          const hedgeDelay = resolveDelayMs(config.hedgeDelayMs, 500);
-          let timeoutResolve: () => void;
-          const timeoutPromise = new Promise<void>((r) => {
-            timeoutResolve = r;
-            setTimeout(r, hedgeDelay);
+          })().catch((err) => {
+            const logError = log.error ?? log.warn;
+            logError("COMBO", `Speculative task error for target ${i}`, err);
+            // G2 (silent-stop fix): never leave the speculative loop waiting on an
+            // unresolved globalPromise. If a task throws unexpectedly (outside
+            // executeTarget's error handling) and no other task succeeds, the post-loop
+            // `Promise.race([globalPromise, ...])` would hang forever. Resolve with a
+            // 502 so the request terminates with an actionable error.
+            if (!anySuccess && globalResolve) {
+              anySuccess = true;
+              globalResolve(
+                errorResponse(502, `Combo target ${i} failed with an unexpected error`)
+              );
+            }
           });
-          await Promise.race([task, globalPromise, timeoutPromise, loopSafetyPromise]);
-        } else {
-          await Promise.race([task, globalPromise, loopSafetyPromise]);
-        }
-        markLoopExpiredIfSafetyFired();
 
-        // Global combo timeout check: after each target completes, stop trying
-        // further targets if the total elapsed time exceeds comboTimeoutMs.
-        if (!anySuccess && comboTimeoutMs > 0 && Date.now() - comboStartTime >= comboTimeoutMs) {
-          comboExpired = true;
-          log.info(
-            "COMBO",
-            `Combo global timeout (${comboTimeoutMs}ms) reached after ` +
-              `${i + 1}/${orderedTargets.length} targets (${recordedAttempts} attempted) — stopping`
-          );
-        }
-      }
+          runningTasks.add(task);
+          task.finally(() => runningTasks.delete(task));
 
-      if (!anySuccess && runningTasks.size > 0) {
-        // G1: include loopSafetyPromise so a hung last task (per-model timeout
-        // disabled) cannot freeze this post-loop race forever.
-        await Promise.race([globalPromise, Promise.all([...runningTasks]), loopSafetyPromise]);
-        markLoopExpiredIfSafetyFired();
+          if (
+            zeroLatencyOptimizationsEnabled &&
+            config.hedging &&
+            !hasProtectedPriorityTarget &&
+            i + 1 < orderedTargets.length
+          ) {
+            const hedgeDelay = resolveDelayMs(config.hedgeDelayMs, 500);
+            let timeoutResolve: () => void;
+            const timeoutPromise = new Promise<void>((r) => {
+              timeoutResolve = r;
+              setTimeout(r, hedgeDelay);
+            });
+            await Promise.race([task, globalPromise, timeoutPromise, loopSafetyPromise]);
+          } else {
+            await Promise.race([task, globalPromise, loopSafetyPromise]);
+          }
+          markLoopExpiredIfSafetyFired();
+
+          // Global combo timeout check: after each target completes, stop trying
+          // further targets if the total elapsed time exceeds comboTimeoutMs.
+          if (!anySuccess && comboTimeoutMs > 0 && Date.now() - comboStartTime >= comboTimeoutMs) {
+            comboExpired = true;
+            log.info(
+              "COMBO",
+              `Combo global timeout (${comboTimeoutMs}ms) reached after ` +
+                `${i + 1}/${orderedTargets.length} targets (${recordedAttempts} attempted) — stopping`
+            );
+          }
+        }
+
+        if (!anySuccess && runningTasks.size > 0) {
+          // G1: include loopSafetyPromise so a hung last task (per-model timeout
+          // disabled) cannot freeze this post-loop race forever.
+          await Promise.race([globalPromise, Promise.all([...runningTasks]), loopSafetyPromise]);
+          markLoopExpiredIfSafetyFired();
+        }
+      } finally {
+        // G1/#51: the safety timer only guards the races above. Clear it on EVERY exit —
+        // success, comboExpired, all-targets-failed, set retry, or a throw — because a live
+        // 10-minute timer pins this whole closure (body, targets, abort controllers).
+        if (loopSafetyTimer) clearTimeout(loopSafetyTimer);
+        loopSafetyTimer = null;
+        activeLoopSafetyTimer = null;
       }
 
       // G1: if the safety timer won the race (request would otherwise hang), give
@@ -2872,16 +2950,14 @@ async function handleComboChatInner({
             new Promise((resolve) => setTimeout(resolve, COMBO_SAFETY_DRAIN_MS)),
           ]);
         }
-        const summary = comboErrors
-          .slice(0, 5)
-          .map((e) => `${e.model} (${e.status})`)
-          .join(", ");
-        const msg =
-          `Combo global timeout (${loopSafetyMs}ms) after ${recordedAttempts}/${orderedTargets.length} targets` +
-          (comboErrors.length > 0
-            ? ` | tried: ${summary}${comboErrors.length > 5 ? `... (+${comboErrors.length - 5})` : ""}`
-            : "") +
-          " without a terminal response";
+        finalizeComboTrace(traceInvocationId, orderedTargets);
+        finishComboTrace(traceInvocationId, { status: 504 });
+        const msg = buildLoopSafetyTimeoutMessage(
+          loopSafetyMs,
+          recordedAttempts,
+          orderedTargets.length,
+          comboErrors
+        );
         return errorResponseWithComboDiagnostics(504, msg, buildComboDiag("combo_timeout"), {
           code: "COMBO_TIMEOUT",
           type: "server_error",
@@ -2892,12 +2968,6 @@ async function handleComboChatInner({
       finalizeComboTrace(traceInvocationId, orderedTargets);
       finishComboTrace(traceInvocationId, { status: 200 });
       if (anySuccess) {
-        // G1: clear the safety timer on the happy path so a successful combo does
-        // not leave a 10-minute timer alive per request.
-        if (loopSafetyTimer) {
-          clearTimeout(loopSafetyTimer);
-          loopSafetyTimer = null;
-        }
         return await globalPromise;
       }
 
@@ -3158,6 +3228,8 @@ async function handleComboChatInner({
   try {
     return await dispatchWithCooldownRetry();
   } finally {
+    if (activeLoopSafetyTimer) clearTimeout(activeLoopSafetyTimer);
+    activeLoopSafetyTimer = null;
     quotaShareConcurrencyRelease?.();
     // #11371: release the in-flight slot quota-share ordering reserved for its
     // winner — the counter must not leak monotonically upward across requests.
@@ -3232,17 +3304,8 @@ async function handleRoundRobinCombo({
     : resolveResilienceSettings(null);
 
   // #2562: Expand provider-wildcard steps before resolving targets.
-  const rrExpandedCombo = await expandProviderWildcardsInCombo(combo);
-  const rrExpandedAllCombos = allCombos
-    ? Array.isArray(allCombos)
-      ? await expandProviderWildcardsInCollection(allCombos as ComboLike[])
-      : {
-          ...allCombos,
-          combos: await expandProviderWildcardsInCollection(
-            ((allCombos as { combos?: ComboLike[] }).combos || []) as ComboLike[]
-          ),
-        }
-    : allCombos;
+  const { expandedCombo: rrExpandedCombo, expandedAllCombos: rrExpandedAllCombos } =
+    await expandComboWildcards(combo, allCombos, endpointPath);
 
   let orderedTargets = resolveComboTargets(
     rrExpandedCombo,
@@ -3420,21 +3483,28 @@ async function handleRoundRobinCombo({
   if (disableSessionStickiness) {
     clearStickyBindingsForCombo(combo.name);
   }
-  const _rrSessionSticky = disableSessionStickiness
-    ? ({ targets: filteredTargets, messageHash: null, stuck: false } as const)
-    : await applySessionStickiness(
-        filteredTargets,
-        // #7270: normalize both wire shapes (.messages / Responses-API .input) so RR
-        // stickiness engages on the /v1/responses surface, not just Chat Completions.
-        normalizeStickinessMessages(body as { messages?: unknown; input?: unknown }),
-        combo.name
-      );
+  const rrEmbeddingsEndpoint = isEmbeddingsEndpointPath(endpointPath);
+  const _rrSessionSticky =
+    disableSessionStickiness || rrEmbeddingsEndpoint
+      ? ({ targets: filteredTargets, messageHash: null, stuck: false } as const)
+      : await applySessionStickiness(
+          filteredTargets,
+          // #7270 / #46: normalize wire shapes (.messages / Responses-API .input scoped
+          // strictly to /v1/responses) so RR stickiness engages on /v1/responses while
+          // keeping stateless /v1/embeddings combos exempt.
+          normalizeStickinessMessages(
+            body as { messages?: unknown; input?: unknown },
+            endpointPath
+          ),
+          combo.name
+        );
   const rrAffinity = applyPromptCacheAffinity(
     filteredTargets,
     body,
     rrAffinityEnabled,
     "global",
-    relayOptions?.sessionId
+    relayOptions?.sessionId,
+    resolvePromptCacheAffinityMaxPerTarget(config as Record<string, unknown>, settings)
   );
   if (rrAffinity.applied) {
     const stickyFirst = _rrSessionSticky.stuck ? _rrSessionSticky.targets[0] : null;
@@ -3447,6 +3517,8 @@ async function handleRoundRobinCombo({
       targetCount: filteredTargets.length,
     });
   }
+  // The affinity cap / sticky reordering can shrink the list; keep the loop bound in sync.
+  modelCount = filteredTargets.length;
   let rrStartIndex = startIndex;
   if (rrAffinity.applied) {
     rrStartIndex = 0;
@@ -4041,16 +4113,28 @@ async function handleRoundRobinCombo({
                 }
               : undefined;
           const scopedFailure = isScopedFailure(result, errorText, structuredError);
-          const fallbackResult = checkFallbackError(
-            result.status,
-            errorText,
-            0,
-            null,
-            provider,
-            result.headers,
-            profile,
-            structuredError
-          );
+          // Account-local Gemini pre-dispatch 429 (trusted WeakMap provenance):
+          // skip combo model lockout / provider cooldown / circuit breaker / provider-wide
+          // exhaustion WITHOUT setting scopedFailure (which would add the model to
+          // rejectedModelKeys and skip healthy sibling accounts for the same model).
+          const isLocalGeminiPreDispatch = getTrustedGeminiPreDispatchResponse(result) !== null;
+          const fallbackResult = isLocalGeminiPreDispatch
+            ? {
+                shouldFallback: true,
+                cooldownMs: 0,
+                reason: "rate_limit_exceeded",
+                skipProviderBreaker: true,
+              }
+            : checkFallbackError(
+                result.status,
+                errorText,
+                0,
+                null,
+                provider,
+                result.headers,
+                profile,
+                structuredError
+              );
           const { cooldownMs } = fallbackResult;
           const selectedConnectionId =
             result.headers?.get("X-OmniRoute-Selected-Connection-Id") ||
@@ -4081,20 +4165,22 @@ async function handleRoundRobinCombo({
           // combo from trying another target for the same provider in this request.
           // #1731 / #1731v2: classify the upstream error and update the exhaustion sets
           // (shared with handleComboChat). Returns whether the provider is fully exhausted.
-          const providerExhausted = applyComboTargetExhaustion(targetWithConnection, {
-            result,
-            fallbackResult,
-            errorText,
-            rawModel: parseModel(modelStr).model || modelStr,
-            isTokenLimitBreach,
-            allAccountsRateLimited: isAllAccountsRateLimited,
-            requestScopedFailure: scopedFailure,
-            sets: { exhaustedProviders, exhaustedConnections, transientRateLimitedProviders },
-            log,
-            tag: "COMBO-RR",
-            exhaustedLogLevel: "debug",
-            structuredError,
-          });
+          const providerExhausted = isLocalGeminiPreDispatch
+            ? false
+            : applyComboTargetExhaustion(targetWithConnection, {
+                result,
+                fallbackResult,
+                errorText,
+                rawModel: parseModel(modelStr).model || modelStr,
+                isTokenLimitBreach,
+                allAccountsRateLimited: isAllAccountsRateLimited,
+                requestScopedFailure: scopedFailure,
+                sets: { exhaustedProviders, exhaustedConnections, transientRateLimitedProviders },
+                log,
+                tag: "COMBO-RR",
+                exhaustedLogLevel: "debug",
+                structuredError,
+              });
           // #6692: mirrors handleComboChat's exhaustion-point release above.
           releaseStickyPinOnFailure(
             _rrSessionSticky.messageHash,
@@ -4113,6 +4199,7 @@ async function handleRoundRobinCombo({
             !isStreamReadinessFailure &&
             !isTokenLimitBreach &&
             !scopedFailure &&
+            !isLocalGeminiPreDispatch &&
             TRANSIENT_FOR_SEMAPHORE.includes(result.status) &&
             cooldownMs > 0
           ) {
@@ -4136,6 +4223,7 @@ async function handleRoundRobinCombo({
             !isStreamReadinessFailure &&
             !isTokenLimitBreach &&
             !scopedFailure &&
+            !isLocalGeminiPreDispatch &&
             [408, 429, 500, 502, 503, 504].includes(result.status);
           // See the same guard's comment in the "auto" strategy loop above —
           // failoverBeforeRetry must prevent this same-model retry too, not
@@ -4186,6 +4274,7 @@ async function handleRoundRobinCombo({
             provider &&
             provider !== "unknown" &&
             !scopedFailure &&
+            !isLocalGeminiPreDispatch &&
             !(
               (result.status === 500 || result.status === 429) &&
               hasPerModelQuota(provider, parseModel(modelStr).model || modelStr)

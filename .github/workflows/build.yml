@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Expand Virtual Memory (Native 10GB Swap)
+        if: ${{ env.ACT != 'true' }}
         run: |
           sudo swapoff -a || true
           sudo rm -f /mnt/swapfile /swapfile

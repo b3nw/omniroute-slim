@@ -53,6 +53,7 @@ export async function rollupDailyUsage(
         total_requests = excluded.total_requests,
         total_input_tokens = excluded.total_input_tokens,
         total_output_tokens = excluded.total_output_tokens,
+        total_cache_read_tokens = NULL,
         total_cost = excluded.total_cost
     `;
 
@@ -152,7 +153,7 @@ export async function rollupUsageHistoryBeforeDate(beforeDate: string): Promise<
 
   try {
     const aggregateQuery = `
-      INSERT INTO daily_usage_summary (provider, model, date, total_requests, total_input_tokens, total_output_tokens, total_cost)
+      INSERT INTO daily_usage_summary (provider, model, date, total_requests, total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cost)
       SELECT
         LOWER(provider) as provider,
         LOWER(model) as model,
@@ -160,6 +161,7 @@ export async function rollupUsageHistoryBeforeDate(beforeDate: string): Promise<
         COUNT(*) as total_requests,
         COALESCE(SUM(tokens_input), 0) as total_input_tokens,
         COALESCE(SUM(tokens_output), 0) as total_output_tokens,
+        COALESCE(SUM(tokens_cache_read), 0) as total_cache_read_tokens,
         0.0 as total_cost
       FROM usage_history
       WHERE timestamp < ?
@@ -169,7 +171,9 @@ export async function rollupUsageHistoryBeforeDate(beforeDate: string): Promise<
       ON CONFLICT(provider, model, date) DO UPDATE SET
         total_requests = daily_usage_summary.total_requests + excluded.total_requests,
         total_input_tokens = daily_usage_summary.total_input_tokens + excluded.total_input_tokens,
-        total_output_tokens = daily_usage_summary.total_output_tokens + excluded.total_output_tokens
+        total_output_tokens = daily_usage_summary.total_output_tokens + excluded.total_output_tokens,
+        -- NULL (an archive without a retained cache count) stays unknown after merging.
+        total_cache_read_tokens = daily_usage_summary.total_cache_read_tokens + excluded.total_cache_read_tokens
     `;
 
     const stmt = db.prepare(aggregateQuery);

@@ -40,6 +40,7 @@ import {
   jsonLengthStrippingBase64DataUris,
   rawLengthStrippingBase64DataUris,
 } from "../utils/jsonSize.ts";
+import { GEMINI_THINKING_HINT } from "../translator/helpers/geminiV1betaHints.ts";
 
 // Effort → budget token mapping
 export const EFFORT_BUDGETS: Record<string, number> = {
@@ -293,6 +294,8 @@ function stripThinkingConfig(body: unknown) {
     delete generationConfig.thinkingConfig;
     result.generationConfig = generationConfig;
   }
+  // Exact /v1beta client thinkingConfig carried for Gemini egress.
+  delete result[GEMINI_THINKING_HINT];
 
   return result;
 }
@@ -302,6 +305,9 @@ function stripThinkingConfig(body: unknown) {
  */
 function setCustomBudget(body: unknown, budget: number) {
   const result: JsonRecord = { ...toRecord(body) };
+  // The operator budget (CUSTOM / ADAPTIVE) wins over the client's exact /v1beta
+  // thinkingConfig, which Gemini egress would otherwise prefer.
+  delete result[GEMINI_THINKING_HINT];
 
   // If body already has thinking config in Claude format, update it
   if (result.thinking || hasThinkingCapableModel(result)) {

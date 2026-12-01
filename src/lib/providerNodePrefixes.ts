@@ -17,7 +17,9 @@
  *     (e.g. `cx` → codex). Such a node must NOT be advertised as a compatible
  *     public target and the prefix must never be canonicalized to that node —
  *     runtime routes reserved prefixes to the built-in provider, so the
- *     override route must too.
+ *     override route must too. Legacy compatible-node prefixes
+ *     (`LEGACY_COMPATIBLE_NODE_PREFIXES`, e.g. `inferx`) are the exception:
+ *     an existing node still owns them at runtime, so they classify normally.
  *   - `unique`: a single runtime-routable node owns the prefix. When two or
  *     more nodes share a prefix, the runtime winner is deterministic (first
  *     openai-compatible node by id order, else first anthropic-compatible
@@ -38,6 +40,7 @@
 import { getProviderNodes } from "@/lib/db/providers/nodes";
 import {
   getReservedProviderPrefixes,
+  isLegacyCompatibleNodePrefix,
   isReservedProviderPrefix,
 } from "@/shared/constants/reservedProviderPrefixes";
 
@@ -124,7 +127,10 @@ export async function getProviderPrefixIndex(): Promise<ProviderPrefixIndex> {
   const eligibleNodeIds = new Set<string>();
 
   for (const [prefix, prefixNodes] of byPrefix) {
-    if (isProviderNodePrefixReserved(prefix)) {
+    // Legacy compatible-node prefixes (e.g. `inferx`) stay owned by an existing
+    // node at runtime (`getModelInfo`), so they are classified like any other
+    // prefix below instead of being blocked as reserved.
+    if (isProviderNodePrefixReserved(prefix) && !isLegacyCompatibleNodePrefix(prefix)) {
       // Built-in registry id/alias or case-insensitive retired id — never a
       // compatible public target.
       entries.set(prefix, { prefix, status: "reserved" });

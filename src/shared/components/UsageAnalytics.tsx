@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import Card from "./Card";
+import CachedInputTokens from "./CachedInputTokens";
 import { CardSkeleton } from "./Loading";
 import { fmtCompact as fmt, fmtFull, fmtCost } from "@/shared/utils/formatting";
 import { readFetchErrorMessage } from "@/shared/utils/fetchError";
@@ -279,6 +280,9 @@ export default function UsageAnalytics() {
           label={t("inputTokens")}
           value={fmt(s.promptTokens)}
           color="text-primary"
+          subValue={
+            <CachedInputTokens value={s.cachedInputTokens} complete={s.cachedInputTokensComplete} />
+          }
         />
         <StatCard
           icon="output"

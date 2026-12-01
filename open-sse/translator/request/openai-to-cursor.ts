@@ -8,6 +8,11 @@
  */
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
+import {
+  applyGeminiV1betaHintsForNonGemini,
+  deleteGeminiV1betaHints,
+} from "../helpers/geminiV1betaHints.ts";
+import { describeMediaFallback } from "../helpers/internalContentMetadata.ts";
 
 type TextPart = { type?: string; text?: string };
 type ToolUsePart = { type?: string; id?: string; name?: string; input?: unknown };
@@ -33,13 +38,24 @@ function normalizeToolCallId(id: unknown): string {
 function extractContent(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    return content
-      .filter((part): part is TextPart => {
-        if (!part || typeof part !== "object") return false;
-        const maybe = part as TextPart;
-        return maybe.type === "text" && typeof maybe.text === "string";
-      })
-      .map((part) => part.text as string)
+    // Text parts concatenate as-is; media (images, audio, files, internal /v1beta
+    // `file_url` references — Cursor carries none of them here) becomes its readable
+    // fallback on its own line instead of being dropped or dumped as base64.
+    const pieces: Array<{ text: string; isMedia: boolean }> = [];
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      const maybe = part as TextPart;
+      if (maybe.type === "text" && typeof maybe.text === "string") {
+        pieces.push({ text: maybe.text, isMedia: false });
+        continue;
+      }
+      const mediaText = describeMediaFallback(part);
+      if (mediaText !== null) pieces.push({ text: mediaText, isMedia: true });
+    }
+    return pieces
+      .map(
+        ({ text, isMedia }, i) => (i > 0 && (isMedia || pieces[i - 1].isMedia) ? "\n" : "") + text
+      )
       .join("");
   }
   return "";
@@ -136,6 +152,13 @@ function convertMessages(messages) {
             if (url) imageParts.push({ type: "image_url", image_url: { url } });
             continue;
           }
+          // Audio / files / file_url references keep a readable line (AI-SDK `image` parts
+          // stay unsupported here, as before).
+          const mediaText = block.type === "image" ? null : describeMediaFallback(block);
+          if (mediaText !== null) {
+            parts.push(mediaText);
+            continue;
+          }
           if (block.type === "tool_result") {
             const tr = block as ToolResultPart;
             const toolCallId = tr.tool_use_id || "";
@@ -173,7 +196,8 @@ function convertMessages(messages) {
           tool_calls?: unknown;
         } = { role: "assistant", content: content || "" };
         assistantMsg.tool_calls = msg.tool_calls.map((tc) => {
-          const { index, ...rest } = tc || {};
+          // Gemini signature replay metadata is meaningless (and rejected) upstream.
+          const { index, thoughtSignature, thought_signature, ...rest } = tc || {};
           return rest;
         });
         result.push(assistantMsg);
@@ -215,12 +239,14 @@ function convertMessages(messages) {
  * Returns modified body with converted messages
  */
 export function buildCursorRequest(model, body, stream, credentials) {
-  const messages = convertMessages(body.messages || []);
-
-  return {
-    ...body,
-    messages,
-  };
+  // Native /v1beta hints: keep only the allowed tools and add any response-format system
+  // guidance (shallow copy). Must run before convertMessages so the guidance is converted.
+  const hinted = applyGeminiV1betaHintsForNonGemini(body);
+  const messages = convertMessages(hinted.messages || []);
+  const result = { ...hinted, messages };
+  // Native /v1beta hints only serve Gemini-family egress.
+  deleteGeminiV1betaHints(result);
+  return result;
 }
 
 register(FORMATS.OPENAI, FORMATS.CURSOR, buildCursorRequest, null);

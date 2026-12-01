@@ -17,6 +17,7 @@ const { weightedStickyTargets, rrStickyTargets } =
   await import("../../open-sse/services/combo/rrState.ts");
 const core = await import("../../src/lib/db/core.ts");
 const settingsDb = await import("../../src/lib/db/settings.ts");
+const providersDb = await import("../../src/lib/db/providers.ts");
 const { resetAllComboMetrics } = await import("../../open-sse/services/comboMetrics.ts");
 const { resetAllCircuitBreakers, getCircuitBreaker } =
   await import("../../src/shared/utils/circuitBreaker.ts");
@@ -525,6 +526,130 @@ test("weighted sticky keeps a top-level step if one nested leaf remains availabl
   assert.equal(result.ok, true);
   assert.deepEqual(calls, ["oc/m3"]);
   assert.equal(weightedStickyTargets.get("weighted-nested-sticky")?.executionKey, step0Key);
+});
+
+// A system prompt plus active connections makes prompt-cache affinity bind each step to
+// `${executionKey}@${connectionId}`; sticky write-back must still use the step key.
+async function seedConnections(pools: Array<[string, number]>) {
+  for (const [provider, count] of pools) {
+    for (let index = 0; index < count; index += 1) {
+      await providersDb.createProviderConnection({
+        provider,
+        authType: "apikey",
+        apiKey: `sk-${provider}-${index}`,
+        name: `${provider}-${index}`,
+        isActive: true,
+        testStatus: "active",
+        priority: index + 1,
+      });
+    }
+  }
+}
+
+type TargetKey = { executionKey?: string };
+async function runWeightedAffinitySticky(
+  name: string,
+  draws: number[],
+  failModel: string | null,
+  checkSticky: (index: number) => void
+) {
+  const calls: string[] = [];
+  const boundKeys: string[] = [];
+  const secureRandom = await import("../../src/shared/utils/secureRandom.ts");
+  let request = 0;
+  secureRandom._setSecureRandomFloatSource(() => draws[request] ?? 0.5);
+  const combo = {
+    name,
+    strategy: "weighted",
+    models: [
+      { model: "openai/gpt-4o", weight: 50 },
+      { model: "anthropic/claude-3-haiku", weight: 50 },
+    ],
+    config: {
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fallbackDelayMs: 0,
+      stickyWeightedLimit: 2,
+      disableSessionStickiness: true,
+    },
+  };
+  try {
+    for (; request < draws.length; request += 1) {
+      const result = await handleComboChat({
+        body: {
+          messages: [
+            { role: "system", content: "You are a stable cached system prompt." },
+            { role: "user", content: `turn ${request}` },
+          ],
+        },
+        combo,
+        handleSingleModel: async (_body: unknown, modelStr: string, target?: TargetKey) => {
+          calls.push(modelStr);
+          boundKeys.push(String(target?.executionKey ?? ""));
+          return modelStr === failModel ? errorResponse(503, "down") : okResponse();
+        },
+        isModelAvailable: async () => true,
+        log: createLog(),
+        settings: null,
+        allCombos: null,
+      });
+      assert.equal(result.ok, true);
+      checkSticky(request);
+    }
+  } finally {
+    secureRandom._setSecureRandomFloatSource(null);
+  }
+  return { calls, boundKeys };
+}
+
+test("weighted sticky limit survives prompt-cache @connectionId binding", async () => {
+  await seedConnections([
+    ["openai", 1],
+    ["anthropic", 1],
+  ]);
+  const name = "weighted-affinity-sticky";
+  const step0Key = `${name}-model-1-openai-gpt-4o`;
+  const step1Key = `${name}-model-2-anthropic-claude-3-haiku`;
+  // Draws 2 and 4 would pick the other step; the sticky batch must override them.
+  const expectedSticky = [
+    { executionKey: step0Key, successCount: 1 },
+    undefined,
+    { executionKey: step1Key, successCount: 1 },
+    undefined,
+  ];
+  const { calls, boundKeys } = await runWeightedAffinitySticky(
+    name,
+    [0.1, 0.9, 0.9, 0.1],
+    null,
+    (index) => assert.deepEqual(weightedStickyTargets.get(name), expectedSticky[index])
+  );
+  assert.ok(
+    boundKeys.every((key) => key.includes("@")),
+    "every target is connection-bound"
+  );
+  assert.deepEqual(calls, [
+    "openai/gpt-4o",
+    "openai/gpt-4o",
+    "anthropic/claude-3-haiku",
+    "anthropic/claude-3-haiku",
+  ]);
+});
+
+test("weighted sticky follows fallback onto a multi-account @connectionId clone", async () => {
+  await seedConnections([
+    ["openai", 2],
+    ["anthropic", 1],
+  ]);
+  const name = "weighted-affinity-fallback";
+  const step0 = { executionKey: `${name}-model-1-openai-gpt-4o`, successCount: 1 };
+  const { calls } = await runWeightedAffinitySticky(
+    name,
+    [0.9, 0.9],
+    "anthropic/claude-3-haiku",
+    (index) => assert.deepEqual(weightedStickyTargets.get(name), index === 0 ? step0 : undefined)
+  );
+  // Request 2 draws the failing step again but sticks to the openai step instead.
+  assert.deepEqual(calls, ["anthropic/claude-3-haiku", "openai/gpt-4o", "openai/gpt-4o"]);
 });
 
 test("round-robin sticky clears unavailable sticky target before rotation", async () => {

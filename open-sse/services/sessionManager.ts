@@ -6,6 +6,8 @@
  */
 
 import { createHash } from "node:crypto";
+import { resolveTtlMsFromEnv } from "../utils/ttlFromEnv.ts";
+import { registerMemoryStoreInspector } from "../utils/heapPressure.ts";
 
 interface SessionEntry {
   createdAt: number;
@@ -41,8 +43,10 @@ const sessions = new Map<string, SessionEntry>();
 // Hard cap on active sessions to prevent memory exhaustion
 const MAX_SESSIONS = 200;
 
-// Auto-cleanup sessions older than 15 minutes (reduced from 30)
-const SESSION_TTL_MS = 15 * 60 * 1000;
+// Auto-cleanup sessions older than the TTL (15 minutes by default, reduced from 30).
+// Operators with long agent sessions can raise it via OMNIROUTE_SESSION_TTL_MIN
+// without a rebuild; anything but a whole positive integer keeps the default.
+const SESSION_TTL_MS = resolveTtlMsFromEnv("OMNIROUTE_SESSION_TTL_MIN", 15);
 const _cleanupTimer = setInterval(() => {
   const now = Date.now();
   // Evict expired sessions
@@ -196,6 +200,11 @@ export function getSessionInfo(sessionId: string | null): SessionEntry | null {
   if (!entry) return null;
   if (Date.now() - entry.lastActive > SESSION_TTL_MS) {
     sessions.delete(sessionId);
+    // #51: mirror the 60s sweep — never leave the expired id orphaned in a per-key set.
+    for (const [apiKeyId, sessionSet] of activeSessionsByKey) {
+      sessionSet.delete(sessionId);
+      if (sessionSet.size === 0) activeSessionsByKey.delete(apiKeyId);
+    }
     return null;
   }
   return { ...entry };
@@ -244,6 +253,9 @@ export function clearSessions(): void {
 
 // Map: apiKeyId → Set<sessionId>
 const activeSessionsByKey = new Map<string, Set<string>>();
+registerMemoryStoreInspector("sessionManager", () => ({
+  entries: sessions.size + activeSessionsByKey.size,
+}));
 
 /**
  * T08: Get the number of currently active sessions for an API key.

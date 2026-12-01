@@ -73,6 +73,11 @@ import { getCommandCodeUsage } from "./usage/command-code.ts";
 import { getQwenTokenPlanUsage } from "./usage/qwen-token-plan.ts";
 import { getConolUsage } from "./conolUsage.ts";
 import { getAgentrouterUsage } from "./usage/agentrouter.ts";
+import { getInferxUsage } from "./usage/inferx.ts";
+import { isInferxUsageConnection } from "@/shared/utils/inferxConnection";
+import { getKilocodeUsage } from "./usage/kilocode.ts";
+import { getMistralUsage } from "./usage/mistral.ts";
+import { getGeminiAiStudioUsage } from "./usage/gemini-ai-studio.ts";
 import {
   fetchGeminiCliUsage,
   getGeminiCliUsage,
@@ -154,6 +159,25 @@ export const USAGE_FETCHER_PROVIDERS = [
   "cnl",
   // AgentRouter (New-API) console balance (GET /api/user/self)
   "agentrouter",
+  // NOTE: "inferx" is dispatched below but intentionally NOT listed here — this
+  // list registers quota-preflight / strict-zero-cost routing fetchers, and the
+  // InferX credit balance is informational-only (Provider Limits dashboard).
+  // The other direct caller, src/lib/quota/saturationSignals.ts, short-circuits
+  // InferX to 0 saturation so the balance never reaches headroom / fairShare.
+  //
+  // "kilocode" is likewise dispatched below but intentionally NOT listed here for
+  // the same reason: its OAuth credit balance is informational-only, and Kilo also
+  // serves free/anonymous models, so a $0 balance must never gate routing.
+  // saturationSignals.ts short-circuits kilocode to 0 saturation too.
+  //
+  // "mistral" is likewise dispatched below but intentionally NOT listed here: its
+  // Vibe / API Studio monthly budget is strictly informational-only and must never
+  // register a preflight genericQuotaFetcher (a PAYG org keeps serving past 100%).
+  // saturationSignals.ts short-circuits mistral to 0 saturation as well.
+  //
+  // "gemini" (Google AI Studio) is likewise dispatched below for Provider Limits
+  // usage visibility only (self-tracked RPM/TPM/RPD from local usage_history) and
+  // intentionally NOT listed here so it never registers a quota-preflight fetcher.
 ] as const;
 
 export type UsageFetcherProvider = (typeof USAGE_FETCHER_PROVIDERS)[number];
@@ -165,7 +189,12 @@ export type UsageFetcherProvider = (typeof USAGE_FETCHER_PROVIDERS)[number];
  */
 export async function getUsageForProvider(
   connection: UsageProviderConnection,
-  options: { forceRefresh?: boolean } = {}
+  options: {
+    forceRefresh?: boolean;
+    model?: string;
+    now?: Date | number | string;
+    nowMs?: number;
+  } = {}
 ) {
   const { id, provider, accessToken, apiKey, providerSpecificData, projectId, email } = connection;
 
@@ -269,7 +298,24 @@ export async function getUsageForProvider(
       return await getConolUsage(apiKey || accessToken, providerSpecificData);
     case "agentrouter":
       return await getAgentrouterUsage(id, connection);
+    case "inferx":
+      return await getInferxUsage(connection);
+    case "kilocode":
+      // Kilo Code OAuth credit balance (informational-only; not in the routing
+      // list above — Kilo also serves free/anonymous models, so a $0 balance must
+      // never disqualify the connection). correctness: see saturationSignals.ts.
+      return await getKilocodeUsage(connection);
+    case "mistral":
+    case "mistral-vibe":
+      // Mistral billing budget (informational-only; not in the routing list above).
+      return await getMistralUsage(connection, options);
+    case "gemini":
+      // Google AI Studio self-tracked RPM/TPM/RPD usage (visibility-only; not in
+      // the routing list above).
+      return await getGeminiAiStudioUsage(id || "", connection, options);
     default:
+      // InferX via an OpenAI-compatible node (dynamic `openai-compatible-*` id).
+      if (isInferxUsageConnection(connection)) return await getInferxUsage(connection);
       return { message: `Usage API not implemented for ${provider}` };
   }
 }
@@ -301,6 +347,7 @@ export const __testing = {
   getFirecrawlUsage,
   getCommandCodeUsage,
   getVertexUsage,
+  getGeminiAiStudioUsage,
   getMiniMaxAuthErrorMessage,
   getMiniMaxErrorSummary,
   mapCodeAssistSubscriptionToPlanLabel,

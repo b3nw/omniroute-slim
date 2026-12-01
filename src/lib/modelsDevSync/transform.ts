@@ -3,12 +3,15 @@
  *
  * Extracted verbatim from modelsDevSync.ts. Holds the models.dev data-model
  * types, the provider-id mapping table, and the raw→OmniRoute transform
- * functions. Zero imports, no DB access, no module state — pure functions and
- * static data. The host (modelsDevSync.ts) imports these for its sync
- * orchestration and re-exports the originally-public symbols.
+ * functions. Only imports the static models.dev provider-map extension stub; no
+ * DB access, no module state — pure functions and static data. The host
+ * (modelsDevSync.ts) imports these for its sync orchestration and re-exports
+ * the originally-public symbols.
  *
  * @module lib/modelsDevSync/transform
  */
+
+import { privateModelsDevProviderMap } from "@/extensions/modelsDevProviders";
 
 export type PricingEntry = {
   input: number;
@@ -109,7 +112,7 @@ export type ModelsDevData = Record<string, ModelsDevProvider>;
 // We map each models.dev provider to ALL OmniRoute identifiers that should receive
 // its pricing/capability data.
 
-export const MODELS_DEV_PROVIDER_MAP: Record<string, string[]> = {
+const BUILTIN_MODELS_DEV_PROVIDER_MAP: Record<string, string[]> = {
   // Major providers
   openai: ["openai", "cx"], // cx = Codex (uses OpenAI models)
   anthropic: ["anthropic", "cc"], // cc = Claude Code
@@ -120,7 +123,7 @@ export const MODELS_DEV_PROVIDER_MAP: Record<string, string[]> = {
   deepseek: ["deepseek", "if"], // if = Qoder (routes through DeepSeek)
   groq: ["groq"],
   xai: ["xai"],
-  mistral: ["mistral"],
+  mistral: ["mistral", "mistral-vibe"],
   togetherai: ["together", "openrouter"],
   together_ai: ["together", "openrouter"],
   "fireworks-ai": ["fireworks"],
@@ -174,6 +177,17 @@ export const MODELS_DEV_PROVIDER_MAP: Record<string, string[]> = {
   github: ["gh", "github"],
   // Fallback: if no mapping exists, use the models.dev ID as-is
 };
+
+// Extension targets (src/extensions/modelsDevProviders.ts) are appended, never replacing built-ins.
+export const MODELS_DEV_PROVIDER_MAP: Record<string, string[]> = {
+  ...BUILTIN_MODELS_DEV_PROVIDER_MAP,
+};
+for (const [modelsDevId, omniIds] of Object.entries(privateModelsDevProviderMap)) {
+  const existing = Object.hasOwn(MODELS_DEV_PROVIDER_MAP, modelsDevId)
+    ? MODELS_DEV_PROVIDER_MAP[modelsDevId]
+    : [];
+  MODELS_DEV_PROVIDER_MAP[modelsDevId] = [...new Set([...existing, ...omniIds])];
+}
 
 /**
  * Map a models.dev provider ID to OmniRoute provider IDs.

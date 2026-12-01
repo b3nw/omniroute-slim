@@ -13,10 +13,13 @@ import {
   matchesProviderFilter,
   buildProviderOptions,
   compareQuotaConnections,
+  getConnectionQuotaStatus,
+  getConnectionSoonestResetMs,
+  getCutoffEditableQuotas,
+  shouldAutoRefreshQuota,
 } from "./utils";
 import Card from "@/shared/components/Card";
 import { CardSkeleton } from "@/shared/components/Loading";
-import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { pickDisplayValue } from "@/shared/utils/maskEmail";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { useNotificationStore } from "@/store/notificationStore";
@@ -32,7 +35,10 @@ import { formatAutoRefreshCountdown } from "./formatters";
 import { translateUsageOrFallback, type UsageTranslationValues } from "./i18nFallback";
 import { compareTr } from "@/shared/utils/turkishText";
 import { fetchWithTimeout } from "@/shared/utils/fetchTimeout";
-import { isProviderQuotaVisible } from "@/shared/utils/providerQuotaVisibility";
+import {
+  isProviderQuotaVisible,
+  isQuotaDashboardConnection,
+} from "@/shared/utils/providerQuotaVisibility";
 
 // Bound the two first-paint requests so a stalled connection cannot wedge
 // `initialLoading` on `true` and freeze the quota page on its skeleton forever
@@ -69,44 +75,6 @@ function getPurchaseType(authType: string | undefined, tierKey: string): Purchas
     return "oauth-sub";
   }
   return "oauth-free";
-}
-
-function getWorstStatus(quotas: any[] | undefined): StatusKey {
-  if (!quotas || quotas.length === 0) return "empty";
-  let worst: "ok" | "alert" = "ok";
-  for (const q of quotas) {
-    const pct = q.unlimited ? 100 : (q.remainingPercentage ?? calculatePercentage(q.used, q.total));
-    if (pct <= QUOTA_BAR_YELLOW_THRESHOLD) return "critical";
-    if (pct <= QUOTA_BAR_GREEN_THRESHOLD && worst === "ok") worst = "alert";
-  }
-  return worst;
-}
-
-function getSoonestResetMs(quotas: any[] | undefined): number {
-  if (!quotas || quotas.length === 0) return Number.POSITIVE_INFINITY;
-  const now = Date.now();
-  let soonest = Number.POSITIVE_INFINITY;
-  for (const q of quotas) {
-    if (!q?.resetAt) continue;
-    const ts = new Date(q.resetAt).getTime();
-    if (Number.isFinite(ts) && ts > now && ts < soonest) soonest = ts;
-  }
-  return soonest;
-}
-
-function shouldAutoRefreshQuota(provider: string, cached: any): boolean {
-  const quotas = cached?.quotas;
-  if (!Array.isArray(quotas) || quotas.length === 0) return true;
-  if (provider !== "antigravity" && provider !== "agy") return false;
-
-  return quotas.some(
-    (q: any) =>
-      q &&
-      typeof q.modelKey === "string" &&
-      q.modelKey.startsWith("gemini-") &&
-      !q.isCredits &&
-      q.quotaSource !== "retrieveUserQuota"
-  );
 }
 
 const getQuotaBarWidthClass = (pct: number) => {
@@ -345,6 +313,12 @@ export default function ProviderLimits({
         nextQuotaData[conn.id] = {
           quotas: parseQuotaData(conn.provider, cached),
           plan: cached.plan || null,
+          model:
+            typeof cached.model === "string" && cached.model.trim() ? cached.model.trim() : null,
+          modelQuotas:
+            cached.modelQuotas && typeof cached.modelQuotas === "object"
+              ? cached.modelQuotas
+              : null,
           message: cached.message || null,
           raw: cached,
         };
@@ -426,6 +400,9 @@ export default function ProviderLimits({
           [connectionId]: {
             quotas: parsedQuotas,
             plan: data.plan || null,
+            model: typeof data.model === "string" && data.model.trim() ? data.model.trim() : null,
+            modelQuotas:
+              data.modelQuotas && typeof data.modelQuotas === "object" ? data.modelQuotas : null,
             message: data.message || null,
             raw: data,
             stale: data._stale ? { since: data._staleSince, reason: data._staleReason } : null,
@@ -527,10 +504,7 @@ export default function ProviderLimits({
   const filteredConnections = useMemo(
     () =>
       connections.filter(
-        (conn) =>
-          isProviderQuotaVisible(conn) &&
-          USAGE_SUPPORTED_PROVIDERS.includes(conn.provider) &&
-          (conn.authType === "oauth" || conn.authType === "apikey")
+        (conn) => isProviderQuotaVisible(conn) && isQuotaDashboardConnection(conn)
       ),
     [connections]
   );
@@ -591,10 +565,10 @@ export default function ProviderLimits({
   const statusByConnection = useMemo(() => {
     const out: Record<string, StatusKey> = {};
     for (const conn of sortedConnections) {
-      out[conn.id] = getWorstStatus(visibleQuotaData[conn.id]?.quotas);
+      out[conn.id] = getConnectionQuotaStatus(conn, visibleQuotaData[conn.id], quotaVisibility);
     }
     return out;
-  }, [sortedConnections, visibleQuotaData]);
+  }, [sortedConnections, visibleQuotaData, quotaVisibility]);
 
   const purchaseTypeCounts = useMemo(() => {
     const counts: Record<PurchaseTypeKey, number> = {
@@ -681,8 +655,8 @@ export default function ProviderLimits({
           const sx = statusRank[statusByConnection[x.id] || "empty"];
           const sy = statusRank[statusByConnection[y.id] || "empty"];
           if (sx !== sy) return sx - sy;
-          const rx = getSoonestResetMs(visibleQuotaData[x.id]?.quotas);
-          const ry = getSoonestResetMs(visibleQuotaData[y.id]?.quotas);
+          const rx = getConnectionSoonestResetMs(x, visibleQuotaData[x.id], quotaVisibility);
+          const ry = getConnectionSoonestResetMs(y, visibleQuotaData[y.id], quotaVisibility);
           return rx - ry;
         },
       })
@@ -698,10 +672,12 @@ export default function ProviderLimits({
     envFilter,
     providerFilter,
     visibleQuotaData,
+    quotaVisibility,
   ]);
 
   // Distinct provider keys present in the current connection set (after the
-  // upstream OAuth/api-key + USAGE_SUPPORTED_PROVIDERS filter), sorted via
+  // upstream isQuotaDashboardConnection filter; InferX compatible nodes report
+  // as `inferx` via getQuotaProviderKey), sorted via
   // the i18n-aware comparator so the dropdown follows the locale's collation.
   const providerOptions = useMemo(
     () => buildProviderOptions(sortedConnections, compareTr),
@@ -1087,9 +1063,8 @@ export default function ProviderLimits({
           renderInlineQuotaSummary={(quota) => renderInlineQuotaSummary(quota.quotas)}
           onRefresh={refreshProvider}
           onOpenCutoff={(conn) => {
-            const windows = (visibleQuotaData[conn.id]?.quotas || []).filter(
-              (q: any) => q && typeof q.name === "string" && !q.isCredits
-            );
+            // Same predicate as computeCanEditCutoff (informational windows excluded).
+            const windows = getCutoffEditableQuotas(visibleQuotaData[conn.id]?.quotas || []);
             setCutoffModalWindows(windows);
             setCutoffModalConn(conn);
           }}

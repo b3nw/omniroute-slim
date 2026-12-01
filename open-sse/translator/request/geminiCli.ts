@@ -4,6 +4,25 @@ import {
   applySystemTransformPipeline,
   PROVIDER_GEMINI_CLI,
 } from "../../services/systemTransforms.ts";
+import { readGeminiToolConfigHint } from "../helpers/geminiV1betaHints.ts";
+import {
+  clampThinkingConfigLevelIfUnsupported,
+  isGemini3,
+  supportsGemini3MinimalThinking,
+} from "../helpers/geminiThinkingAdaptation.ts";
+import {
+  applyGeminiCliV1betaConfig,
+  parseAssistantContentParts,
+  parseContentParts,
+  readGeminiCliThinkingHint,
+} from "./geminiCli/v1betaParity.ts";
+
+export {
+  clampThinkingConfigLevelIfUnsupported,
+  isGemini3,
+  parseContentParts,
+  supportsGemini3MinimalThinking,
+};
 
 export type OpenAIChatRequest = Record<string, unknown>;
 
@@ -126,13 +145,6 @@ export function mapModelToGeminiCliWire(model: string): string {
   const rawModel = model.includes("/") ? (model.split("/").pop() ?? model) : model;
   const baseModel = rawModel.replace(/:thinking$/, "");
   return CCPA_AI_MODEL_MAPPINGS[baseModel] || baseModel;
-}
-
-export function isGemini3(model: string): boolean {
-  if (!model || typeof model !== "string") return false;
-  const rawModel = model.includes("/") ? (model.split("/").pop() ?? model) : model;
-  const baseModel = rawModel.replace(/:thinking$/, "");
-  return baseModel.startsWith("gemini-3-") || baseModel.startsWith("gemini-3.");
 }
 
 export function needsThoughtSignature(model: string): boolean {
@@ -727,52 +739,6 @@ export function transformToolSchemas(tools: unknown[], model = ""): Array<Record
   return transformedDeclarations;
 }
 
-export function parseContentParts(content: unknown): Array<Record<string, unknown>> {
-  const parts: Array<Record<string, unknown>> = [];
-  if (typeof content === "string") {
-    if (content) {
-      parts.push({ text: content });
-    }
-    return parts;
-  }
-
-  if (!Array.isArray(content)) return parts;
-
-  for (const item of content) {
-    if (!item || typeof item !== "object") continue;
-    const itemObj = item as Record<string, unknown>;
-
-    if (itemObj.type === "text" || typeof itemObj.text === "string") {
-      const text = typeof itemObj.text === "string" ? itemObj.text : "";
-      if (text) {
-        parts.push({ text });
-      }
-      continue;
-    }
-
-    if (itemObj.type === "image_url") {
-      const img = (itemObj.image_url || {}) as Record<string, unknown>;
-      const url = typeof img.url === "string" ? img.url : "";
-      if (url.startsWith("data:")) {
-        const commaIdx = url.indexOf(",");
-        if (commaIdx !== -1) {
-          const mimePart = url.slice(5, commaIdx);
-          const data = url.slice(commaIdx + 1);
-          const mimeType = mimePart.split(";")[0] || "image/png";
-          parts.push({
-            inlineData: {
-              mimeType,
-              data,
-            },
-          });
-        }
-      }
-    }
-  }
-
-  return parts;
-}
-
 export function fixToolResponseGrouping(
   contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>
 ): Array<{ role: string; parts: Array<Record<string, unknown>> }> {
@@ -1010,18 +976,24 @@ export function handleReasoningParameters(
   payload: Record<string, unknown>,
   model: string
 ): Record<string, unknown> | null {
-  const genConfig = (payload.generationConfig || {}) as Record<string, unknown>;
-  const thinkingConfig = payload.thinkingConfig || genConfig.thinkingConfig;
-  if (thinkingConfig && typeof thinkingConfig === "object") {
-    return thinkingConfig as Record<string, unknown>;
-  }
-
   const rawModel = model.includes("/") ? (model.split("/").pop() ?? model) : model;
   const hasThinkingSuffix = rawModel.endsWith(":thinking");
   const baseModel = rawModel.replace(/:thinking$/, "");
+
+  const genConfig = (payload.generationConfig || {}) as Record<string, unknown>;
+  const thinkingConfig =
+    payload.thinkingConfig || genConfig.thinkingConfig || readGeminiCliThinkingHint(payload, model);
+  if (thinkingConfig && typeof thinkingConfig === "object") {
+    return clampThinkingConfigLevelIfUnsupported(
+      thinkingConfig as Record<string, unknown>,
+      baseModel
+    );
+  }
+
   const isGem25 = baseModel.includes("gemini-2.5");
   const isGem3 = isGemini3(baseModel);
   const isGem3Flash = isGem3 && baseModel.toLowerCase().includes("flash");
+  const minimalSupported = isGem3 && supportsGemini3MinimalThinking(baseModel);
 
   if (!isGem25 && !isGem3) return null;
 
@@ -1073,17 +1045,12 @@ export function handleReasoningParameters(
     effort = "disable";
   }
 
-  // Handle explicit disable
+  // Handle explicit disable. Gemini 3 cannot fully disable thinking: use the lowest
+  // level the model accepts (models that reject THINKING_LEVEL_MINIMAL get "low").
   if (explicitDisabled) {
-    if (isGem3Flash) {
-      return {
-        thinkingLevel: "minimal",
-        include_thoughts: true,
-      };
-    }
     if (isGem3) {
       return {
-        thinkingLevel: "low",
+        thinkingLevel: minimalSupported ? "minimal" : "low",
         include_thoughts: true,
       };
     }
@@ -1100,7 +1067,10 @@ export function handleReasoningParameters(
       // Unspecified effort: `:thinking` opts into high; otherwise a cheaper default
       // keeps first-byte latency inside the Gemini CLI first-byte deadline.
       thinkingLevel = hasThinkingSuffix ? "high" : getDefaultGemini3FlashThinkingLevel();
-    } else if (effort === "minimal" || effort === "low") {
+      if (thinkingLevel === "minimal" && !minimalSupported) thinkingLevel = "low";
+    } else if (effort === "minimal") {
+      thinkingLevel = minimalSupported ? "minimal" : "low";
+    } else if (effort === "low") {
       thinkingLevel = "low";
     } else if (effort === "low_medium" || effort === "medium") {
       thinkingLevel = "medium";
@@ -1286,7 +1256,7 @@ export function transformMessages(
         contents.push(turn);
       }
     } else if (role === "assistant") {
-      const parts = parseContentParts(content);
+      const parts = parseAssistantContentParts(msg);
       if (Array.isArray(msg.tool_calls)) {
         let firstFuncInMsg = true;
         for (const tc of msg.tool_calls) {
@@ -1454,6 +1424,7 @@ export function translateChatRequestToGeminiCli(
   if (typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0) {
     genConfig.maxOutputTokens = rawMaxTokens;
   }
+  applyGeminiCliV1betaConfig(genConfig, request);
 
   const thinkingConfig = handleReasoningParameters(request, model);
   if (thinkingConfig) {
@@ -1583,7 +1554,12 @@ export function translateChatRequestToGeminiCli(
     }
   }
 
-  const toolConfig = translateToolChoice(request.tool_choice, model);
+  const toolConfig =
+    readGeminiToolConfigHint(request, (name) =>
+      isGem3 && isGeminiCliLegacyToolPrefixEnabled()
+        ? `${GEMINI3_TOOL_PREFIX}${GEMINI3_TOOL_RENAMES[name] || name}`
+        : name
+    ) ?? translateToolChoice(request.tool_choice, model);
 
   const metadata =
     request.metadata && typeof request.metadata === "object"

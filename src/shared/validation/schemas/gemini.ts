@@ -1,55 +1,70 @@
 import { z } from "zod";
-import {
-  ACCOUNT_FALLBACK_STRATEGY_VALUES,
-  ROUTING_STRATEGY_VALUES,
-} from "@/shared/constants/routingStrategies";
-import { SUPPORTED_BATCH_ENDPOINTS } from "@/shared/constants/batchEndpoints";
-import { MAX_REQUEST_BODY_LIMIT_MB, MIN_REQUEST_BODY_LIMIT_MB } from "@/shared/constants/bodySize";
-import { COMBO_CONFIG_MODES } from "@/shared/constants/comboConfigMode";
-import { providerAllowsOptionalApiKey } from "@/shared/constants/providers";
-import { HIDEABLE_SIDEBAR_ITEM_IDS } from "@/shared/constants/sidebarVisibility";
-import {
-  isForbiddenUpstreamHeaderName,
-  isForbiddenCustomHeaderName,
-} from "@/shared/constants/upstreamHeaders";
-import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
 
+/**
+ * Null-safe numeric field for Gemini `generationConfig`. SDKs serialize unset
+ * options as `null`, which `z.coerce.number()` turned into `0` (and booleans into
+ * `0`/`1`). `null`/`undefined` mean "unset"; finite numbers and non-empty numeric
+ * strings are accepted; booleans, empty/whitespace strings, NaN and Infinity are
+ * rejected.
+ */
+function optionalNumber(options: { int?: boolean; min?: number } = {}) {
+  return z
+    .unknown()
+    .transform((value, ctx) => {
+      if (value === null || value === undefined) return undefined;
+      const parsed =
+        typeof value === "number"
+          ? value
+          : typeof value === "string" && value.trim() !== ""
+            ? Number(value)
+            : Number.NaN;
+      const fail = (message: string) => {
+        ctx.addIssue({ code: "custom", message });
+        return z.NEVER;
+      };
+      if (!Number.isFinite(parsed)) return fail("Expected a finite number");
+      if (options.int && !Number.isInteger(parsed)) return fail("Expected an integer");
+      if (options.min !== undefined && parsed < options.min) {
+        return fail(`Expected a number >= ${options.min}`);
+      }
+      return parsed;
+    })
+    .optional();
+}
 
 export const geminiPartSchema = z
   .object({
-    text: z.string().optional(),
+    text: z.string().nullish(),
   })
   .catchall(z.unknown());
 
 export const geminiContentSchema = z
   .object({
-    role: z.string().optional(),
-    parts: z.array(geminiPartSchema).optional(),
+    role: z.string().nullish(),
+    parts: z.array(geminiPartSchema).nullish(),
   })
   .catchall(z.unknown());
+
+const geminiSystemInstructionSchema = z.union([z.string(), geminiContentSchema]).nullish();
 
 export const v1betaGeminiGenerateSchema = z
   .object({
     contents: z.array(geminiContentSchema).optional(),
-    systemInstruction: z
-      .object({
-        parts: z.array(geminiPartSchema).optional(),
-      })
-      .catchall(z.unknown())
-      .optional(),
+    systemInstruction: geminiSystemInstructionSchema,
+    system_instruction: geminiSystemInstructionSchema,
     generationConfig: z
       .object({
         stream: z.boolean().optional(),
-        maxOutputTokens: z.coerce.number().int().min(1).optional(),
-        temperature: z.coerce.number().optional(),
-        topP: z.coerce.number().optional(),
+        maxOutputTokens: optionalNumber({ int: true, min: 1 }),
+        temperature: optionalNumber(),
+        topP: optionalNumber(),
       })
       .catchall(z.unknown())
-      .optional(),
+      .nullish(),
   })
   .catchall(z.unknown())
   .superRefine((value, ctx) => {
-    if (!value.contents && !value.systemInstruction) {
+    if (!value.contents && !value.systemInstruction && !value.system_instruction) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "contents or systemInstruction is required",

@@ -14,6 +14,12 @@ import { getProviderConnections } from "@/lib/db/providers";
 import { getProviderNodes } from "@/models";
 import { matchesSearch } from "@/shared/utils/turkishText";
 import { detectFormatFromEndpoint } from "@omniroute/open-sse/services/provider.ts";
+import {
+  isInternalCallLogRow,
+  matchesAnyCallLogCategory,
+  parseComboFilter,
+} from "@/lib/usage/callLogs/classification";
+import { parseExcludedCategoriesParam } from "@/shared/utils/callLogCategories";
 
 type CallLogListRowsInput = {
   logs: any[];
@@ -58,6 +64,32 @@ function rowPriority(row: any): number {
 }
 
 /**
+ * JS mirror of the `hideInternal` / `excludeCategories` SQL predicates in getCallLogs(),
+ * so in-memory active/completed rows are hidden exactly like persisted rows.
+ */
+function rowPassesVisibilityFilters(row: any, filter: Record<string, any>): boolean {
+  if (filter.hideInternal === true && isInternalCallLogRow(row ?? {})) return false;
+  if (filter.excludeCategories?.length > 0) {
+    return !matchesAnyCallLogCategory(row ?? {}, filter.excludeCategories);
+  }
+  return true;
+}
+
+/**
+ * JS mirror of getCallLogs()' `model` filter (`cl.model` OR `cl.requested_model`) and
+ * `combo` filter (`combo=1` = any combo, otherwise a combo-name substring).
+ */
+function rowMatchesModelAndCombo(row: any, filter: Record<string, any>): boolean {
+  const modelTerm = filter.model ? String(filter.model) : "";
+  if (modelTerm && !matchesSearch(row?.model || "", modelTerm)) {
+    if (!matchesSearch(row?.requestedModel || "", modelTerm)) return false;
+  }
+  const comboFilter = parseComboFilter(filter.combo);
+  if (comboFilter === true) return Boolean(row?.comboName);
+  return comboFilter === null || matchesSearch(row?.comboName || "", comboFilter);
+}
+
+/**
  * Applies the active filter predicates to a single merged call-log row.
  *
  * `getCallLogs()` already filters the persisted DB rows server-side, but the
@@ -81,9 +113,7 @@ export function rowMatchesFilter(row: any, filter: Record<string, any>): boolean
     if (Number(row?.status) !== Number(filter.status)) return false;
   }
 
-  if (filter.model && !matchesSearch(row?.model || "", String(filter.model))) {
-    return false;
-  }
+  if (!rowMatchesModelAndCombo(row, filter)) return false;
   if (filter.provider && !matchesSearch(row?.provider || "", String(filter.provider))) {
     return false;
   }
@@ -93,15 +123,13 @@ export function rowMatchesFilter(row: any, filter: Record<string, any>): boolean
   if (filter.apiKey && !matchesSearch(row?.apiKeyName || "", String(filter.apiKey))) {
     return false;
   }
-  if (filter.combo && !matchesSearch(row?.comboName || "", String(filter.combo))) {
-    return false;
-  }
   if (
     filter.correlationId &&
     !matchesSearch(row?.correlationId || "", String(filter.correlationId))
   ) {
     return false;
   }
+  if (!rowPassesVisibilityFilters(row, filter)) return false;
   if (filter.search) {
     const term = String(filter.search);
     const tokens = term.split(/\s+/).filter(Boolean);
@@ -112,11 +140,14 @@ export function rowMatchesFilter(row: any, filter: Record<string, any>): boolean
 
     const haystack = [
       row?.model,
+      row?.requestedModel,
       row?.provider,
       row?.providerDisplay,
       row?.account,
       row?.apiKeyName,
       row?.comboName,
+      row?.comboStepId,
+      row?.comboExecutionKey,
       row?.correlationId,
       row?.error,
       row?.path,
@@ -185,6 +216,7 @@ export function buildCallLogListRows({
       comboName: null,
       error: null,
       correlationId: detail.correlationId || null,
+      requestType: detail.requestType ?? null,
       active: true,
     });
   }
@@ -367,6 +399,7 @@ export function buildCallLogListRows({
       comboName: null,
       error: detail.error || null,
       correlationId: detail.correlationId || null,
+      requestType: detail.requestType ?? null,
       active: false,
       completed: true,
       completedAt: completedAt ? new Date(completedAt).toISOString() : null,
@@ -382,6 +415,14 @@ export function buildCallLogListRows({
     // Within same priority, newest first
     return rowTimestampMs(b) - rowTimestampMs(a);
   });
+}
+
+/** /dashboard/logs persistent filters (applied in SQL and to in-memory rows). */
+function applyVisibilityFilterParams(filter: Record<string, any>, searchParams: URLSearchParams) {
+  const hideInternal = searchParams.get("hideInternal");
+  if (hideInternal === "1" || hideInternal === "true") filter.hideInternal = true;
+  const excludeCategories = parseExcludedCategoriesParam(searchParams.get("excludeCategories"));
+  if (excludeCategories.length > 0) filter.excludeCategories = excludeCategories;
 }
 
 export async function GET(request: Request) {
@@ -405,6 +446,7 @@ export async function GET(request: Request) {
     // Home Recent Requests feed sets excludeTests=1 so connection-test probe rows
     // are dropped at the SQL layer (before LIMIT), not client-side after slicing.
     if (searchParams.get("excludeTests") === "1") filter.excludeTests = true;
+    applyVisibilityFilterParams(filter, searchParams);
 
     const [logs, connections, providerNodes] = await Promise.all([
       getCallLogs(filter),

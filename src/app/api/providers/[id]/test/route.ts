@@ -2,11 +2,11 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
-import { updateProviderConnection } from "@/lib/db/providers";
+import { activateInitialConnectionIfUnchanged, updateProviderConnection } from "@/lib/db/providers";
 import { isCloudEnabled, resolveProxyForConnection } from "@/lib/db/settings";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { syncToCloud } from "@/lib/cloudSync";
-import { validateProviderApiKey } from "@/lib/providers/validation";
+import { allowLocalSpawnForRequest, validateProviderApiKey } from "@/lib/providers/validation";
 import { getCliRuntimeStatus } from "@/shared/services/cliRuntime";
 import { buildQoderCliNotFoundHint } from "@omniroute/open-sse/services/qoderCliResolve.ts";
 // Use the shared open-sse token refresh with built-in dedup/race-condition cache
@@ -38,7 +38,8 @@ import * as retirement from "@/lib/providers/chatgptWebRetirementResponse";
 // Match the API-key path's 30s timeout so a hung OAuth upstream cannot block the test queue.
 const OAUTH_TEST_TIMEOUT_MS = 30_000;
 
-import { CLI_RUNTIME_PROVIDER_MAP } from "./cliRuntimeProviderMap";
+import { CLI_RUNTIME_PROVIDER_MAP, hasQoderToken } from "./cliRuntimeProviderMap";
+import { testChatGptConnection, chatGptReauthUpdate } from "./chatgptTest";
 
 /** POST body is optional; when present, only known fields are validated. */
 const providerConnectionTestBodySchema = z.object({
@@ -154,22 +155,9 @@ export function classifyFailure({
   );
 }
 
-function hasQoderToken(connection: any): boolean {
-  if (typeof connection?.apiKey === "string" && connection.apiKey.trim().length > 0) return true;
-  const psd = connection?.providerSpecificData;
-  if (psd && typeof psd === "object") {
-    const pat =
-      (psd as Record<string, unknown>).personalAccessToken ??
-      (psd as Record<string, unknown>).pat ??
-      (psd as Record<string, unknown>).accessToken;
-    if (typeof pat === "string" && pat.trim().length > 0) return true;
-  }
-  return false;
-}
-
-async function getProviderRuntimeStatus(connection: any) {
+// Runtime diagnoses that need no CLI process, so they are safe for remote callers too.
+function getSpawnFreeRuntimeDiagnosis(connection: any) {
   const provider = typeof connection?.provider === "string" ? connection.provider : "";
-  let toolId = CLI_RUNTIME_PROVIDER_MAP[provider];
 
   // Issue #2247: detect Qoder in OAuth/CLI-flavored mode with a PAT pasted
   // BEFORE the CLI-runtime early-return below, otherwise the disambiguation
@@ -189,7 +177,15 @@ async function getProviderRuntimeStatus(connection: any) {
       error: message,
     };
   }
+  return null;
+}
 
+async function getProviderRuntimeStatus(connection: any) {
+  const spawnFreeDiagnosis = getSpawnFreeRuntimeDiagnosis(connection);
+  if (spawnFreeDiagnosis) return spawnFreeDiagnosis;
+
+  const provider = typeof connection?.provider === "string" ? connection.provider : "";
+  let toolId = CLI_RUNTIME_PROVIDER_MAP[provider];
   if (provider === "qoder" && connection?.authType !== "apikey") {
     toolId = null;
   }
@@ -420,6 +416,7 @@ export async function testOAuthConnection(
   connection: any,
   timeoutMs: number = OAUTH_TEST_TIMEOUT_MS
 ) {
+  if (connection.provider === "chatgpt") return testChatGptConnection(connection, classifyFailure);
   const config = OAUTH_TEST_CONFIG[connection.provider];
 
   if (!config) {
@@ -923,7 +920,7 @@ export async function testOAuthConnection(
 /**
  * Test API key connection
  */
-async function testApiKeyConnection(connection: any) {
+async function testApiKeyConnection(connection: any, allowLocalSpawn = true) {
   const requiresApiKey = !providerAllowsOptionalApiKey(connection.provider);
   if (requiresApiKey && !connection.apiKey) {
     const error = "Missing API key";
@@ -938,10 +935,13 @@ async function testApiKeyConnection(connection: any) {
     provider: connection.provider,
     apiKey: connection.apiKey,
     providerSpecificData: connection.providerSpecificData,
+    allowLocalSpawn,
   });
 
-  if (result.unsupported) {
-    const error = "Provider test not supported";
+  // A validator that ran no credential probe (unsupported provider, or a local-CLI probe
+  // refused for a remote caller) is neutral: testSingleConnection must not mark it errored.
+  if (result.unsupported || result.skipped) {
+    const error = result.error || "Provider test not supported";
     return {
       valid: false,
       skipped: true,
@@ -962,9 +962,27 @@ async function testApiKeyConnection(connection: any) {
  * Core test logic — reusable by test-batch without HTTP self-calls.
  * @param {string} connectionId
  * @param {string} validationModelId Optional custom model ID to test connection with
+ * @param options.allowLocalSpawn false for remote-reachable callers so a validator never
+ *   starts a local CLI on their behalf (see allowLocalSpawnForRequest); internal callers
+ *   keep the permissive default.
+ * @param options.isInitialConnection true only for the auto-test POST /api/providers runs on a
+ *   connection it just created; false for operator-initiated re-tests. A skipped probe may
+ *   activate a connection only when this is exactly true (initial creation) — never for
+ *   batch/re-test/internal callers, and never an existing disabled credential.
+ * @param options.onboardingToken the single-use token createProviderConnection minted for the
+ *   row; activation on a skip is an atomic compare-and-set against it, so any write to the row
+ *   since creation (operator disable/edit, re-add of an existing credential) refuses it.
  * @returns {Promise<object>} Test result (same shape as the JSON response)
  */
-export async function testSingleConnection(connectionId: string, validationModelId?: string) {
+export async function testSingleConnection(
+  connectionId: string,
+  validationModelId?: string,
+  options: {
+    allowLocalSpawn?: boolean;
+    isInitialConnection?: boolean;
+    onboardingToken?: string;
+  } = {}
+) {
   const connection = await getCachedProviderConnectionById(connectionId);
 
   if (!connection) {
@@ -1007,7 +1025,12 @@ export async function testSingleConnection(connectionId: string, validationModel
 
   let result;
   const startTime = Date.now();
-  const runtime = await getProviderRuntimeStatus(connection);
+  // The CLI runtime healthcheck executes the binary, which a remote caller must never trigger
+  // (Hard Rules #15/#17); the validator then applies its own locality guard.
+  const runtime =
+    options.allowLocalSpawn === false
+      ? getSpawnFreeRuntimeDiagnosis(connection)
+      : await getProviderRuntimeStatus(connection);
 
   // Codex app-server connections carry no validatable OpenAI token (the codex
   // app-server process self-manages its own OAuth). Probe the app-server's
@@ -1038,7 +1061,7 @@ export async function testSingleConnection(connectionId: string, validationModel
         }
       : connection;
     result = await runWithProxyContext(proxyInfo?.proxy || null, () =>
-      testApiKeyConnection(enrichedConnection)
+      testApiKeyConnection(enrichedConnection, options.allowLocalSpawn ?? true)
     );
   } else {
     result = await runWithProxyContext(proxyInfo?.proxy || null, () =>
@@ -1051,15 +1074,38 @@ export async function testSingleConnection(connectionId: string, validationModel
   // Unsupported validation capability is neutral: the probe established that
   // this provider cannot be verified through the generic test surface, not
   // that its credential is invalid. Do not mutate persisted credential health
-  // (testStatus/lastError/etc.) — but DO activate it if it isn't already: a
-  // connection that can never be health-checked would otherwise stay hidden
-  // from /v1/models forever under the "only advertise tested connections"
-  // default (isActive starts false on creation — see POST /api/providers),
-  // silently regressing every provider without a test surface.
+  // (testStatus/lastError/etc.). A newly created connection still gets
+  // activated: one that can never be health-checked would otherwise stay
+  // hidden from /v1/models forever under the "only advertise tested
+  // connections" default (isActive starts false on creation — see POST
+  // /api/providers). An existing connection an operator disabled (or one
+  // disabled for quota/quarantine) must never be reactivated by a skip.
   if (result.skipped === true) {
-    if (connection.isActive !== true) {
+    // Only the POST /api/providers auto-test on a row it just inserted may
+    // activate on a skip. Batch tests, operator re-tests, re-added existing
+    // credentials and internal callers without provenance (the health
+    // scheduler) never do — a never-tested disabled row stays disabled.
+    const onboardingToken =
+      options.isInitialConnection === true && typeof options.onboardingToken === "string"
+        ? options.onboardingToken
+        : "";
+
+    if (connection.isActive !== true && onboardingToken.length > 0) {
       try {
-        await updateProviderConnection(connectionId, { isActive: true });
+        // One atomic UPDATE: an operator disable or edit — before or during the
+        // probe, even in the same millisecond as creation — has already revoked
+        // the token, so it can never be overwritten here.
+        const activated = await activateInitialConnectionIfUnchanged(connectionId, {
+          onboardingToken,
+          createdAt: connection.createdAt as string | undefined,
+          updatedAt: connection.updatedAt as string | undefined,
+          testStatus: connection.testStatus as string | undefined,
+        });
+        if (!activated) {
+          console.log(
+            `[ConnectionTest] Skipped activation for ${connectionId}: connection was modified, disabled, or token mismatched`
+          );
+        }
       } catch (activateError) {
         console.log(
           `[ConnectionTest] Failed to activate unverifiable connection ${connectionId}:`,
@@ -1140,6 +1186,7 @@ export async function testSingleConnection(connectionId: string, validationModel
         : result.valid
           ? connection.rateLimitedUntil || null
           : new Date(Date.now() + testFailureCooldownMs).toISOString(),
+    ...chatGptReauthUpdate(provider, result, diagnosis),
   };
 
   if (clearErrorState) {
@@ -1184,6 +1231,7 @@ export async function testSingleConnection(connectionId: string, validationModel
         error: result.valid ? null : result.error || null,
         sourceFormat: "test",
         targetFormat: "test",
+        requestType: "connection-test",
       }).catch(() => {});
     }
   } catch {}
@@ -1235,7 +1283,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
     }
     const { validationModelId } = validation.data;
 
-    const data = await testSingleConnection(id, validationModelId);
+    const data = await testSingleConnection(id, validationModelId, {
+      allowLocalSpawn: allowLocalSpawnForRequest(request),
+      isInitialConnection: false,
+    });
 
     if (data.error === "Connection not found") {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });

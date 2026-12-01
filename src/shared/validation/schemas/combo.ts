@@ -161,6 +161,15 @@ export const comboRuntimeConfigSchema = z
     fallbackDelayMs: z.coerce.number().int().min(0).max(60000).optional(),
     timeoutMs: z.coerce.number().int().min(1000).optional(),
     targetTimeoutMs: z.coerce.number().int().min(0).max(MAX_TIMER_TIMEOUT_MS).optional(),
+    nonStreamingTargetTimeoutMs: z.coerce
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_TIMER_TIMEOUT_MS)
+      .optional(),
+    // Max affinity-expanded connections kept per combo step after rendezvous scoring
+    // (0/unset = unbounded, the historical behavior).
+    promptCacheAffinityMaxPerTarget: z.coerce.number().int().min(0).max(64).optional(),
     concurrencyPerModel: z.coerce.number().int().min(1).max(20).optional(),
     queueTimeoutMs: z.coerce.number().int().min(1000).max(120000).optional(),
     // #3872: pre-cascade semaphore queue depth (round-robin). 0 = fail over immediately.

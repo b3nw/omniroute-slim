@@ -34,11 +34,16 @@ import {
   shouldTriggerInfiniteScroll,
 } from "./requestLoggerSignature";
 import {
+  DEFAULT_LOG_FILTER_PREFERENCES,
   DEFAULT_REFRESH_INTERVAL_SEC,
   clampRefreshIntervalSec,
+  readSavedLogFilterPreferences,
   readSavedRefreshIntervalSec,
+  writeSavedLogFilterPreferences,
   writeSavedRefreshIntervalSec,
+  type LogFilterPreferences,
 } from "./requestLoggerPreferences";
+import RequestLoggerFilterLayer, { buildCallLogsQueryParams } from "./RequestLoggerFilterLayer";
 import {
   LOG_TABLE_CLASS,
   LOG_TABLE_HEAD_CLASS,
@@ -253,6 +258,23 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
       refreshIntervalSecRef.current = refreshIntervalSec;
     }, [refreshIntervalSec]);
 
+    // Persistent visibility filters. Start from defaults on the server AND first client
+    // render (no hydration mismatch); fetching waits for the localStorage read below so
+    // the first /api/usage/call-logs request never flashes rows the user has hidden.
+    const [filterPrefs, setFilterPrefs] = useState<LogFilterPreferences>(
+      DEFAULT_LOG_FILTER_PREFERENCES
+    );
+    const [filterPrefsHydrated, setFilterPrefsHydrated] = useState(false);
+    useEffect(() => {
+      setFilterPrefs(readSavedLogFilterPreferences());
+      setFilterPrefsHydrated(true);
+    }, []);
+    const updateFilterPrefs = useCallback((next: LogFilterPreferences) => {
+      writeSavedLogFilterPreferences(next);
+      setFilterPrefs(next);
+    }, []);
+    const excludedCategoriesKey = filterPrefs.excludedCategories.join(",");
+
     const updateRefreshIntervalSec = useCallback(
       (valueOrUpdater: number | ((current: number) => number)) => {
         const current = refreshIntervalSecRef.current;
@@ -268,19 +290,23 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
 
     const fetchLogs = useCallback(
       async (showLoading = false) => {
+        // Never issue an unfiltered request before the saved filter prefs are loaded.
+        if (!filterPrefsHydrated) return;
         if (showLoading) setLoading(true);
         try {
-          const params = new URLSearchParams();
-          if (search) params.set("search", search);
-          if (activeFilter === "error") params.set("status", "error");
-          if (activeFilter === "ok") params.set("status", "ok");
-          if (activeFilter === "combo") params.set("combo", "1");
-          if (selectedModel) params.set("model", selectedModel);
-          if (selectedProvider) params.set("provider", selectedProvider);
-          if (selectedAccount) params.set("account", selectedAccount);
-          if (selectedApiKey) params.set("apiKey", selectedApiKey);
-          if (correlationIdFilter) params.set("correlationId", correlationIdFilter);
-          params.set("limit", String(limit));
+          const params = buildCallLogsQueryParams(
+            {
+              search,
+              activeFilter,
+              selectedModel,
+              selectedProvider,
+              selectedAccount,
+              selectedApiKey,
+              correlationIdFilter,
+              limit,
+            },
+            filterPrefs
+          );
 
           const res = await fetch(`/api/usage/call-logs?${params}`);
           if (res.ok) {
@@ -311,14 +337,17 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
         selectedApiKey,
         correlationIdFilter,
         limit,
+        filterPrefs,
+        filterPrefsHydrated,
       ]
     );
 
     useEffect(() => {
+      if (!filterPrefsHydrated) return;
       const showLoading = !hasLoadedRef.current;
       hasLoadedRef.current = true;
       fetchLogs(showLoading);
-    }, [fetchLogs]);
+    }, [fetchLogs, filterPrefsHydrated]);
 
     // Fetch provider nodes for display labels
     useEffect(() => {
@@ -408,6 +437,8 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
       selectedProvider,
       selectedApiKey,
       correlationIdFilter,
+      filterPrefs.hideInternal,
+      excludedCategoriesKey,
     ]);
 
     const loadMore = useCallback(() => {
@@ -1183,6 +1214,10 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
               {f.label}
             </button>
           ))}
+
+          {/* Persistent visibility filters (Hide internal / Hide embeddings / Categories) */}
+          <span className="w-px h-5 bg-border mx-1" />
+          <RequestLoggerFilterLayer prefs={filterPrefs} onChange={updateFilterPrefs} />
 
           {/* Divider */}
           {uniqueProviders.length > 0 && <span className="w-px h-5 bg-border mx-1" />}

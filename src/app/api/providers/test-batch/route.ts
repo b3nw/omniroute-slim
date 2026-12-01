@@ -20,6 +20,7 @@ import { testSingleConnection } from "../[id]/test/route";
 import { providersBatchTestSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { allowLocalSpawnForRequest } from "@/lib/providers/validation";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 
 // Determine auth type group for a provider id
@@ -164,10 +165,14 @@ export async function POST(request) {
     const PER_CONNECTION_TIMEOUT = 30_000; // 30s per connection
     const CONCURRENCY = 5; // max parallel tests
 
+    const allowLocalSpawn = allowLocalSpawnForRequest(request);
     const testOne = async (conn: Record<string, unknown>) => {
       try {
         const result = await Promise.race([
-          testSingleConnection(conn.id),
+          testSingleConnection(conn.id as string, undefined, {
+            allowLocalSpawn,
+            isInitialConnection: false,
+          }),
           new Promise((_, reject) =>
             setTimeout(
               () => reject(new Error("Connection test timed out after 30s")),

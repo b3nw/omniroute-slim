@@ -26,6 +26,7 @@ const HEALTH_PAYLOAD_TTL_MS = 1000;
 // node version, pid, memory, provider config). An anonymous caller — the common
 // case on a keyless install, and what a liveness/load-balancer probe needs — gets
 // only the liveness verdict; the detail is reserved for a management principal.
+// That includes `heapDiagnostics` (#51): an allowlist, so it can never leak from here.
 function publicHealthView(payload: unknown): Record<string, unknown> {
   const p = (payload ?? {}) as Record<string, unknown>;
   return {

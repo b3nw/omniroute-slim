@@ -37,9 +37,10 @@ interface QuotaCardProps {
     | {
         quotas?: any[];
         plan?: string | null;
+        model?: string | null;
         message?: string | null;
         billing?: ProviderBillingStatus | null;
-        raw?: { billing?: ProviderBillingStatus | null };
+        raw?: { billing?: ProviderBillingStatus | null; model?: string | null };
         stale?: { since?: string; reason?: string } | null;
       }
     | undefined;
@@ -150,6 +151,7 @@ export default function QuotaCard({
       <QuotaCardExpanded
         quotas={quotas}
         providerId={connection.provider}
+        model={quota?.model ?? quota?.raw?.model ?? null}
         loading={loading}
         error={error}
         message={quota?.message ?? null}

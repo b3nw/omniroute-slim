@@ -3,8 +3,8 @@
  *
  * Deliberately dependency-free: the wire-version getters in
  * `src/shared/constants/claudeCodeClient.ts`, `open-sse/config/codexClient.ts`,
- * `open-sse/services/antigravityVersion.ts` and `open-sse/executors/geminiCli.ts`
- * import this on the request path, so it must do 0 I/O and never pull the DB.
+ * `open-sse/services/antigravityVersion.ts`, `open-sse/executors/geminiCli.ts` and
+ * `open-sse/config/mistralVibeClient.ts` import this on the request path, so it must do 0 I/O and never pull the DB.
  *
  * State lives on `globalThis` so every Next.js chunk that bundles its own copy
  * of this module (route handlers, instrumentation, open-sse) sees one registry.
@@ -15,6 +15,7 @@ export const CLIENT_VERSION_PRODUCTS = [
   "codex",
   "antigravity",
   "gemini-cli",
+  "mistral-vibe",
 ] as const;
 export type ClientVersionProduct = (typeof CLIENT_VERSION_PRODUCTS)[number];
 
@@ -92,6 +93,7 @@ export function createDefaultClientVersionModes(): ClientVersionModesSettings {
     codex: { mode: "off" },
     antigravity: { mode: "off" },
     "gemini-cli": { mode: "off" },
+    "mistral-vibe": { mode: "off" },
   };
 }
 

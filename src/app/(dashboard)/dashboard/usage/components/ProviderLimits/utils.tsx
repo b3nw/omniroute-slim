@@ -1,15 +1,27 @@
 export { parseQuotaData, hasFixedQuotaOrder } from "./quotaParsing";
 import { hasFixedQuotaOrder, hasCanonicalWindowOrder, sortQuotasByWindow } from "./quotaParsing";
+import { getQuotaProviderKey } from "@/shared/utils/providerQuotaVisibility";
+import {
+  isGeminiAiStudioSnapshotStale,
+  isGeminiAiStudioUsageConnection,
+} from "@/shared/utils/geminiAiStudioQuota";
+import {
+  extractConnectionGeminiModelWindows,
+  GEMINI_WINDOW_ORDER,
+} from "@/shared/utils/geminiModelAggregation";
+import { isInformationalQuotaWindow } from "@/shared/utils/informationalQuotaSources";
+export { CURRENCY_SYMBOLS, formatQuotaAmountPair } from "./currencyFormat";
 
-const PROVIDER_PLAN_FALLBACKS = new Set([
-  "claude code",
-  "kimi coding",
-  "kiro",
-  "amazon q",
-  "openai codex",
-  "codex",
-  "github copilot",
-]);
+export const PROVIDER_PLAN_FALLBACKS: Readonly<Record<string, string | null>> = {
+  "claude code": null,
+  "kimi coding": null,
+  kiro: null,
+  "amazon q": null,
+  "openai codex": null,
+  codex: null,
+  "github copilot": null,
+  "google ai studio": "Free Tier",
+};
 
 const QUOTA_LABEL_MAP: Record<string, string> = {
   chat: "Chat",
@@ -55,8 +67,11 @@ function normalizePlanCandidate(value: unknown) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (trimmed.toLowerCase() === "unknown") return null;
-  if (PROVIDER_PLAN_FALLBACKS.has(trimmed.toLowerCase())) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === "unknown") return null;
+  if (Object.prototype.hasOwnProperty.call(PROVIDER_PLAN_FALLBACKS, lower)) {
+    return PROVIDER_PLAN_FALLBACKS[lower] ?? null;
+  }
   if (isClaudeOrganizationTypeLabel(trimmed)) return null;
   return trimmed;
 }
@@ -295,6 +310,8 @@ function matchTokenPlanTier(raw: string, upper: string) {
     return { key: "lite", label: "Lite", variant: "primary", rank: 2, raw };
   if (hasTierToken(upper, "PLUS") || hasTierToken(upper, "PAID"))
     return { key: "plus", label: "Plus", variant: "success", rank: 2, raw };
+  if (hasTierToken(upper, "PAYG"))
+    return { key: "plus", label: "PAYG", variant: "success", rank: 2, raw };
   return null;
 }
 
@@ -317,8 +334,13 @@ export function normalizePlanTier(plan) {
 
   const upper = raw.toUpperCase();
 
-  // Provider names that are not real plan tiers — treat as unknown
-  if (PROVIDER_PLAN_FALLBACKS.has(raw.toLowerCase())) return unknownPlanTier(raw);
+  const lower = raw.toLowerCase();
+  // Provider names that are not real plan tiers — map to configured fallback plan or unknown
+  if (Object.prototype.hasOwnProperty.call(PROVIDER_PLAN_FALLBACKS, lower)) {
+    const fallbackPlan = PROVIDER_PLAN_FALLBACKS[lower];
+    if (!fallbackPlan) return unknownPlanTier(raw);
+    return { ...normalizePlanTier(fallbackPlan), raw };
+  }
 
   // Match Anthropic bootstrap strings (claude_max, default_claude_max_20x, etc.)
   // before the generic PRO/TEAM checks so underscored values don't fall through.
@@ -334,9 +356,45 @@ export function normalizePlanTier(plan) {
 
 // Card action-availability derivations. Extracted from QuotaCard so its
 // `.some(...)` predicate branches don't count against the component's
-// cyclomatic-complexity budget.
+// cyclomatic-complexity budget. Informational windows (Mistral budgets) never gate
+// routing, so they are not cutoff-editable either.
+export function getCutoffEditableQuotas(quotas: any[]): any[] {
+  return quotas.filter(
+    (q: any) => q && typeof q.name === "string" && !q.isCredits && !isInformationalQuotaWindow(q)
+  );
+}
+
 export function computeCanEditCutoff(quotas: any[]): boolean {
-  return quotas.some((q: any) => q && typeof q.name === "string" && !q.isCredits);
+  return getCutoffEditableQuotas(quotas).length > 0;
+}
+
+/**
+ * Whether a visible connection's cached Provider Limits entry should be
+ * auto-refreshed when opening the Provider Limits page.
+ *
+ * - Missing/empty quotas always refresh.
+ * - Google AI Studio (`gemini`) rolling 60s / Pacific-day snapshots refresh whenever
+ *   older than the 15s cache TTL, past any window `resetAt`, flagged
+ *   `staleAfterReset`, or across a Pacific day boundary.
+ * - Antigravity/agy entries refresh if any non-credit `gemini-*` row did not come
+ *   from `retrieveUserQuota`.
+ */
+export function shouldAutoRefreshQuota(provider: string, cached: any, nowMs = Date.now()): boolean {
+  const quotas = cached?.quotas;
+  if (!Array.isArray(quotas) || quotas.length === 0) return true;
+  if (isGeminiAiStudioUsageConnection({ provider })) {
+    return isGeminiAiStudioSnapshotStale(cached, nowMs);
+  }
+  if (provider !== "antigravity" && provider !== "agy") return false;
+
+  return quotas.some(
+    (q: any) =>
+      q &&
+      typeof q.modelKey === "string" &&
+      q.modelKey.startsWith("gemini-") &&
+      !q.isCredits &&
+      q.quotaSource !== "retrieveUserQuota"
+  );
 }
 
 export function computeCanRedeemResetCredit(provider: string, quotas: any[]): boolean {
@@ -421,10 +479,23 @@ export function topQuotas(quotas: any[], n = 3, providerId?: string): any[] {
     .slice(0, n);
 }
 
+/**
+ * Clamp a remaining % to [0, 100]. Over-plan windows (Firecrawl inferred surplus
+ * credits) deliberately report more than 100% and keep the upper value; a PAYG
+ * overage (Mistral) reports 0% and is unaffected.
+ */
+export function clampRemainingPercent(value: number, overPlan?: boolean): number {
+  const floored = Math.max(0, value);
+  return overPlan === true ? floored : Math.min(100, floored);
+}
+
 export function getQuotaRemainingPercentage(q: any): number {
   if (q?.unlimited) return 100;
-  if (q?.remainingPercentage !== undefined) return Number(q.remainingPercentage);
-  return calculatePercentage(q?.used, q?.total);
+  const raw =
+    q?.remainingPercentage !== undefined
+      ? Number(q.remainingPercentage)
+      : calculatePercentage(q?.used, q?.total);
+  return clampRemainingPercent(raw, q?.overPlan);
 }
 
 export function isPercentageOnlyQuota(q: any): boolean {
@@ -533,17 +604,44 @@ export function filterHiddenModelQuotas(
   return quotas.filter((quota) => {
     if (!quota || quota.isCredits) return true;
     const modelId =
-      typeof quota.modelKey === "string"
+      typeof quota.modelKey === "string" && quota.modelKey.trim()
         ? quota.modelKey
-        : typeof quota.modelId === "string"
+        : typeof quota.modelId === "string" && quota.modelId.trim()
           ? quota.modelId
-          : "";
+          : typeof quota.model === "string" && quota.model.trim()
+            ? quota.model
+            : "";
     if (!modelId) return true;
 
     const candidates = new Set<string>();
     addQuotaModelIdVariants(candidates, provider, modelId);
     return !Array.from(candidates).some((candidate) => hidden.has(candidate));
   });
+}
+
+export function filterHiddenModelQuotasMap(
+  provider: string,
+  modelQuotas: unknown,
+  hiddenModelIds: string[] | undefined
+): unknown {
+  if (!modelQuotas || typeof modelQuotas !== "object" || Array.isArray(modelQuotas)) {
+    return modelQuotas;
+  }
+  if (!hiddenModelIds || hiddenModelIds.length === 0) return modelQuotas;
+
+  const hidden = new Set(
+    hiddenModelIds.map((id) => id.trim().toLowerCase()).filter((id) => id.length > 0)
+  );
+  if (hidden.size === 0) return modelQuotas;
+
+  const filtered: Record<string, unknown> = {};
+  for (const [modelId, windows] of Object.entries(modelQuotas as Record<string, unknown>)) {
+    const candidates = new Set<string>();
+    addQuotaModelIdVariants(candidates, provider, modelId);
+    if (Array.from(candidates).some((candidate) => hidden.has(candidate))) continue;
+    filtered[modelId] = windows;
+  }
+  return filtered;
 }
 
 // --- Per-user quota row visibility (upstream 9router#2371 port) ---------
@@ -591,6 +689,79 @@ export function getHiddenQuotaRows(
   return quotas.filter((quota) => hidden.has(getQuotaVisibilityKey(quota)));
 }
 
+/**
+ * Collect all visible quota windows for a connection across all in-scope models
+ * (for Gemini `modelQuotas` when present, else `quotas`), honoring saved
+ * operator `quotaVisibility`.
+ */
+export function getConnectionVisibleQuotaWindows(
+  connection: { provider?: unknown } | null | undefined,
+  quotaEntry: any,
+  quotaVisibility?: Record<string, { hidden?: string[] }>
+): any[] {
+  if (!quotaEntry || typeof quotaEntry !== "object") return [];
+  const provider = typeof connection?.provider === "string" ? connection.provider : "";
+  const hasModelQuotas =
+    (quotaEntry.modelQuotas &&
+      typeof quotaEntry.modelQuotas === "object" &&
+      !Array.isArray(quotaEntry.modelQuotas)) ||
+    (quotaEntry.raw?.modelQuotas &&
+      typeof quotaEntry.raw.modelQuotas === "object" &&
+      !Array.isArray(quotaEntry.raw.modelQuotas));
+
+  let windows: any[] = [];
+  if (
+    isGeminiAiStudioUsageConnection(connection) &&
+    (hasModelQuotas || !Array.isArray(quotaEntry.quotas))
+  ) {
+    const perModel = extractConnectionGeminiModelWindows(quotaEntry);
+    for (const modelWindows of perModel.values()) {
+      for (const key of GEMINI_WINDOW_ORDER) {
+        const win = modelWindows[key];
+        if (win && win.total > 0) windows.push(win);
+      }
+    }
+  } else if (Array.isArray(quotaEntry.quotas)) {
+    windows = quotaEntry.quotas;
+  }
+
+  return filterQuotasByVisibility(provider, windows, quotaVisibility);
+}
+
+/**
+ * Compute worst status across all visible quota windows for a connection
+ * (including secondary Gemini models in `modelQuotas` and honoring `quotaVisibility`).
+ */
+export function getConnectionQuotaStatus(
+  connection: { provider?: unknown } | null | undefined,
+  quotaEntry: any,
+  quotaVisibility?: Record<string, { hidden?: string[] }>
+): CardStatus {
+  const windows = getConnectionVisibleQuotaWindows(connection, quotaEntry, quotaVisibility);
+  return worstStatus(windows);
+}
+
+/**
+ * Compute the soonest future reset timestamp (ms) across all visible quota
+ * windows for a connection (including secondary Gemini models).
+ */
+export function getConnectionSoonestResetMs(
+  connection: { provider?: unknown } | null | undefined,
+  quotaEntry: any,
+  quotaVisibility?: Record<string, { hidden?: string[] }>,
+  nowMs: number = Date.now()
+): number {
+  const windows = getConnectionVisibleQuotaWindows(connection, quotaEntry, quotaVisibility);
+  if (windows.length === 0) return Number.POSITIVE_INFINITY;
+  let soonest = Number.POSITIVE_INFINITY;
+  for (const q of windows) {
+    if (!q?.resetAt) continue;
+    const ts = new Date(q.resetAt).getTime();
+    if (Number.isFinite(ts) && ts > nowMs && ts < soonest) soonest = ts;
+  }
+  return soonest;
+}
+
 // --- Provider dropdown filter (PR #769 port) -----------------------------
 // Pure helpers extracted from <ProviderLimits/> so the filter+dropdown logic
 // can be exercised by unit tests without rendering React. Keep them free of
@@ -599,34 +770,35 @@ export function getHiddenQuotaRows(
 /**
  * Returns true when `connection` should be visible under the selected
  * `providerFilter`. The sentinel `"all"` matches every connection; any other
- * value must equal the connection's `provider` key exactly. Connections with a
- * missing/non-string provider are filtered out when a specific provider is
- * selected (defensive — the live route only emits string provider keys).
+ * value must equal the connection's quota provider key (`getQuotaProviderKey`:
+ * its `provider`, or `inferx` for an InferX compatible node) exactly.
+ * Connections with a missing/non-string provider are filtered out when a
+ * specific provider is selected (defensive — the live route only emits string
+ * provider keys).
  */
 export function matchesProviderFilter(
-  connection: { provider?: unknown } | null | undefined,
+  connection: { provider?: unknown; providerSpecificData?: unknown } | null | undefined,
   providerFilter: string
 ): boolean {
   if (!providerFilter || providerFilter === "all") return true;
   if (!connection || typeof connection.provider !== "string") return false;
-  return connection.provider === providerFilter;
+  return getQuotaProviderKey(connection) === providerFilter;
 }
 
 /**
- * Distinct provider keys present in `connections`, optionally sorted with the
- * supplied `compare` function (defaults to `String.prototype.localeCompare` so
- * tests get deterministic output without depending on the i18n-aware
+ * Distinct quota provider keys present in `connections`, optionally sorted with
+ * the supplied `compare` function (defaults to `String.prototype.localeCompare`
+ * so tests get deterministic output without depending on the i18n-aware
  * `compareTr` helper). Empty / non-string provider values are skipped.
  */
 export function buildProviderOptions(
-  connections: ReadonlyArray<{ provider?: unknown }>,
+  connections: ReadonlyArray<{ provider?: unknown; providerSpecificData?: unknown }>,
   compare: (a: string, b: string) => number = (a, b) => a.localeCompare(b)
 ): string[] {
   const seen = new Set<string>();
   for (const conn of connections) {
-    if (conn && typeof conn.provider === "string" && conn.provider) {
-      seen.add(conn.provider);
-    }
+    const key = conn ? getQuotaProviderKey(conn) : "";
+    if (key) seen.add(key);
   }
   return Array.from(seen).sort(compare);
 }
@@ -647,6 +819,7 @@ export function buildProviderOptions(
 export interface QuotaOrderConnection {
   id?: unknown;
   provider?: unknown;
+  providerSpecificData?: unknown;
   name?: unknown;
   email?: unknown;
   displayName?: unknown;
@@ -692,12 +865,13 @@ export function compareQuotaConnections<T extends QuotaOrderConnection>(
   const cmp = opts.compare ?? ((x: string, y: string) => x.localeCompare(y));
   const labels = opts.providerLabels ?? {};
 
-  const ra = providerRank(a.provider, opts.providerOrder);
-  const rb = providerRank(b.provider, opts.providerOrder);
+  // Quota provider key, so InferX compatible nodes sort inside the InferX group.
+  const pa = getQuotaProviderKey(a);
+  const pb = getQuotaProviderKey(b);
+  const ra = providerRank(pa, opts.providerOrder);
+  const rb = providerRank(pb, opts.providerOrder);
   if (ra !== rb) return ra - rb;
 
-  const pa = typeof a.provider === "string" ? a.provider : "";
-  const pb = typeof b.provider === "string" ? b.provider : "";
   const providerLabelCmp = cmp(labels[pa] ?? pa, labels[pb] ?? pb);
   if (providerLabelCmp !== 0) return providerLabelCmp;
   if (pa !== pb) return pa < pb ? -1 : 1;

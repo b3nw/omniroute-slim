@@ -11,8 +11,27 @@
 import { saveCallLog } from "@/lib/usageDb";
 import { sanitizeErrorMessage } from "../../utils/error.ts";
 import { formatSearchProviderFailure } from "./providerFailure.ts";
+import { isSubscriptionQuotaText } from "../../services/quotaTextCooldowns.ts";
 import type { SearchProviderConfig } from "../../config/searchRegistry.ts";
 import type { SearchResult } from "../search.ts";
+
+export function saveSearchCallLog(entry: Record<string, unknown>): Promise<void> {
+  return saveCallLog(entry);
+}
+
+// 402, 408, 429, 432 (plan limit), 500, 502, 503, 504.
+export const SEARCH_COOLDOWN_STATUSES = new Set([402, 408, 429, 432, 500, 502, 503, 504]);
+
+// Search-only credit-exhaustion wording (e.g. Exa answers 400 "Insufficient credits").
+// Kept out of the shared isSubscriptionQuotaText() so LLM chat fallback is unaffected.
+const SEARCH_CREDIT_EXHAUSTION_PHRASES = ["insufficient credits", "out of credits"];
+
+export function shouldCoolDownSearchConnection(status: number, errorText: string): boolean {
+  if (SEARCH_COOLDOWN_STATUSES.has(status)) return true;
+  const lower = errorText.toLowerCase();
+  if (SEARCH_CREDIT_EXHAUSTION_PHRASES.some((phrase) => lower.includes(phrase))) return true;
+  return isSubscriptionQuotaText(lower);
+}
 
 /** Resolved proxy binding for a single provider attempt. */
 export interface ResolvedSearchProxy {

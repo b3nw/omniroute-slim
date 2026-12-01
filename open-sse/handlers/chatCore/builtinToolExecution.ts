@@ -29,6 +29,8 @@ const BUILTIN_TOOL_ALIASES: Record<string, string> = {
 
 export interface BuiltinToolContext {
   apiKeyId: string;
+  allowedConnections?: string[] | null;
+  allowedQuotas?: string[] | null;
   sessionId?: string;
   requestId?: string;
   /** Tool names this request is allowed to execute (the enabled fallback plans). */
@@ -180,6 +182,10 @@ async function runBuiltin(
       provider_options,
       strict_filters,
       apiKeyId: context.apiKeyId || null,
+      ...(context.allowedConnections !== undefined
+        ? { allowedConnections: context.allowedConnections }
+        : {}),
+      ...(context.allowedQuotas !== undefined ? { allowedQuotas: context.allowedQuotas } : {}),
     });
     return {
       success: true,

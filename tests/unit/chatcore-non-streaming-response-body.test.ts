@@ -107,3 +107,83 @@ test("rejects a non-SSE response whose declared Content-Length exceeds the cap (
     (err) => err instanceof NonStreamingResponseTooLargeError
   );
 });
+
+test("aborts and cancels the upstream SSE reader immediately when signal aborts mid-drain", async () => {
+  const enc = new TextEncoder();
+  const controller = new AbortController();
+  let cancelled = false;
+  let chunkCount = 0;
+
+  const body = new ReadableStream({
+    pull(streamController) {
+      chunkCount += 1;
+      if (chunkCount === 1) {
+        streamController.enqueue(enc.encode('data: {"a":1}\n\n'));
+        setTimeout(() => controller.abort(new Error("combo safety timeout")), 20);
+        return;
+      }
+      // Hang forever on chunk 2; cancel() also never resolves to verify we do not block on it.
+      return new Promise(() => {});
+    },
+    cancel() {
+      cancelled = true;
+      return new Promise(() => {});
+    },
+  });
+  const response = new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+
+  await assert.rejects(
+    () =>
+      readNonStreamingResponseBody(response, "text/event-stream", true, undefined, {
+        signal: controller.signal,
+      }),
+    (err: Error) => err.message === "combo safety timeout"
+  );
+  assert.equal(cancelled, true, "upstream reader must be cancelled when signal aborts");
+});
+
+test("invokes onFirstData only on the first real SSE data event (ignoring comments, keepalives, and empty streams)", async () => {
+  const enc = new TextEncoder();
+  const events: string[] = [];
+
+  // 1) Comment + keepalive + real data + second data
+  const body = new ReadableStream({
+    start(c) {
+      events.push("enqueue:comment");
+      c.enqueue(enc.encode(": keep-alive\n\n"));
+      events.push("enqueue:ping");
+      c.enqueue(enc.encode("event: ping\ndata: {}\n\n"));
+      events.push("enqueue:data1");
+      c.enqueue(enc.encode('data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n'));
+      events.push("enqueue:data2");
+      c.enqueue(enc.encode("data: [DONE]\n\n"));
+      c.close();
+    },
+  });
+  const response = new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  let firstDataCount = 0;
+  await readNonStreamingResponseBody(response, "text/event-stream", true, undefined, {
+    onFirstData: () => {
+      firstDataCount += 1;
+    },
+  });
+  assert.equal(firstDataCount, 1, "onFirstData must be called exactly once on real SSE data");
+
+  // 2) Comment-only / empty SSE stream must NOT invoke onFirstData
+  let emptyFirstData = false;
+  const emptySse = new Response(
+    new ReadableStream({
+      start(c) {
+        c.enqueue(enc.encode(": keep-alive\n\n"));
+        c.close();
+      },
+    }),
+    { headers: { "Content-Type": "text/event-stream" } }
+  );
+  await readNonStreamingResponseBody(emptySse, "text/event-stream", true, undefined, {
+    onFirstData: () => {
+      emptyFirstData = true;
+    },
+  });
+  assert.equal(emptyFirstData, false, "comment-only SSE stream must not trigger onFirstData");
+});

@@ -4,8 +4,16 @@ import type { ReactNode } from "react";
 import { useState } from "react";
 import { PROVIDER_ORDER } from "./constants";
 import QuotaCard from "./QuotaCard";
+import GeminiModelQuotaCard from "./GeminiModelQuotaCard";
 import { worstStatus, type CardStatus, compareProviderGroups } from "./utils";
 import { compareTr } from "@/shared/utils/turkishText";
+import { getQuotaProviderKey } from "@/shared/utils/providerQuotaVisibility";
+import {
+  aggregateGeminiModelCards,
+  getUnrepresentedGeminiConnections,
+  shouldAggregateProviderByModel,
+  type GeminiAggregatedModelCard,
+} from "@/shared/utils/geminiModelAggregation";
 
 interface Props {
   connections: any[];
@@ -115,9 +123,11 @@ function buildProviderGroups(
 ) {
   const groups = new Map<string, typeof connections>();
   for (const conn of connections) {
-    const list = groups.get(conn.provider) ?? [];
+    // InferX compatible nodes group under the first-class `inferx` key.
+    const key = getQuotaProviderKey(conn);
+    const list = groups.get(key) ?? [];
     list.push(conn);
-    groups.set(conn.provider, list);
+    groups.set(key, list);
   }
 
   return [...groups.entries()]
@@ -164,6 +174,34 @@ function ProviderQuotaSection({
   const [open, setOpen] = useState(defaultOpen);
   const activeCount = connections.filter((conn) => conn.isActive ?? true).length;
   const providerLabel = providerLabels[provider] || provider;
+  const isGeminiModelAggregated = shouldAggregateProviderByModel(provider);
+  const geminiModelCards: GeminiAggregatedModelCard[] = isGeminiModelAggregated
+    ? aggregateGeminiModelCards(connections, quotaData, { errors, lastRefreshedAt })
+    : [];
+  const fallbackConnections =
+    geminiModelCards.length > 0
+      ? getUnrepresentedGeminiConnections(connections, geminiModelCards)
+      : connections;
+
+  const renderGeminiModelCard = (card: GeminiAggregatedModelCard) => (
+    <GeminiModelQuotaCard
+      key={`gemini-model-${card.model}`}
+      card={card}
+      emailsVisible={emailsVisible}
+      loading={card.accounts.some((acct) => !!loading[acct.connectionId])}
+      onRefreshModel={() => {
+        for (const acct of card.accounts) {
+          onRefresh(acct.connectionId, "gemini");
+        }
+      }}
+      onRefreshAccount={onRefresh}
+      onToggleActive={onToggleActive}
+      togglingActiveId={togglingActiveId}
+      quotaVisibility={quotaVisibility}
+      onHideQuota={onHideQuota ? (q) => onHideQuota(card.provider, q) : undefined}
+      onShowQuota={onShowQuota ? (q) => onShowQuota(card.provider, q) : undefined}
+    />
+  );
 
   return (
     <details
@@ -182,12 +220,16 @@ function ProviderQuotaSection({
           <p className="text-[11px] text-text-muted tabular-nums">
             {activeCount} active / {connections.length} account
             {connections.length !== 1 ? "s" : ""}
+            {geminiModelCards.length > 0
+              ? ` · ${geminiModelCards.length} model${geminiModelCards.length !== 1 ? "s" : ""}`
+              : ""}
           </p>
         </div>
       </summary>
       <div className="px-3 pb-3">
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-3">
-          {connections.map((conn) => (
+          {geminiModelCards.map(renderGeminiModelCard)}
+          {fallbackConnections.map((conn) => (
             <QuotaCard
               key={conn.id}
               connection={conn}
@@ -196,7 +238,7 @@ function ProviderQuotaSection({
               error={errors[conn.id] || null}
               refreshedAt={lastRefreshedAt[conn.id]}
               emailsVisible={emailsVisible}
-              providerLabel={providerLabels[conn.provider] || conn.provider}
+              providerLabel={providerLabels[getQuotaProviderKey(conn)] || conn.provider}
               onRefresh={() => onRefresh(conn.id, conn.provider)}
               onOpenCutoff={() => onOpenCutoff(conn)}
               onOpenResetCredits={() => onOpenResetCredits?.(conn.id, conn.provider)}
@@ -247,7 +289,7 @@ export default function QuotaCardGrid({
       error={errors[conn.id] || null}
       refreshedAt={lastRefreshedAt[conn.id]}
       emailsVisible={emailsVisible}
-      providerLabel={providerLabels[conn.provider] || conn.provider}
+      providerLabel={providerLabels[getQuotaProviderKey(conn)] || conn.provider}
       onRefresh={() => onRefresh(conn.id, conn.provider)}
       onOpenCutoff={() => onOpenCutoff(conn)}
       onOpenResetCredits={() => onOpenResetCredits?.(conn.id, conn.provider)}
@@ -261,11 +303,46 @@ export default function QuotaCardGrid({
     />
   );
 
-  // Compact mode: flat 3-column card grid, across all connections.
+  // Compact mode: flat card grid across connections, keeping Gemini aggregated
+  // to at most one card per in-scope model.
   if (compact) {
+    const nonGeminiConnections = connections.filter(
+      (conn) => !shouldAggregateProviderByModel(getQuotaProviderKey(conn))
+    );
+    const geminiConnections = connections.filter((conn) =>
+      shouldAggregateProviderByModel(getQuotaProviderKey(conn))
+    );
+    const geminiModelCards =
+      geminiConnections.length > 0
+        ? aggregateGeminiModelCards(geminiConnections, quotaData, { errors, lastRefreshedAt })
+        : [];
+    const fallbackGeminiConnections =
+      geminiModelCards.length > 0
+        ? getUnrepresentedGeminiConnections(geminiConnections, geminiModelCards)
+        : geminiConnections;
     return (
       <div className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">
-        {connections.map(renderCard)}
+        {nonGeminiConnections.map(renderCard)}
+        {geminiModelCards.map((card) => (
+          <GeminiModelQuotaCard
+            key={`gemini-model-${card.model}`}
+            card={card}
+            emailsVisible={emailsVisible}
+            loading={card.accounts.some((acct) => !!loading[acct.connectionId])}
+            onRefreshModel={() => {
+              for (const acct of card.accounts) {
+                onRefresh(acct.connectionId, "gemini");
+              }
+            }}
+            onRefreshAccount={onRefresh}
+            onToggleActive={onToggleActive}
+            togglingActiveId={togglingActiveId}
+            quotaVisibility={quotaVisibility}
+            onHideQuota={onHideQuota ? (q) => onHideQuota(card.provider, q) : undefined}
+            onShowQuota={onShowQuota ? (q) => onShowQuota(card.provider, q) : undefined}
+          />
+        ))}
+        {fallbackGeminiConnections.map(renderCard)}
       </div>
     );
   }

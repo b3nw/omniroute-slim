@@ -30,6 +30,13 @@ function normalizeQuery(query: string): string {
   return query.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 }
 
+export interface SearchCacheScope {
+  allowedConnections?: string[] | null;
+  connectionId?: string | null;
+  alternateProvider?: string | null;
+  alternateConnectionId?: string | null;
+}
+
 /**
  * Compute a deterministic cache key from search parameters.
  */
@@ -40,10 +47,11 @@ export function computeCacheKey(
   maxResults: number,
   country?: string,
   language?: string,
-  filters?: unknown
+  filters?: unknown,
+  scope?: SearchCacheScope | null
 ): string {
   const normalized = normalizeQuery(query);
-  const payload = JSON.stringify({
+  const payloadObj: Record<string, unknown> = {
     q: normalized,
     p: provider,
     t: searchType,
@@ -51,7 +59,19 @@ export function computeCacheKey(
     c: country || null,
     l: language || null,
     f: filters || null,
-  });
+  };
+  if (scope != null) {
+    payloadObj.s = {
+      ac:
+        scope.allowedConnections == null
+          ? null
+          : Array.from(new Set(scope.allowedConnections)).sort(),
+      cid: scope.connectionId || null,
+      ap: scope.alternateProvider || null,
+      acid: scope.alternateConnectionId || null,
+    };
+  }
+  const payload = JSON.stringify(payloadObj);
   return createHash("sha256").update(payload).digest("hex");
 }
 

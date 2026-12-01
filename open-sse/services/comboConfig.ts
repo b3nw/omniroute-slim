@@ -178,6 +178,13 @@ const DEFAULT_COMBO_CONFIG = {
   // aggregated error diagnostics is returned. Backward-compatible: 0 preserves the
   // legacy unlimited-iteration behavior.
   comboTimeoutMs: 0,
+  // Non-streaming per-target completion timeout (0 = disabled). When > 0 and
+  // the client request is non-streaming (`stream !== true`), caps total elapsed
+  // wall-clock time per target even after `onFirstData` disarms startup `targetTimeoutMs`.
+  nonStreamingTargetTimeoutMs: 0,
+  // Max connection-bound clones kept per combo step after prompt-cache affinity
+  // expansion + rendezvous scoring (0 = unbounded, backward compatible).
+  promptCacheAffinityMaxPerTarget: 0,
   shadowRouting: {
     enabled: false,
     targets: [],
@@ -267,6 +274,51 @@ export function resolveComboTargetTimeoutMs(
   if (ceilingTimeoutMs <= 0) return ceilingTimeoutMs;
   if (fallbackDefaultMs <= 0) return ceilingTimeoutMs;
   return Math.min(fallbackDefaultMs, ceilingTimeoutMs);
+}
+
+/**
+ * Resolve the non-streaming per-target completion timeout (`nonStreamingTargetTimeoutMs`).
+ * Returns `0` when disabled/unset; otherwise honours explicit config while capping at any
+ * positive upstream timeout ceiling (`0` ceiling = unbounded).
+ */
+export function resolveComboNonStreamingTargetTimeoutMs(
+  config: Record<string, unknown> | null | undefined,
+  upstreamTimeoutMs: number
+): number {
+  const configuredMs = isRecord(config)
+    ? normalizePositiveTimeoutMs(config.nonStreamingTargetTimeoutMs)
+    : 0;
+  if (configuredMs <= 0) return 0;
+  const ceilingTimeoutMs = normalizePositiveTimeoutMs(upstreamTimeoutMs);
+  if (ceilingTimeoutMs <= 0) return configuredMs;
+  return Math.min(configuredMs, ceilingTimeoutMs);
+}
+
+/** Upper bound for `promptCacheAffinityMaxPerTarget` (mirrors the schema max). */
+const MAX_PROMPT_CACHE_AFFINITY_PER_TARGET = 64;
+
+function normalizeAffinityMaxPerTarget(value: unknown): number {
+  const numericValue = Number(value);
+  if (!Number.isFinite(numericValue) || numericValue < 1) return 0;
+  return Math.min(Math.floor(numericValue), MAX_PROMPT_CACHE_AFFINITY_PER_TARGET);
+}
+
+/**
+ * Resolve how many affinity-expanded connections each combo step keeps after
+ * rendezvous scoring. A positive per-combo `config` value wins over the global
+ * `settings` fallback; `0` (default) means unbounded. Positive values clamp to 1..64.
+ */
+export function resolvePromptCacheAffinityMaxPerTarget(
+  config: Record<string, unknown> | null | undefined,
+  settings?: Record<string, unknown> | null
+): number {
+  const configured = isRecord(config)
+    ? normalizeAffinityMaxPerTarget(config.promptCacheAffinityMaxPerTarget)
+    : 0;
+  if (configured > 0) return configured;
+  return isRecord(settings)
+    ? normalizeAffinityMaxPerTarget(settings.promptCacheAffinityMaxPerTarget)
+    : 0;
 }
 
 /**

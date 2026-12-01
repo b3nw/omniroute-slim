@@ -4,6 +4,10 @@ import { extractGoogApiKeyHeader } from "./googApiKeyAuth.ts";
 import { describeUpstreamFailure } from "@/shared/utils/upstreamError";
 import { buildAllExpiredCredentials } from "./authExpiredCredentials.ts";
 import {
+  applyRuleScopedCooldown,
+  resolveExactModelLockCooldownMs,
+} from "./errorRuleScopeCooldown.ts";
+import {
   getCachedRawProviderConnections,
   getCachedProviderNodes,
   getCachedSettings,
@@ -31,7 +35,7 @@ import {
 } from "@/lib/providers/peakHourProtection";
 import { buildJinaEnvCredentials } from "@/lib/providers/jina";
 import { isClaudeExtraUsageAllowed } from "@/lib/providers/claudeExtraUsage";
-import { buildGeminiEnvCredentials } from "@/lib/providers/gemini";
+import { buildGeminiEnvCredentials, buildGeminiFallbackLimitOptions } from "@/lib/providers/gemini";
 import { isCommonChatGptWebRetiredProviderId } from "@/shared/constants/chatgptWebRetirement";
 import { toNumber } from "@/shared/utils/numeric";
 import { timingSafeCompare } from "@/shared/utils/timingSafeCompare";
@@ -136,13 +140,13 @@ import {
   resolveProviderId,
   NOAUTH_PROVIDERS,
   WEB_COOKIE_PROVIDERS,
-  isSelfHostedChatProvider,
 } from "@/shared/constants/providers";
 import {
   isModelAllowedByConnection,
   isModelExcludedByConnection,
-  isModelAdvertisedByConnection,
 } from "@/domain/connectionModelRules";
+import { isAdvertisedInventoryProvider, isModelAdvertisedForConnection } from "./chatgptInventory";
+import { type ModelSurface } from "./selfHostedAdvertisedModels";
 import {
   getSyncedAvailableModelsByConnection,
   SYNCED_AVAILABLE_MODELS_MALFORMED,
@@ -211,6 +215,10 @@ export interface CredentialSelectionOptions {
   deferLeaseClaim?: boolean;
   /** Read-only availability probe: same eligibility filtering, no affinity/LRU/deck/lease/OAuth mutation. */
   probeOnly?: boolean;
+  /** Request surface for self-hosted advertised-model gating (default "chat"). */
+  surface?: ModelSurface;
+  /** Caller passes through upstream error details for account-unavailable marking. */
+  upstreamDetails?: unknown;
   /** Internal: a same-call UNIQUE retry already holds the provider/owner selection lock. */
   _leaseRetryWithLockHeld?: boolean;
   /** Internal: freeze the original policy-valid candidate set across lease race/preflight retry. */
@@ -1219,7 +1227,7 @@ async function loadAdvertisedModelsForSelfHostedConnections(
   const selfHostedProviders = new Set(
     connections
       .map((c) => c.provider)
-      .filter((p): p is string => typeof p === "string" && isSelfHostedChatProvider(p))
+      .filter((p): p is string => typeof p === "string" && isAdvertisedInventoryProvider(p))
   );
   if (selfHostedProviders.size === 0) return advertised;
 
@@ -1571,7 +1579,7 @@ export async function getProviderCredentials(
       }
       if (
         requestedModel &&
-        !isModelAdvertisedByConnection(requestedModel, advertisedModelsByConnection.get(c.id))
+        !isModelAdvertisedForConnection(requestedModel, c, advertisedModelsByConnection)
       ) {
         connectionFilterStatus.set(c.id, "modelNotAdvertised");
         return false;
@@ -2691,6 +2699,7 @@ export async function markAccountUnavailable(
     isCombo?: boolean;
     headers?: Headers | Record<string, string> | null;
     dispatchedModel?: string | null;
+    upstreamDetails?: unknown;
   } = {}
 ) {
   const currentMutex = markMutexes.get(connectionId) || Promise.resolve();
@@ -2807,7 +2816,12 @@ export async function markAccountUnavailable(
       model,
       provider,
       options.headers ?? null,
-      effectiveProviderProfile
+      effectiveProviderProfile,
+      null,
+      null,
+      connectionId,
+      options.upstreamDetails,
+      buildGeminiFallbackLimitOptions(provider, connectionId, conn)
     );
 
     // T-PROBE: probe-origin failures (model test-all) must never remove the
@@ -2872,35 +2886,20 @@ export async function markAccountUnavailable(
     // ruleScope === "connection" alone — see isAgentrouterConnectionQuotaScope's
     // doc comment for why (a future permanent-state rule could pair scope
     // "connection" with a non-quota reason). That predicate is the actual guard.
-    const ruleScopeIsConnection = isAgentrouterConnectionQuotaScope(provider, fallbackResult);
-    // #2997's disableCooling opt-out is respected here (`!disableCooling` below):
-    // a connection with disableCooling=true skips this branch entirely and falls
-    // into the per-model-quota block further down, which locks the model for up
-    // to ~30min (mlSettings.maxCooldownMs) instead of cooling the connection for
-    // the rule's shorter transient window. That is a deliberate, if counter-
-    // intuitive, consequence of #2997's scope (opt-out was designed only for the
-    // CONNECTION-level cooldown, never extended to model lockout) — "opting out
-    // of cooldown" ends up producing a LONGER effective block for this one rule.
-    // Not addressed here; flagged for a future #2997 follow-up if it proves to be
-    // a real operator complaint.
-    if (ruleScopeIsConnection && provider && !disableCooling) {
-      const connectionCooldownMs =
-        fallbackResult.cooldownMs > 0 ? fallbackResult.cooldownMs : COOLDOWN_MS.rateLimit;
-      await updateProviderConnection(connectionId, {
-        lastErrorType: fallbackResult.reason || RateLimitReason.QUOTA_EXHAUSTED,
-        lastError: `Account quota exhausted (${provider})`,
-        lastErrorAt: new Date().toISOString(),
-        errorCode: status,
-        backoffLevel: fallbackResult.newBackoffLevel ?? backoffLevel,
-        rateLimitedUntil: getUnavailableUntil(connectionCooldownMs),
-        testStatus: "unavailable",
-      });
-      log.info(
-        "AUTH",
-        `Connection-scoped cooldown for ${provider}:${connectionId.slice(0, 8)} — ${status} ${fallbackResult.reason} ${Math.ceil(connectionCooldownMs / 1000)}s (rule scope=connection, overrides per-model lockout)`
-      );
-      return { shouldFallback: true, cooldownMs: connectionCooldownMs };
-    }
+    const ruleScopedOutcome = await applyRuleScopedCooldown({
+      connectionId,
+      provider,
+      model,
+      status,
+      errorText,
+      backoffLevel,
+      disableCooling,
+      connections,
+      effectiveProviderProfile,
+      maxModelLockoutCooldownMs: mlSettings.maxCooldownMs,
+      fallbackResult,
+    });
+    if (ruleScopedOutcome) return ruleScopedOutcome;
 
     // #10880 — egress-bucketed providers: the upstream quota is per EGRESS IP,
     // not per account (the opencode free tier is IP-bucketed, not
@@ -3086,10 +3085,7 @@ export async function markAccountUnavailable(
         effectiveProviderProfile,
         {
           ...modelLockoutOptions,
-          exactCooldownMs:
-            fallbackResult.usedUpstreamRetryHint === true
-              ? fallbackResult.cooldownMs
-              : (fallbackResult.quotaResetHintMs ?? null),
+          exactCooldownMs: resolveExactModelLockCooldownMs(fallbackResult),
           maxCooldownMs: mlSettings.maxCooldownMs,
           scope: usesExactAntigravityLock ? "exact" : undefined,
           // Only a transport header or google.rpc.RetryInfo can bypass maxCooldownMs.
@@ -3232,8 +3228,7 @@ export async function markAccountUnavailable(
         effectiveProviderProfile,
         {
           ...modelLockoutOptions,
-          exactCooldownMs:
-            fallbackResult.usedUpstreamRetryHint === true ? fallbackResult.cooldownMs : null,
+          exactCooldownMs: resolveExactModelLockCooldownMs(fallbackResult),
           maxCooldownMs: mlSettings.maxCooldownMs,
         }
       );
@@ -3330,7 +3325,8 @@ export async function markAccountUnavailable(
     };
     const persistUnavailableState = options.persistUnavailableState !== false;
 
-    if (!persistUnavailableState) {
+    if (!persistUnavailableState && !terminalStatus) {
+      // Terminal account failures must persist even when a combo owns transient cooldowns.
       // Combo-managed transient failure (e.g. 429): keep the connection clean in
       // the DB, but record an in-memory model lockout so credential selection
       // skips this exact provider+connection+model while it cools down — other

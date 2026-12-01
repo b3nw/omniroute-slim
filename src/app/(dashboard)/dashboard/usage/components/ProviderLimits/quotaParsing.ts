@@ -1,5 +1,7 @@
 import { getModelsByProviderId } from "@omniroute/open-sse/config/providerModels.ts";
 import { safePercentage } from "@/shared/utils/formatting";
+import { INFERX_PROVIDER_ID, INFERX_QUOTA_SOURCE } from "@/shared/utils/inferxConnection";
+import { KILOCODE_QUOTA_SOURCE } from "@/shared/utils/kilocodeBalance";
 
 const GLM_QUOTA_ORDER: Record<string, number> = { session: 0, weekly: 1, mcp_monthly: 2 };
 const CODEX_QUOTA_ORDER: Record<string, number> = {
@@ -13,11 +15,14 @@ const GLM_FAMILY_PROVIDERS = ["glm", "glm-cn", "glmt", "opencode-go"];
 const KIMI_CODING_PROVIDERS = ["kimi-coding", "kimi-coding-apikey"];
 const ANTIGRAVITY_PROVIDERS = ["antigravity", "agy"];
 const GEMINI_CLI_PROVIDERS = ["gemini-cli", "gemini_cli", "gcli"];
+const GEMINI_AI_STUDIO_QUOTA_ORDER = ["rpm", "tpm", "rpd"];
+const MISTRAL_QUOTA_ORDER = ["vibe_monthly", "api_monthly"];
 
 /**
  * Providers whose quotas already get a deterministic fixed-window order below
- * (Codex, GLM family, Kimi Coding, Antigravity/Agy, Gemini CLI). Display layers (e.g. QuotaCardExpanded)
- * must not re-sort these by remaining percentage, or they undo this order (#6687).
+ * (Codex, GLM family, Kimi Coding, Antigravity/Agy, Gemini CLI, Gemini AI Studio, Mistral).
+ * Display layers (e.g. QuotaCardExpanded) must not re-sort these by remaining percentage,
+ * or they undo this order (#6687).
  */
 export function hasFixedQuotaOrder(providerId: string | undefined): boolean {
   const id = String(providerId || "").toLowerCase();
@@ -26,7 +31,10 @@ export function hasFixedQuotaOrder(providerId: string | undefined): boolean {
     GLM_FAMILY_PROVIDERS.includes(id) ||
     KIMI_CODING_PROVIDERS.includes(id) ||
     ANTIGRAVITY_PROVIDERS.includes(id) ||
-    GEMINI_CLI_PROVIDERS.includes(id)
+    GEMINI_CLI_PROVIDERS.includes(id) ||
+    id === "gemini" ||
+    id === "mistral" ||
+    id === "mistral-vibe"
   );
 }
 
@@ -147,8 +155,16 @@ function normalizeQuotaEntry(name: string, quota: any = {}, extras: any = {}) {
       : {}),
     ...(quota?.overPlan !== undefined ? { overPlan: quota.overPlan === true } : {}),
     ...(quota?.displayName !== undefined ? { displayName: String(quota.displayName) } : {}),
+    ...(typeof quota?.model === "string" && quota.model.trim()
+      ? { model: quota.model.trim() }
+      : {}),
     ...(quota?.isPercentageOnly !== undefined
       ? { isPercentageOnly: quota.isPercentageOnly === true }
+      : {}),
+    ...(typeof quota?.currency === "string" && quota.currency ? { currency: quota.currency } : {}),
+    ...(typeof quota?.quotaSource === "string" ? { quotaSource: quota.quotaSource } : {}),
+    ...(quota?.fractionReported !== undefined
+      ? { fractionReported: quota.fractionReported === true }
       : {}),
     ...extras,
   };
@@ -322,7 +338,110 @@ function parseAgentrouter(data: any) {
   return quotaEntries(data).map(([quotaKey, quota]) => parseAgentrouterQuota(quotaKey, quota));
 }
 
+// InferX credit balance (open-sse/services/usage/inferx.ts) is a USD amount, rendered
+// through buildCreditsQuota() like AgentRouter so it shows as "$X.XX" rather than a %.
+function parseInferxQuota(_quotaKey: string, quota: any) {
+  const remaining = Number(quota?.remaining ?? 0);
+  const currency = quota?.currency || "USD";
+  const used = Number(quota?.used ?? 0);
+  const total = Number(quota?.total ?? 0);
+  const remainingPercentage =
+    safePercentage(quota?.remainingPercentage) ??
+    (total > 0 ? Math.max(0, Math.min(100, (remaining / total) * 100)) : remaining > 0 ? 100 : 0);
+  return buildCreditsQuota(currency, remaining, remainingPercentage, {
+    currency,
+    used,
+    total,
+    quotaSource: quota?.quotaSource,
+  });
+}
+
+function parseInferx(data: any) {
+  // Fetch errors (missing tenant/cookie, expired session) carry only `message`.
+  // Return no rows so the cards/widget render that top-level message and its
+  // recovery hint instead of a fabricated "error: 0% left" quota row.
+  if (data?.message) return [];
+  return quotaEntries(data).map(([quotaKey, quota]) => parseInferxQuota(quotaKey, quota));
+}
+
+// InferX is often connected as an openai-compatible-* node, so the provider id alone
+// isn't enough — also recognize the fetcher's plan name and quotaSource marker.
+function isInferxUsage(providerId: string, data: any): boolean {
+  if (providerId === INFERX_PROVIDER_ID) return true;
+  if (data?.plan === "InferX" || data?.plan === "InferX (Quota Exceeded)") return true;
+  return quotaEntries(data).some(([, quota]) => quota?.quotaSource === INFERX_QUOTA_SOURCE);
+}
+
+// Kilo Code credit balance (open-sse/services/usage/kilocode.ts) is a USD amount, rendered
+// through buildCreditsQuota() like InferX/AgentRouter so it shows as "$X.XX" rather than a %.
+function parseKilocodeQuota(_quotaKey: string, quota: any) {
+  const remaining = Number(quota?.remaining ?? 0);
+  const currency = quota?.currency || "USD";
+  const remainingPercentage =
+    safePercentage(quota?.remainingPercentage) ?? (remaining > 0 ? 100 : 0);
+  return buildCreditsQuota(currency, remaining, remainingPercentage, {
+    currency,
+    quotaSource: quota?.quotaSource,
+  });
+}
+
+function parseKilocode(data: any) {
+  // Fetch errors (missing token, rejected session) carry only `message`. Return no
+  // rows so the cards/widget render that top-level message instead of a fabricated
+  // "error: 0% left" quota row.
+  if (data?.message) return [];
+  return quotaEntries(data).map(([quotaKey, quota]) => parseKilocodeQuota(quotaKey, quota));
+}
+
+// Kilo Code is a first-class `kilocode` provider, but acknowledge the fetcher's plan
+// name and quotaSource marker too so a renamed/aliased connection still renders as credits.
+function isKilocodeUsage(providerId: string, data: any): boolean {
+  if (providerId === "kilocode") return true;
+  if (data?.plan === "Kilo Code" || data?.plan === "Kilo Code (Depleted)") return true;
+  return quotaEntries(data).some(([, quota]) => quota?.quotaSource === KILOCODE_QUOTA_SOURCE);
+}
+
+// Mistral monthly budgets (open-sse/services/usage/mistral.ts) are bounded currency windows
+// (progress bar + reset timer), not credit balances. Vibe Code always renders above API Studio.
+function parseMistral(data: any) {
+  const entries = quotaEntries(data);
+  // Status-only payloads (Free / PAYG / 403 / 401) carry a message and no windows. Return no
+  // rows so the card renders that message instead of "No quota data".
+  if (entries.length === 0 && typeof data?.message === "string" && data.message.trim()) return [];
+  const rank = (key: string) => {
+    const index = MISTRAL_QUOTA_ORDER.indexOf(key);
+    return index === -1 ? MISTRAL_QUOTA_ORDER.length : index;
+  };
+  return entries
+    .map(([name, quota], index) => ({ name, quota, index }))
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.index - b.index)
+    .map(({ name, quota }) => normalizeQuotaEntry(name, quota));
+}
+
+// Google AI Studio self-tracked rate-limit windows (open-sse/services/usage/gemini-ai-studio.ts)
+// render in fixed RPM → TPM → RPD order and carry the resolved model identity so operators
+// know which model's limits are displayed on a multi-model key.
+function parseGemini(data: any) {
+  const entries = quotaEntries(data);
+  if (entries.length === 0 && typeof data?.message === "string" && data.message.trim()) return [];
+  const topModel = typeof data?.model === "string" && data.model.trim() ? data.model.trim() : null;
+  const rank = (key: string) => {
+    const index = GEMINI_AI_STUDIO_QUOTA_ORDER.indexOf(key);
+    return index === -1 ? GEMINI_AI_STUDIO_QUOTA_ORDER.length : index;
+  };
+  return entries
+    .map(([name, quota], index) => ({ name, quota, index }))
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.index - b.index)
+    .map(({ name, quota }) => {
+      const windowModel =
+        typeof quota?.model === "string" && quota.model.trim() ? quota.model.trim() : topModel;
+      return normalizeQuotaEntry(name, quota, windowModel ? { model: windowModel } : {});
+    });
+}
+
 function parseProviderQuotas(providerId: string, data: any) {
+  if (isKilocodeUsage(providerId, data)) return parseKilocode(data);
+  if (isInferxUsage(providerId, data)) return parseInferx(data);
   if (providerId === "github") return parseGithub(data);
   if (["glm", "glm-cn", "glmt", "opencode-go"].includes(providerId)) return parseGlmFamily(data);
   if (providerId === "antigravity" || providerId === "agy") return parseAntigravity(data);
@@ -330,6 +449,8 @@ function parseProviderQuotas(providerId: string, data: any) {
   if (providerId === "claude") return parseClaude(data);
   if (providerId === "deepseek") return parseDeepseek(data);
   if (providerId === "agentrouter") return parseAgentrouter(data);
+  if (providerId === "gemini") return parseGemini(data);
+  if (providerId === "mistral" || providerId === "mistral-vibe") return parseMistral(data);
   return parseGeneric(data);
 }
 

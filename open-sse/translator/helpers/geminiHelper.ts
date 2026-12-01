@@ -1,5 +1,7 @@
 // Gemini helper functions for translator
 
+import { parseDataUri, stripDataUriPrefix } from "./dataUri.ts";
+import { readBlockThoughtSignature } from "./internalContentMetadata.ts";
 import { safeParseJSON } from "./jsonUtil.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -126,8 +128,8 @@ export const UNSUPPORTED_SCHEMA_CONSTRAINTS = [...GEMINI_UNSUPPORTED_SCHEMA_KEYS
 // (`safety_settings[N]: element predicate failed`), taking down every request
 // through that model. The Antigravity/Cloud Code surface already worked around
 // this for #5003 (see ANTIGRAVITY_UNSUPPORTED_SAFETY_CATEGORIES in
-// open-sse/executors/antigravity.ts) — this drops the same category from the
-// standard-path default so behavior is consistent across Gemini surfaces. A
+// open-sse/executors/antigravity/requestShaping.ts) — this drops the same category
+// from the standard-path default so behavior is consistent across Gemini surfaces. A
 // caller that explicitly supplies safetySettings (including one that itself
 // requests CIVIC_INTEGRITY) is still honored as-is — only this unconditional
 // default is scoped down.
@@ -173,6 +175,28 @@ function normalizeAudioMimeType(format: unknown): string {
   return `audio/${normalized}`;
 }
 
+/** First non-blank string MIME among `candidates`, trimmed ("" when none). */
+function explicitMimeOf(...candidates: unknown[]): string {
+  for (const mime of candidates) {
+    if (typeof mime === "string" && mime.trim()) return mime.trim();
+  }
+  return "";
+}
+
+/**
+ * Gemini inlineData for a payload that may be a data: URI or bare base64: the URI's
+ * full MIME (parameters kept) wins, then the caller's, then `fallbackMime`.
+ */
+function inlineDataPart(raw: string, explicitMime: string, fallbackMime: string): JsonRecord {
+  const parsed = parseDataUri(raw);
+  return {
+    inlineData: {
+      mimeType: parsed?.mimeType || explicitMime || fallbackMime,
+      data: parsed ? parsed.data : raw,
+    },
+  };
+}
+
 // Convert OpenAI content to Gemini parts
 export function convertOpenAIContentToParts(content: unknown): JsonRecord[] {
   const parts: JsonRecord[] = [];
@@ -182,141 +206,147 @@ export function convertOpenAIContentToParts(content: unknown): JsonRecord[] {
   } else if (Array.isArray(content)) {
     for (const item of content) {
       const rec = toRecord(item);
-      if (rec.type === "text") {
-        parts.push({ text: rec.text });
-      } else if (rec.type === "input_audio" || rec.type === "audio") {
-        const audio = toRecord(rec.input_audio || rec.audio);
-        if (typeof audio.data === "string" && audio.data) {
-          parts.push({
-            inlineData: {
-              mimeType: normalizeAudioMimeType(audio.format),
-              data: audio.data.replace(/^data:[a-zA-Z0-9/+-]+;base64,/, ""),
-            },
-          });
-        }
-      } else if (rec.type === "audio_url") {
-        // OpenAI-style audio_url (data: URI). Mirrors the image_url data-URL
-        // parser below but produces an audio inlineData part (#913).
-        const audioUrl = toRecord(rec.audio_url);
-        const url = typeof audioUrl.url === "string" ? audioUrl.url : "";
-        if (url.startsWith("data:")) {
-          const commaIndex = url.indexOf(",");
-          if (commaIndex !== -1) {
-            const mimePart = url.substring(5, commaIndex); // skip "data:"
-            const data = url.substring(commaIndex + 1);
-            const mimeType = mimePart.split(";")[0] || "audio/wav";
-            parts.push({ inlineData: { mimeType, data } });
-          }
-        }
-      } else {
-        // 1. Handle Gemini native inline_data injected into OpenAI arrays (e.g. Cherry Studio)
-        const geminiInline = toRecord(rec.inline_data || rec.inlineData);
-        if (geminiInline?.data) {
-          parts.push({
-            inlineData: {
-              mimeType: String(
-                geminiInline.mime_type || geminiInline.mimeType || "application/pdf"
-              ),
-              data: String(geminiInline.data).replace(/^data:[a-zA-Z0-9/+-]+;base64,/, ""),
-            },
-          });
-          continue;
-        }
-
-        // 2. Handle Claude-style source blocks commonly used by AI clients
-        const source = toRecord(rec.source);
-        if (source?.type === "base64" && source?.data) {
-          parts.push({
-            inlineData: {
-              mimeType: String(source.media_type || "application/pdf"),
-              data: String(source.data).replace(/^data:[a-zA-Z0-9/+-]+;base64,/, ""),
-            },
-          });
-          continue;
-        }
-
-        // 3. Handle raw data strings (e.g. {"type": "file", "data": "JVBER...", "mime_type": "..."}).
-        //    Also accept the Responses-API shape {"type":"input_file","file_data":"JVBER...","filename":...}
-        //    AND the OpenAI Chat Completions shape
-        //    {"type":"file","file":{"filename":...,"file_data":"data:<mime>;base64,..."}} so PDFs and
-        //    videos reach Gemini instead of being silently dropped (#2515). Gemini reads
-        //    application/pdf and video/* natively via inlineData, exactly like images.
-        const file = toRecord(rec.file);
-        const doc = toRecord(rec.document);
-        const rawDataStr =
-          rec.data || rec.file_data || file?.data || file?.file_data || doc?.data || doc?.file_data;
-        if (typeof rawDataStr === "string" && !rawDataStr.startsWith("http")) {
-          // Prefer the mime embedded in the data: URI (e.g. application/pdf, video/mp4) so
-          // documents and videos are not mislabeled as the fallback; the fallback applies
-          // only to bare base64 that carries no data: prefix.
-          let mimeType =
-            rec.mime_type ||
-            rec.media_type ||
-            file?.mime_type ||
-            doc?.mime_type ||
-            "application/pdf";
-          if (rawDataStr.startsWith("data:")) {
-            const commaIndex = rawDataStr.indexOf(",");
-            if (commaIndex !== -1) {
-              const parsedMime = rawDataStr.substring(5, commaIndex).split(";")[0];
-              if (parsedMime) mimeType = parsedMime;
-            }
-          }
-          const rawData = rawDataStr.replace(/^data:[a-zA-Z0-9/+-]+;base64,/, "");
-          parts.push({
-            inlineData: {
-              mimeType: String(mimeType),
-              data: rawData,
-            },
-          });
-          continue;
-        }
-
-        // 4. Standard OpenAI Data URIs
-        const imageUrl = toRecord(rec.image_url);
-        const imageObj = toRecord(rec.image);
-        const fileUrl = toRecord(rec.file_url);
-        const fileObj = toRecord(rec.file);
-        const docObj = toRecord(rec.document);
-        // `file_url` is a top-level string on the Responses-API input_file shape (#2515).
-        // `rec.image` (with nested {url}) is emitted by some MCP tool wrappers and
-        // translation layers as an alternative to `rec.image_url` (#2807).
-        const fileData =
-          (typeof rec.file_url === "string" ? rec.file_url : undefined) ||
-          // AI SDK-style image part: { type: "image", image: "data:...;base64,..." } (#1330)
-          (typeof rec.image === "string" ? rec.image : undefined) ||
-          imageUrl?.url ||
-          imageObj?.url ||
-          fileUrl?.url ||
-          fileObj?.url ||
-          docObj?.url;
-        if (typeof fileData === "string" && fileData.startsWith("data:")) {
-          const commaIndex = fileData.indexOf(",");
-          if (commaIndex !== -1) {
-            const mimePart = fileData.substring(5, commaIndex); // skip "data:"
-            const data = fileData.substring(commaIndex + 1);
-            const mimeType = mimePart.split(";")[0];
-
-            parts.push({
-              inlineData: { mimeType, data },
-            });
-          }
-        } else if (typeof fileData === "string" && /^https?:\/\//i.test(fileData)) {
-          // Remote URLs cannot be embedded as inlineData (which requires base64),
-          // but Gemini's Part schema natively accepts `fileData: { fileUri }` for
-          // HTTP/HTTPS sources — the model fetches the asset itself. Pass the URL
-          // through instead of dropping it (#2807; ported from upstream PR #344).
-          // The MIME type is intentionally `image/*` because we do not block on
-          // a HEAD request to sniff it; Gemini infers the concrete type on fetch.
-          parts.push({
-            fileData: { fileUri: fileData, mimeType: "image/*" },
-          });
-        }
+      const before = parts.length;
+      appendOpenAIContentItemParts(parts, rec);
+      // A signed media part (Gemini 3 image editing) keeps its own thoughtSignature.
+      const thoughtSignature = readBlockThoughtSignature(rec);
+      if (!thoughtSignature) continue;
+      for (let i = before; i < parts.length; i++) {
+        if (parts[i].inlineData || parts[i].fileData) parts[i] = { ...parts[i], thoughtSignature };
       }
     }
   }
 
   return parts;
+}
+
+// One OpenAI content item → Gemini part(s), appended to `parts`.
+function appendOpenAIContentItemParts(parts: JsonRecord[], rec: JsonRecord): void {
+  if (rec.type === "text") {
+    parts.push({ text: rec.text });
+  } else if (rec.type === "input_audio" || rec.type === "audio") {
+    const audio = toRecord(rec.input_audio || rec.audio);
+    // The /v1beta ingress records the caller's exact MIME (audio/x-wav, audio/mp3, ...).
+    if (typeof audio.data === "string" && audio.data) {
+      parts.push({
+        inlineData: {
+          mimeType:
+            explicitMimeOf(rec.mime_type ?? rec.mimeType) || normalizeAudioMimeType(audio.format),
+          data: stripDataUriPrefix(audio.data),
+        },
+      });
+    }
+  } else if (rec.type === "audio_url") {
+    // OpenAI-style audio_url (data: URI). Mirrors the image_url data-URL
+    // parser below but produces an audio inlineData part (#913).
+    const parsed = parseDataUri(toRecord(rec.audio_url).url);
+    if (parsed) {
+      const mimeType =
+        parsed.mimeType || explicitMimeOf(rec.mime_type, rec.mimeType) || "audio/wav";
+      parts.push({ inlineData: { mimeType, data: parsed.data } });
+    }
+  } else {
+    // 1. Handle Gemini native inline_data injected into OpenAI arrays (e.g. Cherry Studio)
+    const geminiInline = toRecord(rec.inline_data || rec.inlineData);
+    if (geminiInline?.data) {
+      const explicitMime = explicitMimeOf(geminiInline.mime_type, geminiInline.mimeType);
+      parts.push(inlineDataPart(String(geminiInline.data), explicitMime, "application/pdf"));
+      return;
+    }
+
+    // 1b. Gemini native fileData (a fileUri reference) injected into OpenAI arrays
+    const geminiFile = toRecord(rec.file_data || rec.fileData);
+    const nativeFileUri = geminiFile.fileUri ?? geminiFile.file_uri;
+    if (typeof nativeFileUri === "string" && nativeFileUri) {
+      const mime = geminiFile.mimeType ?? geminiFile.mime_type;
+      parts.push({
+        fileData: {
+          fileUri: nativeFileUri,
+          ...(typeof mime === "string" && mime ? { mimeType: mime } : {}),
+        },
+      });
+      return;
+    }
+
+    // 2. Handle Claude-style source blocks commonly used by AI clients
+    const source = toRecord(rec.source);
+    if (source?.type === "base64" && source?.data) {
+      parts.push(
+        inlineDataPart(String(source.data), explicitMimeOf(source.media_type), "application/pdf")
+      );
+      return;
+    }
+
+    // 3. Handle raw data strings (e.g. {"type": "file", "data": "JVBER...", "mime_type": "..."}).
+    //    Also accept the Responses-API shape {"type":"input_file","file_data":"JVBER...","filename":...}
+    //    AND the OpenAI Chat Completions shape
+    //    {"type":"file","file":{"filename":...,"file_data":"data:<mime>;base64,..."}} so PDFs and
+    //    videos reach Gemini instead of being silently dropped (#2515). Gemini reads
+    //    application/pdf and video/* natively via inlineData, exactly like images.
+    const file = toRecord(rec.file);
+    const doc = toRecord(rec.document);
+    const rawDataStr =
+      rec.data || rec.file_data || file?.data || file?.file_data || doc?.data || doc?.file_data;
+    if (typeof rawDataStr === "string" && !/^https?:\/\//i.test(rawDataStr)) {
+      // Prefer the full mime embedded in the data: URI (e.g. application/pdf, video/mp4,
+      // audio/pcm;rate=16000) so documents and videos are not mislabeled as the fallback;
+      // the caller's mime / fallback applies only when the URI names no type.
+      const explicitMime = explicitMimeOf(
+        rec.mime_type,
+        rec.media_type,
+        file?.mime_type,
+        doc?.mime_type
+      );
+      parts.push(inlineDataPart(rawDataStr, explicitMime, "application/pdf"));
+      return;
+    }
+
+    // 4. Standard OpenAI Data URIs
+    const imageUrl = toRecord(rec.image_url);
+    const imageObj = toRecord(rec.image);
+    const fileUrl = toRecord(rec.file_url);
+    const fileObj = toRecord(rec.file);
+    const docObj = toRecord(rec.document);
+    // `file_url` is a top-level string on the Responses-API input_file shape (#2515).
+    // `rec.image` (with nested {url}) is emitted by some MCP tool wrappers and
+    // translation layers as an alternative to `rec.image_url` (#2807).
+    const fileData =
+      (typeof rec.file_url === "string" ? rec.file_url : undefined) ||
+      // AI SDK-style image part: { type: "image", image: "data:...;base64,..." } (#1330)
+      (typeof rec.image === "string" ? rec.image : undefined) ||
+      imageUrl?.url ||
+      imageObj?.url ||
+      fileUrl?.url ||
+      fileObj?.url ||
+      docObj?.url;
+    const parsed = parseDataUri(fileData);
+    if (parsed) {
+      const mimeType =
+        parsed.mimeType ||
+        explicitMimeOf(rec.mime_type, rec.mimeType, fileUrl?.mime_type) ||
+        "image/png";
+      parts.push({ inlineData: { mimeType, data: parsed.data } });
+    } else if (
+      typeof fileData === "string" &&
+      (/^(?:https?|gs):\/\//i.test(fileData) || /^files\/[\w-]+$/.test(fileData))
+    ) {
+      // Remote URLs cannot be embedded as inlineData (which requires base64),
+      // but Gemini's Part schema natively accepts `fileData: { fileUri }` for
+      // HTTP/HTTPS, Cloud Storage (gs://) and Files API sources — the model
+      // fetches the asset itself. Pass the URI through instead of dropping it
+      // (#2807; ported from upstream PR #344). The caller's mime_type (set by
+      // the /v1beta ingress from a native fileData part) is kept; otherwise the
+      // MIME type is `image/*` because we do not block on a HEAD request to
+      // sniff it, and Gemini infers the concrete type on fetch.
+      const callerMime = rec.mime_type ?? rec.mimeType ?? fileUrl?.mime_type;
+      parts.push({
+        fileData: {
+          fileUri: fileData,
+          mimeType: typeof callerMime === "string" && callerMime ? callerMime : "image/*",
+        },
+      });
+    }
+  }
 }
 
 // Extract text content from OpenAI content
@@ -534,9 +564,15 @@ function convertEnumValuesToStrings(obj: unknown): void {
     if (record.type === "integer" || record.type === "number") {
       delete record.enum;
     } else {
-      record.enum = record.enum.map((v: unknown) => String(v));
-      if (!record.type) {
-        record.type = "string";
+      // null is "no value", not the literal string "null" (nullability is kept separately).
+      const values = record.enum.filter((v: unknown) => v !== null && v !== undefined);
+      if (values.length === 0) {
+        delete record.enum;
+      } else {
+        record.enum = values.map((v: unknown) => String(v));
+        if (!record.type) {
+          record.type = "string";
+        }
       }
     }
   }
@@ -560,8 +596,8 @@ function mergeAllOf(obj: unknown): void {
       const itemRecord = toRecord(item);
       const itemProperties = toRecord(itemRecord.properties);
       if (Object.keys(itemProperties).length > 0) {
-        if (!merged.properties) merged.properties = {};
-        Object.assign(merged.properties, itemProperties);
+        // Spread (CopyDataProperties) keeps an own `__proto__`; Object.assign would not.
+        merged.properties = { ...merged.properties, ...itemProperties };
       }
       if (itemRecord.required && Array.isArray(itemRecord.required)) {
         if (!merged.required) merged.required = [];
@@ -696,7 +732,9 @@ function preserveNullable(obj: unknown): void {
   if (
     (Array.isArray(record.type) && record.type.includes("null")) ||
     hasNullBranch(record.anyOf) ||
-    hasNullBranch(record.oneOf)
+    hasNullBranch(record.oneOf) ||
+    (Array.isArray(record.enum) && record.enum.includes(null)) ||
+    record.const === null
   ) {
     record.nullable = true;
   }
@@ -717,13 +755,12 @@ export function cleanJSONSchemaForAntigravity(
   const root = cloneSchemaValue(schema);
   let cleaned = inlineLocalSchemaRefs(root, root);
 
-  // Phase 1: Convert and prepare
+  // Phase 1: Convert and prepare. Response schemas only: record nullability while
+  // the union (or a null enum value) still exists; afterwards there is nothing
+  // left to detect (#12308).
   convertConstToEnum(cleaned);
-  convertEnumValuesToStrings(cleaned);
-
-  // Phase 1b: response schemas only — record nullability while the union
-  // still exists; afterwards there is nothing left to detect (#12308).
   if (options.preserveNullable) preserveNullable(cleaned);
+  convertEnumValuesToStrings(cleaned);
 
   // Phase 2: Flatten complex structures
   mergeAllOf(cleaned);

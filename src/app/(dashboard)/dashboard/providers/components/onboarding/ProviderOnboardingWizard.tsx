@@ -9,6 +9,7 @@ import {
   Badge,
   Button,
   Card,
+  ChatGptOAuthModal,
   CursorAuthModal,
   Input,
   KiroOAuthWrapper,
@@ -311,6 +312,44 @@ function ResultSummary({
         </div>
       </div>
     </Card>
+  );
+}
+
+export function WizardOAuthModal({
+  selectedProvider,
+  isOpen,
+  onSuccess,
+  onClose,
+}: {
+  selectedProvider: WizardProviderOption;
+  isOpen: boolean;
+  onSuccess: () => void;
+  onClose: () => void;
+}) {
+  if (selectedProvider.id === "kiro" || selectedProvider.id === "amazon-q") {
+    return (
+      <KiroOAuthWrapper
+        isOpen={isOpen}
+        providerInfo={{ id: selectedProvider.id, name: selectedProvider.name }}
+        onSuccess={onSuccess}
+        onClose={onClose}
+      />
+    );
+  }
+  if (selectedProvider.id === "chatgpt") {
+    return <ChatGptOAuthModal isOpen={isOpen} onSuccess={onSuccess} onClose={onClose} />;
+  }
+  if (selectedProvider.id === "cursor") {
+    return <CursorAuthModal isOpen={isOpen} onSuccess={onSuccess} onClose={onClose} />;
+  }
+  return (
+    <OAuthModal
+      isOpen={isOpen}
+      provider={selectedProvider.id}
+      providerInfo={selectedProvider}
+      onSuccess={onSuccess}
+      onClose={onClose}
+    />
   );
 }
 
@@ -919,29 +958,14 @@ export default function ProviderOnboardingWizard() {
         <ResultSummary connection={createdConnection} testResult={testResult} error={error} t={t} />
       )}
 
-      {selectedProvider &&
-        (selectedProvider.id === "kiro" || selectedProvider.id === "amazon-q" ? (
-          <KiroOAuthWrapper
-            isOpen={showOAuthModal}
-            providerInfo={{ id: selectedProvider.id, name: selectedProvider.name }}
-            onSuccess={handleOAuthSuccess}
-            onClose={() => setShowOAuthModal(false)}
-          />
-        ) : selectedProvider.id === "cursor" ? (
-          <CursorAuthModal
-            isOpen={showOAuthModal}
-            onSuccess={handleOAuthSuccess}
-            onClose={() => setShowOAuthModal(false)}
-          />
-        ) : (
-          <OAuthModal
-            isOpen={showOAuthModal}
-            provider={selectedProvider.id}
-            providerInfo={selectedProvider}
-            onSuccess={handleOAuthSuccess}
-            onClose={() => setShowOAuthModal(false)}
-          />
-        ))}
+      {selectedProvider && (
+        <WizardOAuthModal
+          selectedProvider={selectedProvider}
+          isOpen={showOAuthModal}
+          onSuccess={handleOAuthSuccess}
+          onClose={() => setShowOAuthModal(false)}
+        />
+      )}
     </div>
   );
 }

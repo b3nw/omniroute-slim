@@ -11,6 +11,11 @@ import { createEmbeddingResponse, type EmbeddingHandlerOptions } from "@/lib/emb
 import { extractApiKey, isValidApiKey } from "@/sse/services/auth";
 import { extractGoogApiKeyHeader } from "@/sse/services/googApiKeyAuth";
 import { getSpecialtyModelsResponse } from "@/app/api/v1/_shared/specialtyCatalog";
+import { generateRequestId } from "@/shared/utils/requestId";
+import {
+  resolveVerifiedInternalRequestType,
+  runWithCallLogRequestType,
+} from "@/lib/usage/callLogRequestTypeContext";
 
 export const dynamic = "force-dynamic";
 
@@ -58,7 +63,7 @@ export async function handleValidatedEmbeddingRequestBody(
   return createEmbeddingResponse(body, options);
 }
 
-async function postHandler(request, context) {
+async function postHandler(request, _context) {
   let rawBody;
   try {
     rawBody = await request.json();
@@ -104,8 +109,19 @@ async function postHandler(request, context) {
     apiKeyId: apiKeyMeta?.id || null,
     apiKeyName: apiKeyMeta?.name || null,
     connectionId: null,
-    allowedConnections: apiKeyMeta?.allowedConnections ?? null,
+    // The DB stores an unrestricted key as []; only a non-empty list restricts.
+    allowedConnections: apiKeyMeta?.allowedConnections?.length
+      ? apiKeyMeta.allowedConnections
+      : null,
+    // One id for every attempt of this request (combo failover rows group under it).
+    correlationId: generateRequestId(),
+    requestedModel: body.model,
+    signal: request.signal ?? null,
   });
 }
 
-export const POST = postHandler;
+export function POST(request, context) {
+  const internalType = resolveVerifiedInternalRequestType(request);
+  if (!internalType) return postHandler(request, context);
+  return runWithCallLogRequestType(internalType, () => postHandler(request, context));
+}

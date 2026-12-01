@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import type { CompressionConfig, CompressionMode, CompressionResult } from "./types.ts";
 import { jsonSha256 } from "../../utils/jsonHash.ts";
-import { registerMemoryPressureEvictor } from "../../utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "../../utils/heapPressure.ts";
 
 export const MEMO_CAP = 5_000;
 /** Entries larger than this (serialized UTF-8 bytes) are never memoized. */
@@ -94,6 +97,11 @@ function evictMemoCache(): void {
 }
 
 registerMemoryPressureEvictor("compression.resultMemo", evictMemoCache);
+registerMemoryStoreInspector("compression.resultMemo", () => ({
+  entries: memoMap.size,
+  bytes: state.totalBytes,
+  cap: MEMO_CAP,
+}));
 
 /** Compute hits/misses/hitRate for lookups within the last `windowMs`. */
 function windowStats(windowMs: number): { hits: number; misses: number; hitRate: number } {

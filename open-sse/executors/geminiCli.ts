@@ -27,12 +27,15 @@ import {
 import { scrubProxyAndFingerprintHeaders } from "../services/antigravityHeaderScrub.ts";
 import { getActiveClientVersion } from "@/lib/client-versions/registry";
 import {
+  ADAPTIVE_BODY_BYTES_FREE,
+  MAX_ADAPTIVE_GEMINI_CLI_FIRST_BYTE_TIMEOUT_MS,
   computeAdaptiveGeminiCliFirstByteTimeoutMs,
   fetchWithFirstByteDeadline,
   isGeminiCliFirstByteTimeout,
   type GeminiCliAttemptTiming,
 } from "./geminiCliFirstByte.ts";
 import { getGeminiCliFirstByteConfig } from "@/shared/utils/runtimeTimeouts";
+import { registerMemoryPressureEvictor } from "../utils/heapPressure.ts";
 
 import {
   GEMINI_CLI_ENDPOINT_FALLBACKS,
@@ -132,10 +135,10 @@ function getGeminiCliCredentialHeaderOptions(credentials?: ProviderCredentials |
         : undefined;
   const isAdc = Boolean(
     psd?.isAdc === true ||
-      credRecord?.isAdc === true ||
-      psd?.authType === "adc" ||
-      credRecord?.authType === "adc" ||
-      rawQuotaProjectId
+    credRecord?.isAdc === true ||
+    psd?.authType === "adc" ||
+    credRecord?.authType === "adc" ||
+    rawQuotaProjectId
   );
   const customUserAgent =
     typeof psd?.customUserAgent === "string" && psd.customUserAgent.trim()
@@ -153,24 +156,22 @@ function getGeminiCliCredentialHeaderOptions(credentials?: ProviderCredentials |
   };
 }
 
+/** Shallow-clone a Cloud Code envelope without `_omniroute*` markers (outer + `request`). */
+function stripGeminiCliEnvelope(body: Record<string, unknown>): Record<string, unknown> {
+  const cloned = stripInternalBodyFields({ ...body }) as Record<string, unknown>;
+  if (cloned.request && typeof cloned.request === "object" && !Array.isArray(cloned.request)) {
+    cloned.request = stripInternalBodyFields({ ...(cloned.request as Record<string, unknown>) });
+  }
+  return cloned;
+}
+
 function finalizeGeminiCliWirePayload(
   headers: Record<string, string>,
   body: Record<string, unknown>
 ): { headers: Record<string, string>; bodyString: string } {
-  if (isCliCompatEnabled("gemini-cli")) {
-    return applyFingerprint("gemini-cli", headers, body);
-  }
-  const cloned: Record<string, unknown> = { ...body };
-  stripInternalBodyFields(cloned);
-  if (cloned.request && typeof cloned.request === "object" && !Array.isArray(cloned.request)) {
-    const inner = { ...(cloned.request as Record<string, unknown>) };
-    stripInternalBodyFields(inner);
-    cloned.request = inner;
-  }
-  return {
-    headers,
-    bodyString: JSON.stringify(cloned),
-  };
+  return isCliCompatEnabled("gemini-cli")
+    ? applyFingerprint("gemini-cli", headers, body)
+    : { headers, bodyString: JSON.stringify(stripGeminiCliEnvelope(body)) };
 }
 
 /**
@@ -304,7 +305,8 @@ function logGeminiCliAttemptTiming(
  */
 function transformUpstreamSseToOpenAi(
   upstreamBody: ReadableStream<Uint8Array>,
-  model: string
+  model: string,
+  onComplete?: () => void
 ): ReadableStream<Uint8Array> {
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
@@ -371,6 +373,7 @@ function transformUpstreamSseToOpenAi(
         if (!doneEmitted) {
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         }
+        onComplete?.();
         controller.close();
       } catch (err) {
         controller.error(err);
@@ -457,6 +460,48 @@ async function collectUpstreamSseToCompletion(
 }
 
 const LARGE_PROMPT_BODY_BYTES = 80_000;
+const IDLE_SPLIT_MIN_GAP_MS = 30_000;
+const IDLE_SPLIT_MAX_GAP_MS = 600_000;
+const IDLE_SPLIT_MAX_ATTEMPT_MS = 8_000;
+// Single-attempt ceiling on an idle connection inside a combo: leaves headroom in the
+// 30s combo target window for the combo to fail over after a stalled prefill.
+const IDLE_COMBO_MAX_SINGLE_ATTEMPT_MS = 24_000;
+const MAX_IDLE_ENTRIES = 1024;
+
+// Per-connection last upstream completion, anchored on globalThis so every Next.js
+// route chunk shares one table. Used to spot pooled sockets that sat idle long
+// enough to have been silently dropped by an intermediary.
+const IDLE_STATE_KEY = Symbol.for("omniroute.geminiCliConnectionIdle");
+const lastUpstreamCompletionAt = ((globalThis as Record<symbol, unknown>)[IDLE_STATE_KEY] ??=
+  new Map<string, number>()) as Map<string, number>;
+
+registerMemoryPressureEvictor("geminiCli.connectionIdle", () => lastUpstreamCompletionAt.clear());
+
+export function recordGeminiCliUpstreamCompletion(
+  connectionId: string | null | undefined,
+  now = Date.now()
+): void {
+  if (!connectionId) return;
+  // Re-insert so Map iteration order tracks recency for FIFO eviction.
+  lastUpstreamCompletionAt.delete(connectionId);
+  lastUpstreamCompletionAt.set(connectionId, now);
+  while (lastUpstreamCompletionAt.size > MAX_IDLE_ENTRIES) {
+    const oldest = lastUpstreamCompletionAt.keys().next().value;
+    if (oldest === undefined) break;
+    lastUpstreamCompletionAt.delete(oldest);
+  }
+}
+
+export function resetGeminiCliConnectionIdleMapForTests(): void {
+  lastUpstreamCompletionAt.clear();
+}
+
+function isIdleConnection(connectionId: string | null | undefined, now: number): boolean {
+  const last = connectionId ? lastUpstreamCompletionAt.get(connectionId) : undefined;
+  if (last === undefined) return false;
+  const gapMs = now - last;
+  return gapMs >= IDLE_SPLIT_MIN_GAP_MS && gapMs <= IDLE_SPLIT_MAX_GAP_MS;
+}
 
 function readGeminiCliThinkingConfig(requestPayload: Record<string, unknown>): {
   thinkingLevel: string | null;
@@ -465,8 +510,7 @@ function readGeminiCliThinkingConfig(requestPayload: Record<string, unknown>): {
   const request = requestPayload?.request as Record<string, unknown> | undefined;
   const generationConfig = request?.generationConfig as Record<string, unknown> | undefined;
   const thinkingConfig = (generationConfig?.thinkingConfig ?? generationConfig?.thinking_config) as
-    | Record<string, unknown>
-    | undefined;
+    Record<string, unknown> | undefined;
   const level = thinkingConfig?.thinkingLevel ?? thinkingConfig?.thinking_level;
   const budget = thinkingConfig?.thinkingBudget ?? thinkingConfig?.thinking_budget;
   return {
@@ -481,12 +525,20 @@ function readGeminiCliThinkingConfig(requestPayload: Record<string, unknown>): {
  * fans out across accounts, so a same-account retry only burns the target's time
  * budget and invites 429s from overlapping prefills: one attempt only. Standalone
  * large prompts retry at most once.
+ *
+ * Exception: a small non-thinking combo prompt on a connection idle for 30s-10min gets
+ * a short pooled attempt plus one full fresh-socket retry, so a stale pooled socket
+ * that stalls before headers recovers without burning the combo step. Thinking or
+ * large prompts keep a single attempt (a short slice would cut a legitimate prefill
+ * and a retry would duplicate it), capped to fit the combo target window.
  */
-function resolveGeminiCliFirstByteBudget(
+export function resolveGeminiCliFirstByteBudget(
   requestPayload: Record<string, unknown>,
   bodyString: string,
-  skipUpstreamRetry: boolean
-): { timeoutMs: number; maxAttempts: number } {
+  skipUpstreamRetry: boolean,
+  connectionId?: string | null,
+  now = Date.now()
+): { timeoutMs: number; maxAttempts: number; totalBudgetMs?: number } {
   const config = getGeminiCliFirstByteConfig();
   const bodyByteLength = Buffer.byteLength(bodyString, "utf8");
   const timeoutMs = computeAdaptiveGeminiCliFirstByteTimeoutMs({
@@ -494,9 +546,30 @@ function resolveGeminiCliFirstByteBudget(
     bodyByteLength,
     ...readGeminiCliThinkingConfig(requestPayload),
   });
+  if (skipUpstreamRetry) {
+    if (timeoutMs > 0 && isIdleConnection(connectionId, now)) {
+      const hasAdaptiveBonus =
+        timeoutMs > config.timeoutMs || bodyByteLength > ADAPTIVE_BODY_BYTES_FREE;
+      if (hasAdaptiveBonus) {
+        return {
+          timeoutMs: Math.min(timeoutMs, IDLE_COMBO_MAX_SINGLE_ATTEMPT_MS),
+          maxAttempts: 1,
+        };
+      }
+      const attempt1Ms = Math.min(IDLE_SPLIT_MAX_ATTEMPT_MS, Math.floor((timeoutMs * 2) / 3));
+      return {
+        timeoutMs: attempt1Ms,
+        maxAttempts: 2,
+        totalBudgetMs: Math.min(
+          MAX_ADAPTIVE_GEMINI_CLI_FIRST_BYTE_TIMEOUT_MS,
+          attempt1Ms + timeoutMs
+        ),
+      };
+    }
+    return { timeoutMs, maxAttempts: 1 };
+  }
   let maxAttempts = config.maxAttempts;
-  if (skipUpstreamRetry) maxAttempts = 1;
-  else if (bodyByteLength > LARGE_PROMPT_BODY_BYTES) maxAttempts = Math.min(maxAttempts, 2);
+  if (bodyByteLength > LARGE_PROMPT_BODY_BYTES) maxAttempts = Math.min(maxAttempts, 2);
   return { timeoutMs, maxAttempts };
 }
 
@@ -558,7 +631,7 @@ export class GeminiCliExecutor extends BaseExecutor {
     const tier = (credentials.providerSpecificData?.tier as string | undefined) || "FREE";
 
     if (body && typeof body === "object" && "request" in (body as Record<string, unknown>)) {
-      return body;
+      return stripGeminiCliEnvelope(body as Record<string, unknown>);
     }
 
     const credRecord = credentials as Record<string, unknown>;
@@ -827,9 +900,17 @@ export class GeminiCliExecutor extends BaseExecutor {
           url,
           init: { method: "POST", headers, body: bodyString },
           signal,
-          ...resolveGeminiCliFirstByteBudget(requestPayload, bodyString, skipUpstreamRetry),
+          ...resolveGeminiCliFirstByteBudget(
+            requestPayload,
+            bodyString,
+            skipUpstreamRetry,
+            activeCredentials.connectionId
+          ),
           onAttempt: (timing) => logGeminiCliAttemptTiming(log, timing),
         });
+        const markUpstreamCompletion = () =>
+          recordGeminiCliUpstreamCompletion(activeCredentials.connectionId);
+        markUpstreamCompletion();
 
         // 429: Halt endpoint cycling immediately
         if (response.status === 429) {
@@ -928,7 +1009,11 @@ export class GeminiCliExecutor extends BaseExecutor {
           if (!response.body) {
             throw new Error("Upstream response has no body");
           }
-          const transformedStream = transformUpstreamSseToOpenAi(response.body, model);
+          const transformedStream = transformUpstreamSseToOpenAi(
+            response.body,
+            model,
+            markUpstreamCompletion
+          );
           const streamResponse = new Response(transformedStream, {
             status: 200,
             headers: {
@@ -948,6 +1033,7 @@ export class GeminiCliExecutor extends BaseExecutor {
             throw new Error("Upstream response has no body");
           }
           const completion = await collectUpstreamSseToCompletion(response.body, model);
+          markUpstreamCompletion();
           const jsonResponse = new Response(JSON.stringify(completion), {
             status: 200,
             headers: {

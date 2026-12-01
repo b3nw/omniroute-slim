@@ -7,8 +7,16 @@ import { FORMATS } from "../formats.ts";
 import { v4 as uuidv4, v5 as uuidv5 } from "uuid";
 import { capMaxOutputTokens, capThinkingBudget } from "@/lib/modelCapabilities";
 import {
+  normalizeBaseMimeType,
+  parseBase64DataUri,
+  stripDataUriPrefix,
+} from "../helpers/dataUri.ts";
+import {
+  applyKiroV1betaHints,
+  extractKiroTextParts,
   parseToolInput,
   normalizeKiroToolSchema,
+  resolveKiroToolContext,
   serializeToolResultContent,
 } from "./openai-to-kiro/messageHelpers.ts";
 import {
@@ -315,11 +323,7 @@ function convertMessages(messages, tools, model) {
         typeof msg.content === "string"
           ? msg.content.trim()
           : Array.isArray(msg.content)
-            ? msg.content
-                .filter((c) => c.type === "text" || c.text)
-                .map((c) => c.text || "")
-                .join("\n")
-                .trim()
+            ? extractKiroTextParts(msg.content).join("\n").trim()
             : "";
       if (deferredText) deferredAssistantContent.push(deferredText);
       continue;
@@ -350,36 +354,23 @@ function convertMessages(messages, tools, model) {
       if (typeof msg.content === "string") {
         content = msg.content;
       } else if (Array.isArray(msg.content)) {
-        const textParts = msg.content
-          .filter((c) => c.type === "text" || c.text)
-          .map((c) => c.text || "");
-        content = textParts.join("\n");
+        content = extractKiroTextParts(msg.content).join("\n");
 
         // Extract images (OpenAI image_url and Anthropic image formats).
         // Skip entirely for models that do not support images — see supportsImages.
         for (const block of msg.content) {
-          if (supportsImages && block.type === "image_url") {
-            const url: string = block.image_url?.url || "";
-            if (url.startsWith("data:")) {
-              // data:image/jpeg;base64,<data>
-              const [header, bytes] = url.split(",", 2);
-              const mediaType = header.split(";")[0].replace("data:", ""); // e.g. "image/jpeg"
-              const format = mediaType.split("/")[1] || "jpeg";
-              if (bytes) pendingImages.push({ format, source: { bytes } });
-            }
-          } else if (supportsImages && block.type === "image" && block.source?.type === "base64") {
-            const format = (block.source.media_type || "image/jpeg").split("/")[1] || "jpeg";
-            if (block.source.data)
-              pendingImages.push({ format, source: { bytes: block.source.data } });
-          } else if (supportsImages && block.type === "image" && typeof block.image === "string") {
-            // AI SDK-style image part: { type: "image", image: "data:...;base64,..." } (#1330)
-            const url = block.image;
-            if (url.startsWith("data:")) {
-              const [header, bytes] = url.split(",", 2);
-              const mediaType = header.split(";")[0].replace("data:", "");
-              const format = mediaType.split("/")[1] || "jpeg";
-              if (bytes) pendingImages.push({ format, source: { bytes } });
-            }
+          if (supportsImages && block.type === "image" && block.source?.type === "base64") {
+            const mediaType = normalizeBaseMimeType(block.source.media_type) || "image/jpeg";
+            const format = mediaType.split("/")[1] || "jpeg";
+            const bytes = stripDataUriPrefix(String(block.source.data || ""));
+            if (bytes) pendingImages.push({ format, source: { bytes } });
+          } else if (supportsImages && (block.type === "image_url" || block.type === "image")) {
+            // data:image/jpeg;base64,<data> — OpenAI image_url or AI SDK-style image (#1330)
+            const parsed = parseBase64DataUri(
+              block.type === "image_url" ? block.image_url?.url : block.image
+            );
+            const format = parsed?.baseMime.split("/")[1] || "jpeg";
+            if (parsed) pendingImages.push({ format, source: { bytes: parsed.data } });
           }
         }
 
@@ -422,11 +413,7 @@ function convertMessages(messages, tools, model) {
       let toolUses = [];
 
       if (Array.isArray(msg.content)) {
-        const textBlocks = msg.content.filter((c) => c.type === "text");
-        textContent = textBlocks
-          .map((b) => b.text)
-          .join("\n")
-          .trim();
+        textContent = extractKiroTextParts(msg.content, true).join("\n").trim();
 
         const toolUseBlocks = msg.content.filter((c) => c.type === "tool_use");
         toolUses = toolUseBlocks;
@@ -819,55 +806,13 @@ export function buildKiroPayload(model, body, stream, credentials) {
   // auto-kiro aliases are rejected above instead of silently degrading to another model.
   const { upstream: normalizedModel, thinking: modelRequestsThinking } =
     resolveKiroModelAlias(model);
-  const messages = body.messages || [];
-  let tools = body.tools || [];
+  const hinted = applyKiroV1betaHints(body); // /v1beta allowlist + inlined format guidance
+  // Declared tools (or a schema synthesized from history), with the tool history
+  // flattened / neutralized when the allowlist or tool_choice none forbids tool calls.
+  const { messages, tools } = resolveKiroToolContext(hinted);
   const maxTokens = body.max_tokens ?? body.max_completion_tokens ?? 32000;
   const temperature = body.temperature;
   const topP = body.top_p;
-
-  // Kiro rejects history that references toolUses/toolResults without a tools
-  // schema in userInputMessageContext. When callers omit body.tools but the
-  // message history still contains assistant.tool_calls / role=tool turns,
-  // synthesize a minimal tool schema from the tool names present in history
-  // so Kiro accepts the request instead of returning `Improperly formed
-  // request`. This preserves tool-call history and is a no-op when body.tools
-  // is already populated.
-  if (tools.length === 0) {
-    const seen = new Set<string>();
-    const synthesized: Array<Record<string, unknown>> = [];
-    const pushName = (name: unknown) => {
-      if (typeof name === "string" && name && !seen.has(name)) {
-        seen.add(name);
-        synthesized.push({
-          type: "function",
-          function: {
-            name,
-            description: `Tool: ${name}`,
-            parameters: { type: "object", properties: {}, required: [] },
-          },
-        });
-      }
-    };
-    for (const msg of messages) {
-      if (msg?.role !== "assistant") continue;
-      if (Array.isArray(msg.tool_calls)) {
-        for (const tc of msg.tool_calls) {
-          pushName(tc?.function?.name || tc?.name);
-        }
-      }
-      // Anthropic-style assistant blocks: content:[{type:"tool_use", name, ...}]
-      if (Array.isArray(msg.content)) {
-        for (const block of msg.content) {
-          if (block?.type === "tool_use") {
-            pushName(block.name);
-          }
-        }
-      }
-    }
-    if (synthesized.length > 0) {
-      tools = synthesized;
-    }
-  }
 
   const { history, currentMessage, toolsAttached, toolDocs } = convertMessages(
     messages,

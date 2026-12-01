@@ -18,6 +18,7 @@ import {
 } from "../../../src/domain/pipeline.ts";
 import { renderPrompt } from "../../../src/domain/prompts.ts";
 import { getTaskFitness } from "./taskFitness.ts";
+import { normalizeTaskCategory } from "./tierFitness.ts";
 
 // ---------------------------------------------------------------------------
 // Fitness tiers — map pipeline behavior to model fitness thresholds
@@ -89,11 +90,12 @@ function resolveModelForTier(
   availableModels: readonly string[],
   taskType: string
 ): string {
+  const fitnessCategory = normalizeTaskCategory(taskType);
   // Score each available model for this task type and tier
   const scored = availableModels
     .map((model) => ({
       model,
-      fitness: getTaskFitness(model, taskType),
+      fitness: getTaskFitness(model, fitnessCategory),
     }))
     .sort((a, b) => b.fitness - a.fitness);
 

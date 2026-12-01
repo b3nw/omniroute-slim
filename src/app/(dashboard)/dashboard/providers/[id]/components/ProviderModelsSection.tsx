@@ -23,7 +23,9 @@ import {
 import ModelRow, { ModelVisibilityToolbar } from "./ModelRow";
 import PassthroughModelsSection from "./PassthroughModelsSection";
 import CompatibleModelsSection from "./CompatibleModelsSection";
+import { useProviderContextOverrides } from "../hooks/useProviderContextOverrides";
 import type { ModelCompatSavePatch } from "../hooks/useModelVisibilityHandlers";
+import { useProviderDefaultHiddenModels } from "../hooks/useProviderDefaultHiddenModels";
 
 export interface ProviderModelsSectionProps {
   // Provider identity
@@ -46,7 +48,11 @@ export interface ProviderModelsSectionProps {
 
   // Models data
   models: Array<{ id: string; name?: string; source?: string }>;
-  modelMeta: { customModels: any[]; modelCompatOverrides?: any[] };
+  modelMeta: {
+    customModels: any[];
+    modelCompatOverrides?: any[];
+    modelContextOverrides?: Array<{ modelId: string; contextWindowOverride: number }>;
+  };
   modelAliases: Record<string, string>;
   syncedAvailableModels: any[];
   compatibleFallbackModels: any[];
@@ -178,6 +184,27 @@ export default function ProviderModelsSection({
 }: ProviderModelsSectionProps) {
   const [freeFilter, setFreeFilter] = useState<"all" | "free" | "paid">("all");
   const [sortFreeFirst, setSortFreeFirst] = useState(false);
+  // Catalog rows only: the compatible/passthrough branches never render ModelRow,
+  // so skip the fetch there. The key is the CANONICAL provider id — the one the
+  // capability resolver reads model_context_overrides by — not the storage alias.
+  const isCatalogBranch = !isManagedAvailableModelsProvider && !providerInfo?.passthroughModels;
+  const {
+    contextOverrides,
+    contextOverridesLoaded,
+    savingContextModelId,
+    saveContextWindowOverride,
+  } = useProviderContextOverrides(providerId, t, {
+    enabled: isCatalogBranch,
+    modelMeta,
+    onSaved: fetchProviderModelMeta,
+  });
+  // Catalog branch only: the default-hidden toggle is rendered exclusively where
+  // catalog ModelRows render, so skip its /api/settings fetch on compatible and
+  // passthrough branches (keeps the "no fetch for managed providers" contract).
+  const defaultHiddenModels = useProviderDefaultHiddenModels(
+    isCatalogBranch ? providerId : "__noop__",
+    t
+  );
   const canConfigureAutoFetchModels = connections.some(
     (connection) => connection.isActive !== false && typeof connection.id === "string"
   );
@@ -219,10 +246,36 @@ export default function ProviderModelsSection({
       <span className="text-text-main">{t("autoSync")}</span>
     </button>
   );
+  // Provider-level setting: shown even before the first connection exists.
+  const defaultHiddenModelsToggle = (
+    <button
+      type="button"
+      aria-pressed={defaultHiddenModels.isEnabled}
+      onClick={defaultHiddenModels.toggleDefaultHidden}
+      disabled={defaultHiddenModels.isLoading || defaultHiddenModels.isToggling}
+      className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border bg-transparent cursor-pointer text-[12px] disabled:opacity-50 disabled:cursor-not-allowed"
+      title={providerText(
+        t,
+        "defaultHiddenModelsTooltip",
+        "Automatically mark newly discovered models as hidden for this provider"
+      )}
+    >
+      <span
+        className="material-symbols-outlined text-[16px]"
+        style={{ color: defaultHiddenModels.isEnabled ? "#22c55e" : "var(--color-text-muted)" }}
+      >
+        {defaultHiddenModels.isEnabled ? "toggle_on" : "toggle_off"}
+      </span>
+      <span className="text-text-main">
+        {providerText(t, "defaultHiddenModels", "Hide new models by default")}
+      </span>
+    </button>
+  );
   const modelDiscoveryControls = (
     <>
       {autoFetchModelsToggle}
       {autoSyncToggle}
+      {defaultHiddenModelsToggle}
     </>
   );
 
@@ -400,7 +453,9 @@ export default function ProviderModelsSection({
         <span className="text-xs text-text-muted">{t("addConnectionToImport")}</span>
       )}
     </div>
-  ) : null;
+  ) : (
+    <div className="flex items-center gap-2 mb-4">{defaultHiddenModelsToggle}</div>
+  );
 
   if (models.length === 0) {
     return (
@@ -523,6 +578,12 @@ export default function ProviderModelsSection({
               onTestModel={onTestModel}
               testStatus={modelTestStatus[model.id] || null}
               testingModel={testingModelId === model.id}
+              contextWindowOverride={
+                contextOverridesLoaded ? (contextOverrides[model.id] ?? null) : undefined
+              }
+              onSaveContextWindowOverride={saveContextWindowOverride}
+              savingContextOverride={savingContextModelId === model.id}
+              contextOverrideDisabled={!contextOverridesLoaded}
             />
           );
         })}

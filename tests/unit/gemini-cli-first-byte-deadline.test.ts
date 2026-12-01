@@ -481,24 +481,26 @@ test("adaptive: small prompt keeps the base deadline", () => {
       thinkingLevel: "medium",
       thinkingBudget: 8_192,
     }),
-    12_000
+    // Superseded by the thinking-active bonus: low/medium reasoning adds +6000ms.
+    18_000
   );
 });
 
 test("adaptive: 120KB + thinkingLevel low scales by 2500ms per 40KB step", () => {
-  // ceil(80_000 / 40_000) = 2 steps * 2500 = +5000.
+  // ceil(80_000 / 40_000) = 2 steps * 2500 = +5000, plus the +6000 thinking-active
+  // bonus for low reasoning (superseded the former 17_000 expectation).
   assert.equal(
     computeAdaptiveGeminiCliFirstByteTimeoutMs({
       baseTimeoutMs: 12_000,
       bodyByteLength: 120_000,
       thinkingLevel: "low",
     }),
-    17_000
+    23_000
   );
 });
 
 test("adaptive: 1MB + thinkingLevel low restores the full 26000ms ceiling", () => {
-  // Body bonus caps at 14_000 (12_000 + 14_000 = 26_000); low thinking adds no bonus.
+  // Body bonus caps at 14_000 (12_000 + 14_000 = 26_000); the low-thinking bonus is capped away.
   assert.equal(
     computeAdaptiveGeminiCliFirstByteTimeoutMs({
       baseTimeoutMs: 12_000,

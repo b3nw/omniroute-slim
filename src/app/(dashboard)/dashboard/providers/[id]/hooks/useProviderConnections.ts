@@ -21,15 +21,15 @@
  * providers constants) — never from ProviderDetailPageClient.
  */
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { useNotificationStore } from "@/store/notificationStore";
 import { isClaudeCodeCompatibleProvider } from "@/shared/constants/providers";
 import type { ConnectionRowConnection } from "../components/ConnectionRow";
 import {
-  connectionBelongsToProviderPage,
-  getProviderConnectionsRequestUrl,
-} from "../../providerPageUtils";
+  createConnectionsLoadCoordinator,
+  type ConnectionsLoadCoordinator,
+} from "./providerConnectionsLoader";
 import { normalizeCodexLimitPolicy, providerText } from "../providerPageHelpers";
 import { useProviderQuotaVisibility } from "./useProviderQuotaVisibility";
 import { useReorderByAvailability } from "./useReorderByAvailability";
@@ -98,7 +98,7 @@ export interface UseProviderConnectionsReturn {
   setProviderNode: (node: any) => void;
 
   // Connection fetch
-  fetchConnections: () => Promise<void>;
+  fetchConnections: () => Promise<boolean>;
   fetchProxyConfig: () => Promise<void>;
 
   // Single-connection handlers
@@ -222,44 +222,23 @@ export function useProviderConnections(
     }
   }, []);
 
+  // Resolves true when this or a superseding same-scope load read the connection list.
+  const connectionsCoordinator = useRef<ConnectionsLoadCoordinator | null>(null);
   const fetchConnections = useCallback(async () => {
-    try {
-      const connectionsUrl = getProviderConnectionsRequestUrl(providerId);
-      const [connectionsRes, nodesRes] = await Promise.all([
-        fetch(connectionsUrl, { cache: "no-store" }),
-        fetch("/api/provider-nodes", { cache: "no-store" }),
-      ]);
-      const connectionsData = await connectionsRes.json();
-      const nodesData = await nodesRes.json();
-      if (connectionsRes.ok) {
-        const filtered = (connectionsData.connections || []).filter((c: any) =>
-          connectionBelongsToProviderPage(c.provider, providerId)
-        );
-        setConnections(filtered);
-      }
-      if (nodesRes.ok) {
-        let node = (nodesData.nodes || []).find((entry: any) => entry.id === providerId) || null;
-
-        // Newly created compatible nodes can be briefly unavailable on one worker.
-        if (!node && isCompatible) {
-          for (let attempt = 0; attempt < 3; attempt += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 150));
-            const retryRes = await fetch("/api/provider-nodes", { cache: "no-store" });
-            if (!retryRes.ok) continue;
-            const retryData = await retryRes.json();
-            node = (retryData.nodes || []).find((entry: any) => entry.id === providerId) || null;
-            if (node) break;
-          }
-        }
-
-        setProviderNode(node);
-      }
-    } catch (error) {
-      console.log("Error fetching connections:", error);
-    } finally {
-      setLoading(false);
-    }
+    const coordinator = (connectionsCoordinator.current ??= createConnectionsLoadCoordinator());
+    return coordinator.run(
+      providerId,
+      isCompatible,
+      (result) => {
+        if (result.connections) setConnections(result.connections);
+        if (result.nodeResolved) setProviderNode(result.node);
+      },
+      () => setLoading(false)
+    );
   }, [providerId, isCompatible]);
+  const refreshConnectionsWithoutResult = useCallback(async () => {
+    await fetchConnections();
+  }, [fetchConnections]);
 
   const loadConnProxies = useCallback(async (conns: { id?: string }[]) => {
     if (!conns.length) return;
@@ -287,8 +266,13 @@ export function useProviderConnections(
   // ── effects ──────────────────────────────────────────────────────────────
 
   useEffect(() => {
-    fetchConnections();
+    // Coordinator invalidation drops and aborts obsolete connection loads (#17253)
+    // whenever the provider scope changes or the hook unmounts.
+    void fetchConnections();
     void fetchProxyConfig();
+    return () => {
+      connectionsCoordinator.current?.invalidate();
+    };
   }, [fetchConnections, fetchProxyConfig]);
 
   // Per-connection proxy (handles registry assignments)
@@ -345,7 +329,7 @@ export function useProviderConnections(
   // Single-connection handlers
   // ────────────────────────────────────────────────────────────────────────
 
-  const deleteConfirm = useConnectionDeleteConfirm(fetchConnections, notify);
+  const deleteConfirm = useConnectionDeleteConfirm(refreshConnectionsWithoutResult, notify);
 
   const handleUpdateConnectionStatus = async (id: string, isActive: boolean) => {
     try {
@@ -546,7 +530,11 @@ export function useProviderConnections(
         const data = await res.json().catch(() => ({}));
         notify.error(
           data.error ||
-            providerText(t, "failedUpdateCliproxyRouting", "Failed to update upstream proxy routing")
+            providerText(
+              t,
+              "failedUpdateCliproxyRouting",
+              "Failed to update upstream proxy routing"
+            )
         );
         return;
       }
@@ -695,7 +683,7 @@ export function useProviderConnections(
   const { reorderingByAvailability, handleReorderByAvailability } = useReorderByAvailability({
     connections,
     setConnections,
-    fetchConnections,
+    fetchConnections: refreshConnectionsWithoutResult,
     notify,
     t,
   });

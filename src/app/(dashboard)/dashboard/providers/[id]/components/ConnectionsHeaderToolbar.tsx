@@ -1,6 +1,7 @@
 "use client";
 
 import { Button, DistributeProxiesButton, Toggle } from "@/shared/components";
+import { supportsRemoteAuthLink } from "@/shared/constants/remoteAuthLinks";
 import { providerText, type ProviderMessageTranslator } from "../providerPageHelpers";
 import type { CodexGlobalServiceMode } from "@/lib/providers/codexFastTier";
 
@@ -339,14 +340,14 @@ export default function ConnectionsHeaderToolbar({
                     {providerText(t, "codexCliGuideButton", "Codex CLI Guide")}
                   </Button>
                 )}
-                {providerId === "codex" && (
+                {supportsRemoteAuthLink(providerId) && (
                   <Button
                     size="sm"
                     variant="secondary"
                     icon="share"
                     onClick={() => gateConnectionFlow(openExternalLinkFlow)}
                   >
-                    {providerText(t, "codexExternalLinkButton", "External Codex link")}
+                    {providerText(t, "remoteAuthLinkButton", "Generate Auth Link")}
                   </Button>
                 )}
                 {providerId === "codex" && (

@@ -33,6 +33,8 @@ type CaptureState = {
 };
 
 const CAPTURE_STATE_KEY = Symbol.for("omniroute.providerRequestCapture.state");
+/** Non-enumerable link from a fetch wrapper to the (unbound) fetch it wraps. */
+const FETCH_WRAPPER_INNER_KEY = Symbol.for("omniroute.fetchWrapper.inner");
 
 function getCaptureState(): CaptureState {
   const scopedGlobal = globalThis as typeof globalThis & {
@@ -132,18 +134,41 @@ export function runWithCapture<T>(requestCapture: Capture, fn: () => Promise<T>)
   return captureState.context.run(requestCapture, fn);
 }
 
+/**
+ * Capture the request a pinned transport sends without going through `globalThis.fetch`, so
+ * provider request logging inside `runWithCapture` still sees it. No-op outside a capture.
+ */
+export async function captureActiveProviderFetch(
+  input: FetchInput,
+  init?: FetchInit
+): Promise<void> {
+  const activeCapture = captureState.context.getStore();
+  if (activeCapture) {
+    await captureFetchRequest(activeCapture, input, init);
+  }
+}
+
 function installFetchCapture() {
   if (globalThis.fetch === captureState.wrappedFetch) return;
 
-  captureState.wrappedInnerFetch = globalThis.fetch.bind(globalThis);
-  captureState.wrappedFetch = (async (input: FetchInput, init?: FetchInit) => {
-    const activeCapture = captureState.context.getStore();
-    if (activeCapture) {
-      await captureFetchRequest(activeCapture, input, init);
-    }
-    return captureState.wrappedInnerFetch!(input, init);
+  // Each wrapper closes over its own inner fetch, so re-wrapping never forms a cycle. The
+  // unbound inner is tagged on the wrapper so the runtime fetch can still be recognized
+  // through it (see isRuntimeGlobalFetch in proxyFetch.ts).
+  const prevFetch = globalThis.fetch;
+  const boundInner = prevFetch.bind(globalThis);
+  captureState.wrappedInnerFetch = boundInner;
+  const wrappedFetch = (async (input: FetchInput, init?: FetchInit) => {
+    await captureActiveProviderFetch(input, init);
+    return boundInner(input, init);
   }) as typeof fetch;
-  globalThis.fetch = captureState.wrappedFetch;
+  Object.defineProperty(wrappedFetch, FETCH_WRAPPER_INNER_KEY, {
+    value: prevFetch,
+    enumerable: false,
+    configurable: true,
+    writable: false,
+  });
+  captureState.wrappedFetch = wrappedFetch;
+  globalThis.fetch = wrappedFetch;
 }
 
 async function captureFetchRequest(requestCapture: Capture, input: FetchInput, init?: FetchInit) {

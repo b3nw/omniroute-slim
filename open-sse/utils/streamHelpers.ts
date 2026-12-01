@@ -504,14 +504,15 @@ export function buildSyntheticChatChunk(
   responsesId: string | null | undefined,
   model: string | null | undefined,
   delta: Record<string, unknown>,
-  finishReason: string | null = null
+  finishReason: string | null = null,
+  choiceIndex = 0
 ): Record<string, unknown> {
   return {
     id: responsesId || `chatcmpl-${Date.now()}`,
     object: "chat.completion.chunk",
     created: Math.floor(Date.now() / 1000),
     model: model || "unknown",
-    choices: [{ index: 0, delta, finish_reason: finishReason }],
+    choices: [{ index: choiceIndex, delta, finish_reason: finishReason }],
   };
 }
 

@@ -4,6 +4,7 @@
 
 import { appendRequestLog } from "@/lib/usageDb";
 import { formatProviderUpperLabel } from "@/lib/display/providerLogLabel";
+import { cacheCreationFields } from "./cacheWriteUsage.ts";
 import {
   getLoggedInputTokens,
   getLoggedOutputTokens,
@@ -286,6 +287,7 @@ export function filterUsageForFormat(usage: UsageLike | null | undefined, target
       "output_tokens_details",
       "cache_read_input_tokens",
       "cache_creation_input_tokens",
+      "cache_creation",
       "estimated",
     ],
     [FORMATS.GEMINI]: [
@@ -302,6 +304,7 @@ export function filterUsageForFormat(usage: UsageLike | null | undefined, target
       "total_tokens",
       "input_tokens_details",
       "output_tokens_details",
+      "cache_creation",
       "estimated",
       "cost_in_usd_ticks",
       "server_side_tool_usage_details",
@@ -320,6 +323,7 @@ export function filterUsageForFormat(usage: UsageLike | null | undefined, target
       "prompt_cache_miss_tokens",
       "cache_read_input_tokens",
       "cache_creation_input_tokens",
+      "cache_creation",
       "estimated",
     ],
   };
@@ -600,7 +604,7 @@ export function sanitizeUsagePayloadForRequest(
 export function normalizeUsage(usage: UsageLike | null | undefined) {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
 
-  const normalized: Record<string, number> = {};
+  const normalized: UsageLike = { ...cacheCreationFields(usage) };
   const assignNumber = (key: string, value: unknown) => {
     if (value === undefined || value === null) return;
     const numeric = Number(value);
@@ -629,7 +633,7 @@ export function normalizeUsage(usage: UsageLike | null | undefined) {
   }
 
   if (Object.keys(normalized).length === 0) return null;
-  return normalized;
+  return normalized as Record<string, number>; // cost math ignores the cache-tier metadata
 }
 
 /**
@@ -701,6 +705,7 @@ export function extractUsage(chunk: UsagePayloadLike | null | undefined) {
     const cacheCreation = u.cache_creation_input_tokens || 0;
     if (inputTokens > 0 || cacheRead > 0 || cacheCreation > 0) {
       return normalizeUsage({
+        ...cacheCreationFields(u),
         prompt_tokens: inputTokens + cacheRead + cacheCreation,
         completion_tokens: u.output_tokens || u.completion_tokens || 0,
         input_tokens: inputTokens + cacheRead + cacheCreation,
@@ -717,6 +722,7 @@ export function extractUsage(chunk: UsagePayloadLike | null | undefined) {
     const deltaCacheRead = chunk.usage.cache_read_input_tokens || 0;
     const deltaCacheCreation = chunk.usage.cache_creation_input_tokens || 0;
     return normalizeUsage({
+      ...cacheCreationFields(chunk.usage),
       prompt_tokens: deltaInput + deltaCacheRead + deltaCacheCreation,
       completion_tokens: chunk.usage.output_tokens || 0,
       input_tokens: deltaInput + deltaCacheRead + deltaCacheCreation,
@@ -746,6 +752,7 @@ export function extractUsage(chunk: UsagePayloadLike | null | undefined) {
         usage.output_tokens_details?.reasoning_tokens ??
         usage.completion_tokens_details?.reasoning_tokens ??
         usage.reasoning_tokens,
+      ...cacheCreationFields(usage), // last: an absent top-level key keeps a nested aggregate
     });
   }
 
@@ -772,6 +779,7 @@ export function extractUsage(chunk: UsagePayloadLike | null | undefined) {
         chunk.usage.reasoning_tokens,
       // xAI's exact provider-reported cost (port of decolua/9router#2453, capability A).
       cost_in_usd_ticks: chunk.usage.cost_in_usd_ticks,
+      ...cacheCreationFields(chunk.usage), // last, as in the Responses branch above
     });
   }
 

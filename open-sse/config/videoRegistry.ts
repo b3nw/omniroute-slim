@@ -8,6 +8,7 @@
 import { parseModelFromRegistry } from "./registryUtils.ts";
 import { RUNWAYML_SUPPORTED_VIDEO_MODELS } from "./runway.ts";
 import { SEGMIND_VIDEO_MODELS } from "./providers/registry/segmind/videoModels.ts";
+import { RENDERHOUR_VIDEO_PROVIDER } from "./providers/registry/renderhour/mediaModels.ts";
 import { toRegistryVideoModels } from "../services/adobeFireflyModels.ts";
 
 interface VideoModel {
@@ -397,6 +398,8 @@ export const VIDEO_PROVIDERS: Record<string, VideoProvider> = {
     format: "openai",
     models: [{ id: "default", name: "NanoGPT Video" }],
   },
+  // Last on purpose, as in the image registry: renderhour/<model> addresses these.
+  renderhour: RENDERHOUR_VIDEO_PROVIDER,
 };
 
 /**

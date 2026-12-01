@@ -1,5 +1,10 @@
 import { FREE_MODEL_BUDGETS, grantsFreeAccess } from "@omniroute/open-sse/config/freeModelCatalog";
-import { resolveProviderId } from "@/shared/constants/providers";
+import {
+  isAnthropicCompatibleProvider,
+  isClaudeCodeCompatibleProvider,
+  isOpenAICompatibleProvider,
+  resolveProviderId,
+} from "@/shared/constants/providers";
 import { globToRegex } from "@/shared/utils/globPattern";
 import { AI_MODELS } from "@/shared/constants/models";
 import { hasPayloadFreeEvidence, hasPayloadPaidEvidence } from "@/shared/utils/payloadFreeEvidence";
@@ -65,23 +70,16 @@ export interface FreeModelCandidate {
   is_free?: unknown;
   free?: unknown;
   tags?: unknown;
+  /** Some aggregators label a model with `tier: "free" | "paid"`; only `paid` is read (a veto). */
+  tier?: unknown;
 }
-
-/**
- * Providers whose static free list proved billable (#17028): an explicit paid flag
- * or any positive live price vetoes every optimistic free signal.
- */
-const PAID_EVIDENCE_VETO_PROVIDERS = new Set(["siliconflow"]);
 
 /** Whether a single fetched model qualifies as free for the given provider (id or alias). */
 export function isFreeModel(provider: string, model: FreeModelCandidate): boolean {
-  if (
-    PAID_EVIDENCE_VETO_PROVIDERS.has(provider) ||
-    PAID_EVIDENCE_VETO_PROVIDERS.has(resolveProviderId(provider))
-  ) {
-    if (hasPayloadPaidEvidence(model)) return false;
-    if (hasPayloadFreeEvidence(model)) return true;
-  }
+  // Live paid evidence (positive price or explicit paid flag) overrides catalog
+  // entries and optimistic free markers (#17028): a wrong verdict can bill.
+  if (hasPayloadPaidEvidence(model)) return false;
+  if (resolveProviderId(provider) === "siliconflow" && hasPayloadFreeEvidence(model)) return true;
   if (model.isFree === true) return true;
   if (typeof model.id === "string" && model.id.endsWith(":free")) return true;
   if (isZeroPrice(model.pricing?.prompt) && isZeroPrice(model.pricing?.completion)) return true;
@@ -125,8 +123,59 @@ export function sortModelsFreeFirst<T>(
 }
 
 /**
+ * OpenAI-/Anthropic-compatible custom nodes have no documented free tier, but the
+ * endpoint behind them (an OpenRouter-like aggregator) may list free models in its own
+ * `/models` payload. Claude Code-compatible nodes are excluded: they expose no listing.
+ */
+export function isCompatibleFreeImportProvider(provider: string | undefined | null): boolean {
+  return (
+    (isOpenAICompatibleProvider(provider) || isAnthropicCompatibleProvider(provider)) &&
+    !isClaudeCodeCompatibleProvider(provider)
+  );
+}
+
+/** Whether the "import only free models" connection option applies to this provider. */
+export function providerSupportsFreeOnlyImport(provider: string | undefined | null): boolean {
+  return providerHasFreeModels(provider) || isCompatibleFreeImportProvider(provider);
+}
+
+/**
+ * Edit-connection toggle visibility. A retired offer must not trap an existing
+ * free-only preference or clear it silently, so an enabled flag keeps the opt-out visible.
+ */
+export function showsFreeOnlyImportToggle(
+  provider: string | undefined | null,
+  providerSpecificData: Record<string, unknown> | null | undefined
+): boolean {
+  return (
+    providerSupportsFreeOnlyImport(provider) || providerSpecificData?.importFreeModelsOnly === true
+  );
+}
+
+/** `providers.*` i18n key for the toggle hint: compatible nodes explain the payload rule. */
+export function freeOnlyImportHintKey(
+  provider: string | undefined | null
+): "importFreeModelsOnlyHint" | "importFreeModelsOnlyCompatibleHint" {
+  return isCompatibleFreeImportProvider(provider)
+    ? "importFreeModelsOnlyCompatibleHint"
+    : "importFreeModelsOnlyHint";
+}
+
+/**
+ * Import-time free verdict for a compatible node, read from the payload alone. Conservative
+ * on purpose: free evidence is required AND any paid signal (positive price, explicit
+ * `free: false`, `tier: "paid"`) vetoes it, so unknown pricing is never imported as free.
+ */
+function isFreeForCompatibleImport(model: FreeModelCandidate): boolean {
+  if (typeof model.tier === "string" && model.tier.trim().toLowerCase() === "paid") return false;
+  return hasPayloadFreeEvidence(model) && !hasPayloadPaidEvidence(model);
+}
+
+/**
  * Decide which fetched models to import. When `importFreeOnly` is false the list
- * passes through unchanged. When true, only free models are kept.
+ * passes through unchanged. When true, only free models are kept. Compatible nodes are
+ * judged by their payload evidence only; enabling their import option does not grant
+ * them a documented provider free tier for routing.
  */
 export function selectModelsForImport<T extends FreeModelCandidate>(
   provider: string,
@@ -136,7 +185,10 @@ export function selectModelsForImport<T extends FreeModelCandidate>(
   if (!importFreeOnly) {
     return { models: fetchedModels, freeFilterEmpty: false };
   }
-  const models = fetchedModels.filter((m) => isFreeModel(provider, m));
+  const isFree = isCompatibleFreeImportProvider(provider)
+    ? isFreeForCompatibleImport
+    : (m: T) => isFreeModel(provider, m);
+  const models = fetchedModels.filter((m) => isFree(m));
   const freeFilterEmpty = fetchedModels.length > 0 && models.length === 0;
   return { models, freeFilterEmpty };
 }

@@ -53,9 +53,30 @@ export interface GeminiDiscoveryModel {
   [key: string]: unknown;
 }
 
+function toNonEmptyString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function hasValidRawGeminiModelId(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const rec = item as Record<string, unknown>;
+  const raw = toNonEmptyString(rec.name) || toNonEmptyString(rec.id);
+  return raw.replace(/^models\//, "").trim().length > 0;
+}
+
 export function parseGeminiModelsList(data: any): GeminiDiscoveryModel[] {
-  return (data?.models || [])
-    .map((m: Record<string, unknown>) => {
+  const rawModels =
+    data && typeof data === "object" && !Array.isArray(data) && Array.isArray(data.models)
+      ? data.models
+      : [];
+  return rawModels
+    .map((raw: unknown) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const m = raw as Record<string, unknown>;
+      const rawId = toNonEmptyString(m.name) || toNonEmptyString(m.id);
+      const id = rawId.replace(/^models\//, "").trim();
+      if (!id) return null;
+
       const methods: string[] = Array.isArray(m.supportedGenerationMethods)
         ? (m.supportedGenerationMethods as string[])
         : [];
@@ -66,7 +87,6 @@ export function parseGeminiModelsList(data: any): GeminiDiscoveryModel[] {
           .map((method) => METHOD_TO_ENDPOINT[method] || "chat")
       );
 
-      const id = ((m.name as string) || (m.id as string) || "").replace(/^models\//, "");
       const lowerId = id.toLowerCase();
 
       // Google exposes Imagen (image) and Veo (video) via long-running methods; the
@@ -91,7 +111,7 @@ export function parseGeminiModelsList(data: any): GeminiDiscoveryModel[] {
       return {
         ...m,
         id,
-        name: (m.displayName as string) || id,
+        name: toNonEmptyString(m.displayName) || id,
         supportedEndpoints: [...endpoints],
         ...(typeof m.inputTokenLimit === "number" ? { inputTokenLimit: m.inputTokenLimit } : {}),
         ...(typeof m.outputTokenLimit === "number" ? { outputTokenLimit: m.outputTokenLimit } : {}),
@@ -103,4 +123,19 @@ export function parseGeminiModelsList(data: any): GeminiDiscoveryModel[] {
       (model: GeminiDiscoveryModel | null): model is GeminiDiscoveryModel =>
         Boolean(model) && !RETIRED_GEMINI_MODEL_IDS.has(model.id)
     );
+}
+
+/**
+ * Strict variant for discovery routes: returns `null` when the payload lacks a
+ * `models` array or when a non-empty `models` array contains zero recognizable
+ * model id entries (`{ models: [{ error: "..." }] }`), while returning `[]` for
+ * genuinely empty lists or lists where all valid models were retired/ignored.
+ */
+export function parseGeminiModelsListOrNull(data: unknown): GeminiDiscoveryModel[] | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const rawModels = (data as { models?: unknown }).models;
+  if (!Array.isArray(rawModels)) return null;
+  const parsed = parseGeminiModelsList(data);
+  if (rawModels.length === 0) return parsed;
+  return rawModels.some(hasValidRawGeminiModelId) ? parsed : null;
 }

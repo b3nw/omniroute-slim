@@ -1,8 +1,11 @@
 import { wildcardMatch } from "@omniroute/open-sse/services/wildcardRouter.ts";
+import { OLLAMA_PROVIDER_IDS, ollamaLatestAlias } from "@/lib/providerModels/localModelCandidates";
+import { resolveProviderId } from "@/shared/constants/providers";
 
 type JsonRecord = Record<string, unknown>;
 
 interface ConnectionLike {
+  provider?: string | null;
   providerSpecificData?: unknown;
 }
 
@@ -34,7 +37,38 @@ function uniquePatterns(patterns: string[]): string[] {
   return Array.from(new Set(patterns));
 }
 
-function getModelMatchCandidates(modelId: string): string[] {
+/** Index of an outer `ollama-local/` or `ollama/` prefix's slash, else -1. */
+function ollamaPrefixSlash(modelId: string): number {
+  const firstSlash = modelId.indexOf("/");
+  const hasPrefix = firstSlash > 0 && firstSlash < modelId.length - 1;
+  return hasPrefix && OLLAMA_PROVIDER_IDS.has(modelId.slice(0, firstSlash)) ? firstSlash : -1;
+}
+
+/** An Ollama provider scope (either spelling) or an Ollama-prefixed model id. */
+function isOllamaScope(modelIdWithout1m: string, providerId?: string | null): boolean {
+  if (typeof providerId === "string" && providerId.length > 0) {
+    if (OLLAMA_PROVIDER_IDS.has(providerId)) return true;
+    if (OLLAMA_PROVIDER_IDS.has(resolveProviderId(providerId))) return true;
+  }
+  return ollamaPrefixSlash(modelIdWithout1m) > 0;
+}
+
+/**
+ * Ollama serves `base` and `base:latest` as one model: in an Ollama scope add the id
+ * with its outer `ollama(-local)/` prefix stripped once (inner namespaces such as
+ * `team/encoder` stay) and every candidate's `:latest` toggle. Explicit tags stay as-is.
+ */
+function addOllamaCandidates(candidates: Set<string>, withoutExtendedContext: string): void {
+  const prefixSlash = ollamaPrefixSlash(withoutExtendedContext);
+  if (prefixSlash > 0) candidates.add(withoutExtendedContext.slice(prefixSlash + 1));
+  for (const candidate of [...candidates]) {
+    if (candidate.endsWith("[1m]")) continue;
+    const alias = ollamaLatestAlias(candidate);
+    if (alias) candidates.add(alias);
+  }
+}
+
+export function getModelMatchCandidates(modelId: string, providerId?: string | null): string[] {
   const normalized = modelId.trim();
   if (!normalized) return [];
 
@@ -43,7 +77,11 @@ function getModelMatchCandidates(modelId: string): string[] {
   const rawModel =
     lastSlashIndex >= 0 ? withoutExtendedContext.slice(lastSlashIndex + 1) : withoutExtendedContext;
 
-  return Array.from(new Set([normalized, withoutExtendedContext, rawModel].filter(Boolean)));
+  const candidates = new Set([normalized, withoutExtendedContext, rawModel].filter(Boolean));
+  if (isOllamaScope(withoutExtendedContext, providerId)) {
+    addOllamaCandidates(candidates, withoutExtendedContext);
+  }
+  return Array.from(candidates);
 }
 
 export function normalizeExcludedModelPatterns(value: unknown): string[] {
@@ -57,11 +95,12 @@ export function getConnectionExcludedModels(providerSpecificData: unknown): stri
 
 export function isModelExcludedByConnection(
   modelId: unknown,
-  providerSpecificData: unknown
+  providerSpecificData: unknown,
+  providerId?: string | null
 ): boolean {
   if (typeof modelId !== "string" || modelId.trim().length === 0) return false;
 
-  const candidates = getModelMatchCandidates(modelId);
+  const candidates = getModelMatchCandidates(modelId, providerId);
   const excludedModels = getConnectionExcludedModels(providerSpecificData);
   if (candidates.length === 0 || excludedModels.length === 0) return false;
 
@@ -87,15 +126,16 @@ export function getConnectionAllowedModels(providerSpecificData: unknown): strin
  */
 export function isModelAllowedByConnection(
   modelId: unknown,
-  providerSpecificData: unknown
+  providerSpecificData: unknown,
+  providerId?: string | null
 ): boolean {
-  if (isModelExcludedByConnection(modelId, providerSpecificData)) return false;
+  if (isModelExcludedByConnection(modelId, providerSpecificData, providerId)) return false;
 
   const allowedModels = getConnectionAllowedModels(providerSpecificData);
   if (allowedModels.length === 0) return true;
   if (typeof modelId !== "string" || modelId.trim().length === 0) return true;
 
-  const candidates = getModelMatchCandidates(modelId);
+  const candidates = getModelMatchCandidates(modelId, providerId);
   return allowedModels.some((pattern) =>
     candidates.some((candidate) => wildcardMatch(candidate, pattern))
   );
@@ -103,12 +143,17 @@ export function isModelAllowedByConnection(
 
 export function hasEligibleConnectionForModel(
   connections: ConnectionLike[] | null | undefined,
-  modelId: unknown
+  modelId: unknown,
+  providerId?: string | null
 ): boolean {
   if (!Array.isArray(connections) || connections.length === 0) return false;
 
   return connections.some((connection) =>
-    isModelAllowedByConnection(modelId, connection?.providerSpecificData)
+    isModelAllowedByConnection(
+      modelId,
+      connection?.providerSpecificData,
+      providerId ?? connection?.provider
+    )
   );
 }
 
@@ -127,10 +172,13 @@ export function hasEligibleConnectionForModel(
  */
 export function isModelAdvertisedByConnection(
   modelId: unknown,
-  advertisedModelIds: ReadonlySet<string> | null | undefined
+  advertisedModelIds: ReadonlySet<string> | null | undefined,
+  providerId?: string | null
 ): boolean {
   if (!advertisedModelIds || advertisedModelIds.size === 0) return true;
   if (typeof modelId !== "string" || modelId.trim().length === 0) return true;
 
-  return getModelMatchCandidates(modelId).some((candidate) => advertisedModelIds.has(candidate));
+  return getModelMatchCandidates(modelId, providerId).some((candidate) =>
+    advertisedModelIds.has(candidate)
+  );
 }

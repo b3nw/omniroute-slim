@@ -64,12 +64,32 @@ export async function parseNonStreamingResponseBody(opts: {
   targetFormat: string;
   model: string;
   log?: LoggerLike;
+  signal?: AbortSignal | null;
+  onFirstData?: () => void;
+  /** Connection id, so buffered Gemini SSE caches thought signatures per connection. */
+  signatureNamespace?: string | null;
 }): Promise<NonStreamingParseResult> {
-  const { providerResponse, upstreamStream, providerHeaders, finalBody, targetFormat, model, log } =
-    opts;
+  const {
+    providerResponse,
+    upstreamStream,
+    providerHeaders,
+    finalBody,
+    targetFormat,
+    model,
+    log,
+    signal,
+    onFirstData,
+    signatureNamespace,
+  } = opts;
 
   const contentType = (providerResponse.headers.get("content-type") || "").toLowerCase();
-  const rawBody = await readNonStreamingResponseBody(providerResponse, contentType, upstreamStream);
+  const rawBody = await readNonStreamingResponseBody(
+    providerResponse,
+    contentType,
+    upstreamStream,
+    undefined,
+    { signal, onFirstData }
+  );
   const normalizedProviderPayload = normalizePayloadForLog(rawBody);
   const looksLikeSSE =
     contentType.includes("text/event-stream") ||
@@ -91,7 +111,12 @@ export async function parseNonStreamingResponseBody(opts: {
       );
     }
     // Upstream returned an event stream for a non-streaming client; convert best-effort to JSON.
-    const parsedFromSSE = parseNonStreamingSSEPayload(streamPayload, targetFormat, model);
+    const parsedFromSSE = parseNonStreamingSSEPayload(
+      streamPayload,
+      targetFormat,
+      model,
+      signatureNamespace ?? null
+    );
 
     if (!parsedFromSSE) {
       // Some executors (e.g. the Devin/Windsurf CLI) always emit text/event-stream, signalling

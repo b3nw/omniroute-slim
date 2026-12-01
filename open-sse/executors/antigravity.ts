@@ -1,4 +1,4 @@
-import crypto, { randomUUID } from "crypto";
+import { randomUUID } from "crypto";
 import {
   BaseExecutor,
   mergeUpstreamExtraHeaders,
@@ -63,12 +63,16 @@ import {
   deleteGeminiThoughtSignature,
 } from "../services/geminiThoughtSignatureStore.ts";
 import {
-  type AntigravityCollectedStream,
-  processAntigravitySSEText,
-  flushAntigravitySSEText,
+  type AntigravityCollectResult,
+  collectAntigravityStreamToResponse,
 } from "./antigravity/sseCollect.ts";
 // processAntigravitySSEPayload re-exported for external importers (tests).
 export { processAntigravitySSEPayload } from "./antigravity/sseCollect.ts";
+import {
+  getAntigravitySafetySettings,
+  resolveAntigravityToolConfig,
+  stripInternalEnvelopeFields,
+} from "./antigravity/requestShaping.ts";
 import {
   createCreditsExtractionTransform as createCreditsExtractionTransformImpl,
   type SsePassthroughResult,
@@ -139,9 +143,6 @@ const ANTIGRAVITY_TRANSIENT_STATUSES = new Set([
   HTTP_STATUS.SERVICE_UNAVAILABLE,
   HTTP_STATUS.GATEWAY_TIMEOUT,
 ]);
-const ANTIGRAVITY_UNSUPPORTED_SAFETY_CATEGORIES = new Set<string>([
-  "HARM_CATEGORY_CIVIC_INTEGRITY",
-]);
 // The upstream API uses plain model IDs (no -high/-low suffix).
 // Tier suffixes were speculative and caused 404 for gemini-3.x models — the
 // bare-Pro→Low normalization was retired (the set stayed empty, making the guard
@@ -167,6 +168,8 @@ type AntigravityChunkContent = Record<string, unknown> & {
       functionResponse?: unknown;
       thought?: unknown;
       thoughtSignature?: unknown;
+      inlineData?: unknown;
+      fileData?: unknown;
     }
   >;
 };
@@ -462,15 +465,6 @@ export function stripCompetitiveAgentPrompts(systemInstruction: unknown): unknow
   return changed ? { ...record, parts: newParts } : systemInstruction;
 }
 
-function getAntigravitySafetySettings(safetySettings: unknown): unknown[] | undefined {
-  if (!Array.isArray(safetySettings)) return undefined;
-
-  return safetySettings.filter((setting) => {
-    const category = asRecord(setting)?.category;
-    return typeof category !== "string" || !ANTIGRAVITY_UNSUPPORTED_SAFETY_CATEGORIES.has(category);
-  });
-}
-
 function sanitizeAntigravityGeminiRequest(
   request: Record<string, unknown>
 ): Record<string, unknown> {
@@ -494,7 +488,7 @@ function sanitizeAntigravityGeminiRequest(
   const geminiTools = buildGeminiTools(request.tools);
   if (geminiTools) {
     clean.tools = geminiTools;
-    clean.toolConfig = { functionCallingConfig: { mode: "VALIDATED" } };
+    clean.toolConfig = resolveAntigravityToolConfig(request.toolConfig, true, true);
   } else if (asRecord(request.toolConfig)) {
     clean.toolConfig = request.toolConfig;
   }
@@ -840,11 +834,13 @@ export class AntigravityExecutor extends BaseExecutor {
 
               // Only strip if it's NOT our bypass sentinel.
               // Antigravity models (like Gemini) need this sentinel to bypass 400 errors.
+              // A signed media part (Gemini 3 image editing) is kept with its signature.
               return (
                 !p.thought &&
                 (hasFunctionCall ||
                   !p.thoughtSignature ||
-                  p.thoughtSignature === "skip_thought_signature_validator")
+                  p.thoughtSignature === "skip_thought_signature_validator" ||
+                  Boolean(p.inlineData || p.fileData))
               );
             })
             // #16153: Cloud Code parses `$ref` in functionResponse.response as an
@@ -872,10 +868,10 @@ export class AntigravityExecutor extends BaseExecutor {
         typeof normalizedRequest?.sessionId === "string" ? normalizedRequest.sessionId : undefined
       ),
       ...(safetySettings !== undefined && { safetySettings }),
-      toolConfig:
+      toolConfig: resolveAntigravityToolConfig(
+        normalizedRequest?.toolConfig,
         Array.isArray(normalizedRequest?.tools) && normalizedRequest.tools.length > 0
-          ? { functionCallingConfig: { mode: "VALIDATED" } }
-          : normalizedRequest?.toolConfig,
+      ),
     };
 
     // Note: sanitizeAntigravityGeminiRequest() applies a Claude-only field whitelist
@@ -929,6 +925,7 @@ export class AntigravityExecutor extends BaseExecutor {
       enabledCreditTypes: _enabledCreditTypes,
       ...passthroughFields
     } = normalizedBody;
+    stripInternalEnvelopeFields(passthroughFields);
 
     const requestType = _requestType === "image_gen" ? "image_gen" : "agent";
     const envelope: AntigravityRequestEnvelope = {
@@ -1149,111 +1146,19 @@ export class AntigravityExecutor extends BaseExecutor {
     transformedBody: Record<string, unknown>,
     log?: ExecutorLog | null,
     signal?: AbortSignal | null
-  ) {
-    if (!response.body) {
-      return Promise.resolve({ response, url, headers, transformedBody });
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    const logger = log || undefined;
-
-    // Guard against indefinite hangs when the upstream sends headers but
-    // stalls on the body.  Inherit the global FETCH_TIMEOUT_MS (default 600 s,
-    // overridable via env) so reasoning-heavy models (gemini-3.1-pro-high on
-    // large prompts) are not killed by a hardcoded 120 s ceiling.
-    const SSE_COLLECT_TIMEOUT_MS = FETCH_TIMEOUT_MS;
-
-    const collect = async () => {
-      const collected: AntigravityCollectedStream = {
-        textContent: "",
-        finishReason: "stop",
-        toolCalls: [],
-        usage: null,
-        remainingCredits: null,
-      };
-      const partialLine = { value: "" };
-      let timedOut = false;
-      const timeout = AbortSignal.timeout(SSE_COLLECT_TIMEOUT_MS);
-      try {
-        while (true) {
-          if (signal?.aborted) throw new Error("Request aborted during SSE collection");
-          const { done, value } = await Promise.race([
-            reader.read(),
-            new Promise<never>((_, reject) =>
-              timeout.addEventListener(
-                "abort",
-                () => reject(new Error("SSE collection timed out")),
-                { once: true }
-              )
-            ),
-          ]);
-          if (done) break;
-          processAntigravitySSEText(
-            decoder.decode(value, { stream: true }),
-            partialLine,
-            collected,
-            logger
-          );
-        }
-      } catch (err) {
-        const msg = err?.message || String(err);
-        timedOut = msg.includes("timed out");
-        log?.warn?.("SSE_COLLECT", `Error collecting SSE stream: ${msg}`);
-        // Cancel the stream to prevent locking the socket in Undici pool
-        try {
-          reader.releaseLock();
-        } catch (_) {}
-        try {
-          response.body?.cancel().catch(() => {});
-        } catch (_) {}
-      } finally {
-        try {
-          reader.releaseLock();
-        } catch (_) {}
-      }
-      processAntigravitySSEText(decoder.decode(), partialLine, collected, logger);
-      flushAntigravitySSEText(partialLine, collected, logger);
-
-      const result = {
-        id: `chatcmpl-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
-        object: "chat.completion",
-        created: Math.floor(Date.now() / 1000),
-        model,
-        choices: [
-          {
-            index: 0,
-            message:
-              collected.toolCalls.length > 0
-                ? {
-                    role: "assistant",
-                    content: collected.textContent || null,
-                    tool_calls: collected.toolCalls,
-                  }
-                : { role: "assistant", content: collected.textContent },
-            finish_reason: timedOut
-              ? "length"
-              : collected.toolCalls.length > 0
-                ? "tool_calls"
-                : collected.finishReason,
-          },
-        ],
-        ...(collected.usage && { usage: collected.usage }),
-        // Expose credit balance for upstream consumers (usage service, dashboard)
-        ...(collected.remainingCredits && { _remainingCredits: collected.remainingCredits }),
-      };
-
-      const syntheticStatus = timedOut ? 504 : response.status;
-      const syntheticResponse = new Response(JSON.stringify(result), {
-        status: syntheticStatus,
-        statusText: timedOut ? "Gateway Timeout" : response.statusText,
-        headers: [["Content-Type", "application/json"]],
-      });
-
-      return { response: syntheticResponse, url, headers, transformedBody };
-    };
-
-    return collect();
+  ): Promise<AntigravityCollectResult> {
+    // Inherit the global FETCH_TIMEOUT_MS (default 600 s) so reasoning-heavy models
+    // are not killed by a hardcoded ceiling when the upstream stalls on the body.
+    return collectAntigravityStreamToResponse({
+      response,
+      model,
+      url,
+      headers,
+      transformedBody,
+      log,
+      signal,
+      timeoutMs: FETCH_TIMEOUT_MS,
+    });
   }
 
   /**

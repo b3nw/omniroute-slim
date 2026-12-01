@@ -16,6 +16,7 @@ import {
   WEB_FETCH_PROVIDERS,
   EXPLICIT_ONLY_WEB_FETCH_PROVIDERS,
   ANONYMOUS_CAPABLE_WEB_FETCH_PROVIDERS,
+  supportsWebFetchFormat,
   type WebFetchProviderId,
 } from "@omniroute/open-sse/handlers/webFetch.ts";
 
@@ -98,12 +99,13 @@ async function resolveCredentials(
   }
 }
 
-async function autoSelectProvider(): Promise<{
+async function autoSelectProvider(format: WebFetchFormat): Promise<{
   provider: WebFetchProviderId;
   credentials: WebFetchCredentials;
 } | null> {
   for (const providerId of WEB_FETCH_PROVIDERS) {
     if (EXPLICIT_ONLY_PROVIDERS.has(providerId)) continue;
+    if (!supportsWebFetchFormat(providerId, format)) continue;
     const credentials = await resolveCredentials(providerId);
     if (credentials) return { provider: providerId, credentials };
   }
@@ -111,7 +113,8 @@ async function autoSelectProvider(): Promise<{
 }
 
 async function resolveProviderAndCredentials(
-  input: ExecuteWebFetchInput
+  input: ExecuteWebFetchInput,
+  format: WebFetchFormat
 ): Promise<{ provider: WebFetchProviderId; credentials: WebFetchCredentials }> {
   const pinnedProvider = resolvePinnedBackend(input);
   const pinnedCredentials = pinnedProvider ? await resolveCredentials(pinnedProvider) : null;
@@ -125,10 +128,16 @@ async function resolveProviderAndCredentials(
     return { provider: pinnedProvider, credentials: {} };
   }
 
-  const auto = await autoSelectProvider();
+  const auto = await autoSelectProvider(format);
   if (!auto) {
+    const eligibleProviders = WEB_FETCH_PROVIDERS.filter(
+      (providerId) =>
+        !EXPLICIT_ONLY_PROVIDERS.has(providerId) && supportsWebFetchFormat(providerId, format)
+    );
     throw new WebFetchExecutionError(
-      `No credentials configured for any web-fetch provider. Add an API key for one of: ${WEB_FETCH_PROVIDERS.join(", ")}.`,
+      format === "markdown"
+        ? `No credentials configured for any web-fetch provider. Add an API key for one of: ${WEB_FETCH_PROVIDERS.join(", ")}.`
+        : `No credentials configured for any web-fetch provider supporting format "${format}". Add an API key for one of: ${eligibleProviders.join(", ")}.`,
       400
     );
   }
@@ -140,7 +149,8 @@ export async function executeWebFetch(input: ExecuteWebFetchInput): Promise<WebF
     throw new WebFetchExecutionError("Missing required field: url", 400);
   }
 
-  const { provider, credentials } = await resolveProviderAndCredentials(input);
+  const format: WebFetchFormat = input.format ?? "markdown";
+  const { provider, credentials } = await resolveProviderAndCredentials(input, format);
 
   const result = await handleWebFetch(
     {

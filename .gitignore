@@ -83,6 +83,7 @@ gitleaks-local.json
 
 # typescript
 *.tsbuildinfo
+.tsbuildinfo*
 next-env.d.ts
 
 # data and logs
@@ -211,6 +212,9 @@ http-client.private.env.json
 # which IS tracked). Only the repo root is ignored, not nested fixture trees.
 /CLAUDE.md
 /GEMINI.md
+# Per-developer local assistant overrides (never committed)
+AGENTS.override.md
+CLAUDE.local.md
 
 # PR Reviews and local feedback files
 pr_reviews*.json
@@ -270,5 +274,12 @@ docker-compose.yml.bak
 # Local pre-push gate scripts (never committed to avoid leaking scanner rules/hosts)
 scripts/dev/github-pre-push-gate.sh
 scripts/dev/pre-push-allowlist.txt
+
+# Local build-time extensions (installed into the extension points; never committed)
+extensions/private/
+src/extensions/private/
+open-sse/extensions/private/
+.overlay-applied
+.overlay-backup/
 
 

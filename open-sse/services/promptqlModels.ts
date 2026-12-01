@@ -163,6 +163,16 @@ export function clientFacingPromptQlModelId(model: unknown): string {
   return stripped || "promptql-default";
 }
 
+export class PromptQlInvalidResponseError extends Error {
+  readonly status = 502;
+  readonly code = "UPSTREAM_INVALID_RESPONSE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "PromptQlInvalidResponseError";
+  }
+}
+
 export async function discoverPromptQlModels(opts: {
   token: string;
   graphqlEndpoint: string;
@@ -183,31 +193,53 @@ export async function discoverPromptQlModels(opts: {
   if (!res.ok) {
     throw new Error(`FetchLlmConfigs HTTP ${res.status}`);
   }
-  const json = (await res.json()) as {
-    data?: {
-      llm_config?: Array<{
-        id?: string;
-        display_label?: string;
-        model_reference?: string;
-        model_id?: string;
-      }>;
-    };
+  let rawJson: unknown;
+  try {
+    rawJson = await res.json();
+  } catch {
+    throw new PromptQlInvalidResponseError("PromptQL returned invalid JSON payload");
+  }
+  if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
+    throw new PromptQlInvalidResponseError("PromptQL returned non-object payload");
+  }
+  const json = rawJson as {
+    data?: unknown;
     errors?: Array<{ message?: string }>;
   };
-  if (json.errors?.length) {
+  if (Array.isArray(json.errors) && json.errors.length) {
     throw new Error(json.errors.map((e) => e.message || "error").join("; "));
   }
-  const rows = json.data?.llm_config || [];
-  return rows
-    .map((r): PromptQlModel | null => {
-      const id = (r.model_reference || r.model_id || r.id || "").trim();
+  const dataRecord =
+    json.data && typeof json.data === "object" && !Array.isArray(json.data)
+      ? (json.data as { llm_config?: unknown })
+      : null;
+  if (!dataRecord || !Array.isArray(dataRecord.llm_config)) {
+    throw new PromptQlInvalidResponseError("PromptQL response missing data.llm_config array");
+  }
+  const rows = dataRecord.llm_config;
+  const parsed = rows
+    .map((raw): PromptQlModel | null => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const r = raw as {
+        id?: unknown;
+        display_label?: unknown;
+        model_reference?: unknown;
+        model_id?: unknown;
+      };
+      const pick = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+      const id = pick(r.model_reference) || pick(r.model_id) || pick(r.id);
       if (!id) return null;
       return {
         id,
-        name: (r.display_label || id).trim(),
-        configId: r.id,
-        modelId: r.model_id,
+        name: pick(r.display_label) || id,
+        configId: typeof r.id === "string" ? r.id : undefined,
+        modelId: typeof r.model_id === "string" ? r.model_id : undefined,
       };
     })
     .filter((x): x is PromptQlModel => Boolean(x));
+
+  if (rows.length > 0 && parsed.length === 0) {
+    throw new PromptQlInvalidResponseError("PromptQL llm_config contained no valid model entries");
+  }
+  return parsed;
 }

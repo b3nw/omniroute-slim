@@ -47,6 +47,10 @@ import {
   isGeminiCliProvider,
 } from "@omniroute/open-sse/services/geminiCliQuotaTier.ts";
 import { resolveQuotaHealthyScope } from "@omniroute/open-sse/services/quotaHealthyScope.ts";
+import {
+  hasOnlyInformationalQuotas,
+  routingQuotaWindows,
+} from "@/shared/utils/informationalQuotaSources";
 
 import {
   EXHAUSTED_MAX_PARK_MS,
@@ -462,10 +466,9 @@ function isCodexQuotaExhausted(
   const scopedWindowNames = quotaNames.filter((windowName) => filterWindow?.(windowName));
   return (
     scopedWindowNames.length > 0 &&
+    // Exhaustion is distinct from the operator-configured early quota cutoff.
     scopedWindowNames.every(
-      (windowName) =>
-        getQuotaWindowStatus(connectionId, windowName, DEFAULT_QUOTA_THRESHOLD_PERCENT)
-          ?.reachedThreshold
+      (windowName) => getQuotaWindowStatus(connectionId, windowName, 100)?.reachedThreshold
     )
   );
 }
@@ -527,7 +530,23 @@ export function setQuotaCache(
   provider: string,
   rawQuotas: Record<string, any>
 ) {
-  const quotas = normalizeQuotas(rawQuotas);
+  // INVARIANT: a Kilo Code / InferX credit balance is informational only —
+  // `exhausted` must be structurally unreachable from a credit-balance payload on
+  // EVERY cache write path, not just the provider-limits one. A payload carrying
+  // only informational credit windows cannot create, refresh, renew or snapshot a
+  // routing cache entry: drop it here, before normalizeQuotas()/isExhausted(), so
+  // no caller (refreshEntry, providerLimits, or any future consumer) can leak a
+  // $0 balance into connection-wide exhaustion. A payload with no usable windows
+  // at all keeps its legacy behaviour (writes a non-exhausted entry).
+  if (hasOnlyInformationalQuotas(rawQuotas)) return;
+
+  // Same predicate set as providerLimits.ts / saturationSignals.ts, so the paths
+  // cannot drift: informational windows are excluded from the exhaustion
+  // aggregate AND from the snapshot loop (a persisted 0% credits row would
+  // re-hydrate as exhaustion through hydrateQuotaCacheFromSnapshots).
+  const routingQuotas = routingQuotaWindows(rawQuotas);
+
+  const quotas = normalizeQuotas(routingQuotas);
   const exhausted = isExhausted(quotas);
   // #4438 — capture the prior entry BEFORE overwriting the cache so we can skip
   // redundant snapshot writes for idle connections whose quota didn't change.
@@ -543,8 +562,8 @@ export function setQuotaCache(
   };
   getState().cache.set(connectionId, entry);
 
-  if (entry && rawQuotas) {
-    for (const [windowKey, quotaInfo] of Object.entries(rawQuotas)) {
+  if (entry && routingQuotas) {
+    for (const [windowKey, quotaInfo] of Object.entries(routingQuotas)) {
       if (!quotaInfo || typeof quotaInfo !== "object") continue;
       const remainingPercentage =
         safePercentage(quotaInfo.remainingPercentage) ??
@@ -804,6 +823,12 @@ async function refreshEntry(entry: QuotaCacheEntry) {
     refreshingSet.delete(entry.connectionId);
   }
 }
+// Exposed alongside the pre-existing `__clearForTests()` so the unit suite can
+// drive the SAME `refreshEntry` the background ticker uses (quotaCache.ts:854)
+// and assert on exported cache state. A test-only re-implementation of the
+// refresh path would not prove the shipped path is neutralized, so the alias is
+// deliberate; it adds no runtime behaviour and no production caller.
+export const __refreshEntryForTests = refreshEntry;
 
 function needsRefresh(entry: QuotaCacheEntry, now: number): boolean {
   const age = now - entry.fetchedAt;

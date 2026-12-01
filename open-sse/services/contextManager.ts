@@ -43,6 +43,15 @@ function getEnvOverride(provider: string): number | null {
   return null;
 }
 
+/**
+ * True when the operator set a positive `CONTEXT_LENGTH_<PROVIDER>` /
+ * `CONTEXT_LENGTH_DEFAULT` override. `resolveTokenLimit` treats it as a sourced
+ * limit, so callers that gate on "has limit evidence" (combo catalog, #18609) must too.
+ */
+export function hasContextLengthEnvOverride(provider: string): boolean {
+  return getEnvOverride(provider) !== null;
+}
+
 // Reserve tokens override from environment variable
 function getReserveTokensOverride(): number | null {
   const envValue = process.env.CONTEXT_RESERVE_TOKENS;
@@ -986,7 +995,7 @@ export function stripTrailingAssistantOrphanToolUse(
  * valid for Anthropic/OpenAI (signals "continue from here") but rejected by
  * Mistral with: "Expected last role User or Tool … but got assistant" (#3396).
  */
-const PROVIDERS_REQUIRING_USER_LAST_MESSAGE = new Set(["mistral"]);
+const PROVIDERS_REQUIRING_USER_LAST_MESSAGE = new Set(["mistral", "mistral-vibe"]);
 
 /**
  * Strip a trailing `assistant` message that contains ONLY plain text (no

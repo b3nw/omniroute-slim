@@ -18,6 +18,14 @@ const providersModule = await import("../../src/lib/oauth/providers/index.ts");
 const oauthModule = await import("../../src/lib/oauth/constants/oauth.ts");
 const antigravityHeadersModule = await import("../../open-sse/services/antigravityHeaders.ts");
 const oauthHelpersModule = await import("../../src/lib/oauth/providers.ts");
+const { privateOAuthProviders } = await import("../../src/extensions/oauthProviders.ts");
+
+// Overlaid builds merge extension providers into PROVIDERS; the parity checks
+// below cover the built-in catalog only, so they pass with or without an overlay.
+const EXTENSION_PROVIDER_KEYS = new Set(Object.keys(privateOAuthProviders));
+const BUILTIN_PROVIDERS = Object.fromEntries(
+  Object.entries(providersModule.default).filter(([id]) => !EXTENSION_PROVIDER_KEYS.has(id))
+);
 
 const PROVIDERS = providersModule.default;
 const { resolveBrowserOAuthRedirectUri } = oauthHelpersModule;
@@ -34,6 +42,7 @@ const {
   GHE_COPILOT_CONFIG,
   GITHUB_CONFIG,
   GITLAB_DUO_CONFIG,
+  GEMINI_CLI_CONFIG,
   GROK_BUILD_OAUTH_CONFIG,
   KILOCODE_CONFIG,
   KIMI_CODING_CONFIG,
@@ -44,6 +53,7 @@ const {
   TRAE_CONFIG,
   XAI_OAUTH_CONFIG,
   OPENFERENCE_CONFIG,
+  RENDERHOUR_CONFIG,
   ZED_HOSTED_CONFIG,
 } = oauthModule;
 const { getAntigravityLoadCodeAssistMetadata } = antigravityHeadersModule;
@@ -55,6 +65,8 @@ const EXPECTED_PROVIDER_KEYS = [
   "codex",
   "antigravity",
   "agy",
+  "gemini-cli",
+  "gemini_cli",
   "qoder",
   "kimi-coding",
   "github",
@@ -72,6 +84,7 @@ const EXPECTED_PROVIDER_KEYS = [
   "grok-cli",
   "xai-oauth",
   "openference",
+  "renderhour",
   "codebuddy-cn",
   "zed",
   "zed-hosted",
@@ -89,6 +102,8 @@ const EXPECTED_CONFIG_BY_PROVIDER = {
   codex: CODEX_CONFIG,
   antigravity: ANTIGRAVITY_CONFIG,
   agy: AGY_CONFIG,
+  "gemini-cli": GEMINI_CLI_CONFIG,
+  gemini_cli: GEMINI_CLI_CONFIG,
   qoder: QODER_CONFIG,
   "kimi-coding": KIMI_CODING_CONFIG,
   github: GITHUB_CONFIG,
@@ -106,6 +121,7 @@ const EXPECTED_CONFIG_BY_PROVIDER = {
   "grok-cli": GROK_BUILD_OAUTH_CONFIG,
   "xai-oauth": XAI_OAUTH_CONFIG,
   openference: OPENFERENCE_CONFIG,
+  renderhour: RENDERHOUR_CONFIG,
   "codebuddy-cn": CODEBUDDY_CN_CONFIG,
   zed: ZED_CONFIG,
   "zed-hosted": ZED_HOSTED_CONFIG,
@@ -126,6 +142,8 @@ const REQUIRED_FIELDS_BY_PROVIDER = {
   codex: ["authorizeUrl", "tokenUrl", "scope", "clientId"],
   antigravity: ["authorizeUrl", "tokenUrl", "userInfoUrl", "scopes", "clientId"],
   agy: ["authorizeUrl", "tokenUrl", "userInfoUrl", "scopes", "clientId"],
+  "gemini-cli": ["authorizeUrl", "tokenUrl", "userInfoUrl", "scopes", "clientId", "redirectUri"],
+  gemini_cli: ["authorizeUrl", "tokenUrl", "userInfoUrl", "scopes", "clientId", "redirectUri"],
   qoder: ["extraParams"],
   "kimi-coding": ["deviceCodeUrl", "tokenUrl", "clientId"],
   github: ["deviceCodeUrl", "tokenUrl", "userInfoUrl", "copilotTokenUrl", "clientId"],
@@ -154,6 +172,7 @@ const REQUIRED_FIELDS_BY_PROVIDER = {
   "xai-oauth": ["authorizeUrl", "tokenUrl", "scope", "codeChallengeMethod", "clientId", "loopbackPort", "callbackPath", "callbackHost"],
   // prettier-ignore
   openference: ["authorizeUrl", "tokenUrl", "userinfoUrl", "scope", "codeChallengeMethod", "clientId", "loopbackPort", "callbackPath", "callbackHost"],
+  renderhour: ["authorizeUrl", "tokenUrl", "userinfoUrl", "codeChallengeMethod", "clientId"],
   // prettier-ignore
   "grok-cli": ["authorizeUrl", "tokenUrl", "scope", "codeChallengeMethod", "clientId", "loopbackPort", "callbackPath", "callbackHost"],
   // prettier-ignore
@@ -232,21 +251,22 @@ test.after(() => {
 });
 
 test("OAuth provider registry exposes every expected provider exactly once", () => {
-  assert.deepEqual(Object.keys(PROVIDERS), EXPECTED_PROVIDER_KEYS);
-  assert.equal(new Set(Object.keys(PROVIDERS)).size, EXPECTED_PROVIDER_KEYS.length);
+  assert.deepEqual(Object.keys(BUILTIN_PROVIDERS), EXPECTED_PROVIDER_KEYS);
+  assert.equal(new Set(Object.keys(BUILTIN_PROVIDERS)).size, EXPECTED_PROVIDER_KEYS.length);
 });
 
 test("OAuth constants include all provider ids and use a sane timeout", () => {
   const constantIds = Object.values(OAUTH_PROVIDER_IDS);
-  const registryIds = Object.keys(PROVIDERS);
+  const registryIds = Object.keys(BUILTIN_PROVIDERS);
 
   assert.ok(Number.isInteger(OAUTH_TIMEOUT));
   assert.ok(OAUTH_TIMEOUT > 0);
   assert.equal(new Set(constantIds).size, constantIds.length);
 
   for (const providerId of registryIds) {
+    const normalizedId = providerId === "gemini_cli" ? "gemini-cli" : providerId;
     assert.ok(
-      constantIds.includes(providerId),
+      constantIds.includes(normalizedId),
       `Expected oauth constants to include provider id ${providerId}`
     );
   }
@@ -260,7 +280,7 @@ test("every registered OAuth provider has a valid config object, flow type and t
     "import_token",
   ]);
 
-  for (const [providerId, provider] of Object.entries(PROVIDERS)) {
+  for (const [providerId, provider] of Object.entries(BUILTIN_PROVIDERS)) {
     assert.equal(provider.config, EXPECTED_CONFIG_BY_PROVIDER[providerId]);
     assert.ok(allowedFlowTypes.has(provider.flowType), `${providerId} has unsupported flowType`);
     assert.equal(typeof provider.mapTokens, "function", `${providerId} must expose mapTokens`);

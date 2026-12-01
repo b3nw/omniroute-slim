@@ -3,7 +3,6 @@ import {
   isClaudeCodeCompatibleProvider,
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
-  NOAUTH_PROVIDERS,
 } from "@/shared/constants/providers";
 import { getRegistryEntry } from "@omniroute/open-sse/config/providerRegistry.ts";
 import { getModelsByProviderId } from "@/shared/constants/models";
@@ -79,7 +78,13 @@ import {
   getCachedDiscoveredModels,
   isAutoFetchModelsEnabled,
   persistDiscoveredModels,
+  prepareDiscoveredModels,
 } from "@/lib/providerModels/modelDiscovery";
+import { isModelSyncInternalRequest } from "@/shared/services/modelSyncScheduler";
+import {
+  createExtensionDiscoveryFetch,
+  getModelDiscoveryExtension,
+} from "@/lib/providerModels/extensionDiscovery";
 import { buildProviderModelsUrl, getDiscoveryClientVersionOptions } from "./discoveryClientVersion";
 import { getAdobeModels } from "./adobeFireflyDiscovery";
 import { parseGeminiModelsList } from "@/lib/providerModels/geminiModelsParser";
@@ -122,7 +127,12 @@ import {
   fetchCodexGithubCatalogModels,
 } from "./discovery/codex";
 import { maybeHandleConolModelDiscovery } from "./conolDiscovery";
-import { buildNoAuthModelsResponse, filterModelsForRoute } from "./modelRouteProjection";
+import { buildChatGptModelsResponse } from "./chatgptModels";
+import {
+  buildNoAuthModelsResponse,
+  filterModelsForRoute,
+  resolveNoAuthProviderId,
+} from "./modelRouteProjection";
 
 /**
  * GET /api/providers/[id]/models - Get models list from provider
@@ -143,20 +153,18 @@ export async function GET(
     const chatOnly =
       searchParams.get("chatOnly") === "true" ||
       request.headers.get("x-omniroute-model-surface")?.toLowerCase() === "chat";
+    // #18320: free-only model sync filters the upstream list before persisting so
+    // paid/unqualified rows never enter `syncedAvailableModels`.
+    const skipDiscoveryPersist =
+      isModelSyncInternalRequest(request) &&
+      request.headers.get("x-omniroute-skip-discovery-persist") === "1";
 
     const connection = await getCachedProviderConnectionById(id);
     const connectionProvider =
       typeof connection?.provider === "string" && connection.provider.trim().length > 0
         ? connection.provider
         : null;
-    const noAuthProviderId =
-      (NOAUTH_PROVIDERS as Record<string, { noAuth?: boolean }>)[id]?.noAuth === true
-        ? id
-        : connectionProvider &&
-            (NOAUTH_PROVIDERS as Record<string, { noAuth?: boolean }>)[connectionProvider]
-              ?.noAuth === true
-          ? connectionProvider
-          : null;
+    const noAuthProviderId = resolveNoAuthProviderId(id, connectionProvider);
 
     // No-auth providers may persist a connection row solely for fingerprints
     // and account-proxy metadata. That row must not turn public model discovery
@@ -189,6 +197,7 @@ export async function GET(
       return NextResponse.json({ error: "Invalid connection provider" }, { status: 400 });
     }
     const usesCuratedModelsOnly = providerUsesCuratedModelsOnly(provider);
+    if (provider === "chatgpt") return buildChatGptModelsResponse(connection, excludeHidden);
 
     // Resolve proxy for this provider (provider-level → global → direct)
     const proxy = await resolveProxyForProvider(provider);
@@ -387,7 +396,9 @@ export async function GET(
       warning?: string,
       extraPayload: Record<string, unknown> = {}
     ) => {
-      const discoveredModels = await persistDiscoveredModels(provider, connectionId, models);
+      const discoveredModels = skipDiscoveryPersist
+        ? prepareDiscoveredModels(provider, models)
+        : await persistDiscoveredModels(provider, connectionId, models);
       if (discoveredModels.length > 0) {
         // #6976 — merge curated embedding/rerank specialty entries (e.g.
         // OpenRouter's embeddingRegistry catalog) into the live-discovery
@@ -402,6 +413,9 @@ export async function GET(
           ...(warning ? { warning } : {}),
           ...extraPayload,
         });
+      }
+      if (skipDiscoveryPersist) {
+        await persistDiscoveredModels(provider, connectionId, []);
       }
 
       // Empty discovery just cleared THIS connection's synced cache (via
@@ -461,6 +475,38 @@ export async function GET(
         source: "api",
       });
     };
+
+    // Providers registered through src/extensions/modelDiscovery.ts.
+    const discoveryExtension = getModelDiscoveryExtension(provider);
+    if (discoveryExtension) {
+      const cachedResponse = maybeReturnCachedDiscovery();
+      if (cachedResponse) return cachedResponse;
+
+      const autoFetchDisabledResponse = maybeReturnAutoFetchDisabled();
+      if (autoFetchDisabledResponse) return autoFetchDisabledResponse;
+
+      let liveModels: Awaited<ReturnType<typeof discoveryExtension.discoverModels>> = null;
+      try {
+        liveModels = await discoveryExtension.discoverModels({
+          provider,
+          connectionId,
+          forceRefresh: refresh,
+          fetch: createExtensionDiscoveryFetch(proxy),
+        });
+      } catch {
+        // Treated like an unavailable catalog source below.
+      }
+      if (liveModels && liveModels.length > 0) {
+        return buildApiDiscoveryResponse(liveModels);
+      }
+
+      const fallback = buildDiscoveryFallbackResponse({
+        cacheWarning: "Model catalog source unavailable — using cached catalog",
+        localWarning: "Model catalog source unavailable — using local catalog",
+        localIntentional: true,
+      });
+      if (fallback) return fallback;
+    }
 
     if (provider === "reka") {
       // reka has no remote model-discovery endpoint — the local catalog is the
@@ -708,7 +754,7 @@ export async function GET(
           ? getRegistryEntry(provider)
           : null;
       const rawBaseUrl =
-        getProviderBaseUrl(connection.providerSpecificData) ||
+        getProviderBaseUrl(connection.providerSpecificData, provider) ||
         (typeof registryEntry?.baseUrl === "string" ? registryEntry.baseUrl : null);
       const baseUrl = rawBaseUrl;
       if (!baseUrl) {
@@ -2384,7 +2430,19 @@ export async function GET(
     const status = getSafeOutboundFetchErrorStatus(error);
     if (status) {
       const message = error instanceof Error ? error.message : "Failed to fetch models";
-      return NextResponse.json({ error: message }, { status });
+      // Timeout messages embed the request URL, which can carry a `?key=` credential.
+      return NextResponse.json({ error: sanitizeErrorMessage(message) }, { status });
+    }
+    // #4843 — dead host / DNS / TLS failure with no cached or local catalog to
+    // degrade to is an upstream outage, not an OmniRoute bug: answer 502.
+    if (error instanceof SafeOutboundFetchError && error.code === "NETWORK_ERROR") {
+      return NextResponse.json(
+        {
+          error: `Failed to fetch models: ${sanitizeErrorMessage(error.message) || "upstream unreachable"}`,
+          code: "UPSTREAM_UNREACHABLE",
+        },
+        { status: 502 }
+      );
     }
     console.log("Error fetching provider models:", error);
     return NextResponse.json({ error: "Failed to fetch models" }, { status: 500 });

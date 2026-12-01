@@ -36,6 +36,10 @@ import {
   assertCommonChatGptWebModelAvailable,
   isCommonChatGptWebRetirementError,
 } from "@/shared/constants/chatgptWebRetirement";
+import {
+  resolveVerifiedInternalRequestType,
+  runWithCallLogRequestType,
+} from "@/lib/usage/callLogRequestTypeContext";
 
 let initPromise = null;
 
@@ -84,7 +88,14 @@ export async function OPTIONS() {
   return handleCorsOptions();
 }
 
-export async function POST(request) {
+export function POST(request) {
+  // Only loopback requests carrying this process's secret tag token are tagged internal.
+  const internalType = resolveVerifiedInternalRequestType(request);
+  if (!internalType) return handleChatCompletionPost(request);
+  return runWithCallLogRequestType(internalType, () => handleChatCompletionPost(request));
+}
+
+async function handleChatCompletionPost(request) {
   await ensureInitialized();
 
   // Defense-in-depth: the authz proxy (src/proxy.ts) is the primary gate, but

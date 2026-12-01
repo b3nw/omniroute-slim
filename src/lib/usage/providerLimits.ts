@@ -18,6 +18,15 @@ import { isConnectionUnavailableToAuxiliaryActivity } from "@/lib/exclusiveLease
 import { clearRecoveredProviderState } from "@/sse/services/auth";
 import { getMachineId } from "@/shared/utils/machine";
 import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
+import { isInferxUsageConnection } from "@/shared/utils/inferxConnection";
+import {
+  isGeminiAiStudioSnapshotStale,
+  isGeminiAiStudioUsageConnection,
+} from "@/shared/utils/geminiAiStudioQuota";
+import {
+  hasOnlyInformationalQuotas,
+  isInformationalCreditProvider,
+} from "@/shared/utils/informationalQuotaSources";
 import { mergeProviderLimitsCacheEntry, toProviderLimitsCacheEntry } from "./providerLimitsCache";
 import { getExecutor } from "@omniroute/open-sse/executors/index.ts";
 import { getUsageForProvider } from "@omniroute/open-sse/services/usage.ts";
@@ -70,7 +79,7 @@ interface ProviderConnectionLike {
   backoffLevel?: number;
 }
 
-const PROVIDER_LIMITS_APIKEY_PROVIDERS = new Set([
+export const PROVIDER_LIMITS_APIKEY_PROVIDERS = new Set([
   "glm",
   "glm-cn",
   "zai",
@@ -111,6 +120,13 @@ const PROVIDER_LIMITS_APIKEY_PROVIDERS = new Set([
   "qwen-cloud-token-plan",
   // AgentRouter (New-API) console System Access Token + New-Api-User id (providerSpecificData)
   "agentrouter",
+  // InferX session cookie + tenant ID (providerSpecificData) → tenant billing summary
+  "inferx",
+  // Mistral API key → /v1/billing/budget + /subscription (informational monthly budget)
+  "mistral",
+  "mistral-vibe",
+  // Google AI Studio API key → self-tracked RPM/TPM/RPD usage card from local usage_history
+  "gemini",
 ]);
 const DEFAULT_PROVIDER_LIMITS_SYNC_INTERVAL_MINUTES = 70;
 const PROVIDER_LIMITS_AUTO_SYNC_SETTING_KEY = "provider_limits_auto_sync_last_run";
@@ -183,11 +199,15 @@ export function sanitizeProviderLimitsCacheForConnection(
   return sanitizedQuotas === entry.quotas ? entry : { ...entry, quotas: sanitizedQuotas };
 }
 
-function shouldRefreshProviderLimitsCache(
+export function shouldRefreshProviderLimitsCache(
   connection: ProviderConnectionLike,
-  cache: ProviderLimitsCacheEntry | undefined
+  cache: ProviderLimitsCacheEntry | undefined,
+  nowMs = Date.now()
 ): boolean {
   if (!cache?.quotas) return true;
+  if (isGeminiAiStudioUsageConnection(connection)) {
+    return isGeminiAiStudioSnapshotStale(cache, nowMs);
+  }
   if (!isQuotaKeySanitizedProvider(connection.provider)) return false;
 
   return (
@@ -199,6 +219,11 @@ function shouldRefreshProviderLimitsCache(
 }
 
 export function isSupportedUsageConnection(connection: ProviderConnectionLike | null): boolean {
+  // InferX reached through an OpenAI-compatible node carries a dynamic
+  // `openai-compatible-*` id that no static provider list can name.
+  if (isInferxUsageConnection(connection)) {
+    return connection?.authType === "apikey" || connection?.authType === "api_key";
+  }
   if (
     !connection ||
     !connection.provider ||
@@ -892,6 +917,15 @@ async function fetchLiveProviderLimitsWithOptions(
         getUsageForProvider(connection as unknown as JsonRecord, options)
       )) as JsonRecord
     );
+    // InferX / Mistral / Kilo Code / Google AI Studio (and any localUsageHistory-only
+    // payload) are informational-only: they must never feed the routing quota cache
+    // (exhaustion parking) or clear/mark connection health state.
+    if (
+      isInformationalCreditProvider(connection.provider, connection as unknown as JsonRecord) ||
+      (isRecord(usage.quotas) && hasOnlyInformationalQuotas(usage.quotas))
+    ) {
+      return { connection, usage };
+    }
     if (isRecord(usage.quotas)) {
       setQuotaCache(connectionId, connection.provider, usage.quotas);
     }
@@ -1007,6 +1041,16 @@ async function fetchLiveProviderLimitsWithOptions(
     result = await fetchUsageWithContext(null);
   }
 
+  // Informational-only providers (Kilo Code, Google AI Studio, etc.) and payloads
+  // carrying only informational windows must never feed the routing quota cache
+  // (exhaustion parking) or clear/mark connection health state.
+  if (
+    isInformationalCreditProvider(connection.provider, connection as unknown as JsonRecord) ||
+    (isRecord(result.usage.quotas) && hasOnlyInformationalQuotas(result.usage.quotas))
+  ) {
+    return { connection, usage: result.usage };
+  }
+
   if (isRecord(result.usage.quotas)) {
     setQuotaCache(connectionId, connection.provider, result.usage.quotas);
   }
@@ -1046,6 +1090,8 @@ export async function fetchAndPersistProviderLimits(
       ...usage,
       quotas: previous.quotas,
       plan: previous.plan ?? usage.plan ?? null,
+      ...(previous.model ? { model: previous.model } : {}),
+      ...(previous.modelQuotas ? { modelQuotas: previous.modelQuotas } : {}),
       bankedResetCredits: previous.bankedResetCredits,
       billing: previous.billing,
       message: null,

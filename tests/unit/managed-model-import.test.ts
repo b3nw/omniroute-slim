@@ -9,6 +9,7 @@ process.env.DATA_DIR = TEST_DATA_DIR;
 
 const core = await import("../../src/lib/db/core.ts");
 const modelsDb = await import("../../src/lib/db/models.ts");
+const providersDb = await import("../../src/lib/db/providers.ts");
 const { getModelAliases, setModelAlias } = await import("@/lib/db/models");
 const localDb = { getModelAliases, setModelAlias };
 const { importManagedModels } = await import("../../src/lib/providerModels/managedModelImport.ts");
@@ -31,7 +32,16 @@ test.after(() => {
 });
 
 test("sync mode builds aliases from provider-level synced available models", async () => {
-  await modelsDb.replaceSyncedAvailableModelsForConnection("openrouter", "conn-a", [
+  const connA = (await providersDb.createProviderConnection({
+    provider: "openrouter",
+    authType: "apikey",
+    name: "OpenRouter A",
+    apiKey: "sk-test-openrouter-a",
+    isActive: true,
+    testStatus: "active",
+  })) as { id: string };
+
+  await modelsDb.replaceSyncedAvailableModelsForConnection("openrouter", connA.id, [
     { id: "shared/model-a", name: "Model A", source: "imported" },
   ]);
 
@@ -41,6 +51,10 @@ test("sync mode builds aliases from provider-level synced available models", asy
     mode: "sync",
     fetchedModels: [{ id: "shared/model-b", name: "Model B" }],
   });
+
+  const syncedIds = (await modelsDb.getSyncedAvailableModels("openrouter")).map((m) => m.id);
+  assert.ok(syncedIds.includes("shared/model-a"));
+  assert.ok(syncedIds.includes("shared/model-b"));
 
   const aliases = await localDb.getModelAliases();
 
@@ -231,21 +245,28 @@ test("OpenAI import excludes image and video generation models from chat selecti
 });
 
 test("pruning stale connection available models during import", async () => {
-  const db = core.getDbInstance();
-  // Insert connections
-  db.prepare(
-    "INSERT INTO provider_connections (id, provider, auth_type, name, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run("conn-active", "openrouter", "apikey", "Active Connection", 1, "2026-05-29", "2026-05-29");
-
-  db.prepare(
-    "INSERT INTO provider_connections (id, provider, auth_type, name, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run("conn-stale", "openrouter", "apikey", "Stale Connection", 0, "2026-05-29", "2026-05-29");
+  const connActive = (await providersDb.createProviderConnection({
+    provider: "openrouter",
+    authType: "apikey",
+    name: "Active Connection",
+    apiKey: "sk-test-openrouter-active",
+    isActive: true,
+    testStatus: "active",
+  })) as { id: string };
+  const connStale = (await providersDb.createProviderConnection({
+    provider: "openrouter",
+    authType: "apikey",
+    name: "Stale Connection",
+    apiKey: "sk-test-openrouter-stale",
+    isActive: false,
+    testStatus: "inactive",
+  })) as { id: string };
 
   // Create synced available models for both
-  await modelsDb.replaceSyncedAvailableModelsForConnection("openrouter", "conn-active", [
+  await modelsDb.replaceSyncedAvailableModelsForConnection("openrouter", connActive.id, [
     { id: "shared/model-active", name: "Model Active", source: "imported" },
   ]);
-  await modelsDb.replaceSyncedAvailableModelsForConnection("openrouter", "conn-stale", [
+  await modelsDb.replaceSyncedAvailableModelsForConnection("openrouter", connStale.id, [
     { id: "shared/model-stale", name: "Model Stale", source: "imported" },
   ]);
 
@@ -268,15 +289,18 @@ test("pruning stale connection available models during import", async () => {
 });
 
 test("antigravity sync dynamically builds and saves mitmAlias mappings", async () => {
-  const db = core.getDbInstance();
-  // Create an antigravity connection
-  db.prepare(
-    "INSERT INTO provider_connections (id, provider, auth_type, name, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run("antigravity-conn", "antigravity", "oauth", "Antigravity", 1, "2026-05-29", "2026-05-29");
+  const agyConn = (await providersDb.createProviderConnection({
+    provider: "antigravity",
+    authType: "oauth",
+    name: "Antigravity",
+    accessToken: "oauth-test-antigravity",
+    isActive: true,
+    testStatus: "active",
+  })) as { id: string };
 
   await importManagedModels({
     providerId: "antigravity",
-    connectionId: "antigravity-conn",
+    connectionId: agyConn.id,
     mode: "sync",
     fetchedModels: [
       { id: "gemini-3.5-flash", name: "Gemini 3.5 Flash" },
@@ -311,20 +335,28 @@ test("antigravity sync dynamically builds and saves mitmAlias mappings", async (
 });
 
 test("#11824: syncing account A's model catalog must not route account B's gemini-3.7-flash-high to an id B's own discovery never advertised", async () => {
-  const db = core.getDbInstance();
-  const now = "2026-08-27";
-  db.prepare(
-    "INSERT INTO provider_connections (id, provider, auth_type, name, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run("acct-a", "antigravity", "oauth", "Antigravity A", 1, now, now);
-  db.prepare(
-    "INSERT INTO provider_connections (id, provider, auth_type, name, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-  ).run("acct-b", "antigravity", "oauth", "Antigravity B", 1, now, now);
+  const acctA = (await providersDb.createProviderConnection({
+    provider: "antigravity",
+    authType: "oauth",
+    name: "Antigravity A",
+    accessToken: "oauth-test-antigravity-a",
+    isActive: true,
+    testStatus: "active",
+  })) as { id: string };
+  const acctB = (await providersDb.createProviderConnection({
+    provider: "antigravity",
+    authType: "oauth",
+    name: "Antigravity B",
+    accessToken: "oauth-test-antigravity-b",
+    isActive: true,
+    testStatus: "active",
+  })) as { id: string };
 
   // Account A: Google has provisioned direct tier-suffixed callability for this
   // project -- its own :fetchAvailableModels lists "gemini-3.7-flash-high" verbatim.
   await importManagedModels({
     providerId: "antigravity",
-    connectionId: "acct-a",
+    connectionId: acctA.id,
     mode: "sync",
     fetchedModels: [{ id: "gemini-3.7-flash-high", name: "Gemini 3.7 Flash High" }],
   });
@@ -333,7 +365,7 @@ test("#11824: syncing account A's model catalog must not route account B's gemin
   // its own :fetchAvailableModels only ever lists the tiered endpoint id.
   await importManagedModels({
     providerId: "antigravity",
-    connectionId: "acct-b",
+    connectionId: acctB.id,
     mode: "sync",
     fetchedModels: [{ id: "gemini-3.7-flash-tiered", name: "Gemini 3.7 Flash (Tiered)" }],
   });
@@ -341,7 +373,7 @@ test("#11824: syncing account A's model catalog must not route account B's gemin
   // Account B's OWN synced catalog never included the direct tier id.
   const acctBOwnCatalog = await modelsDb.getSyncedAvailableModelsForConnection(
     "antigravity",
-    "acct-b"
+    acctB.id
   );
   const acctBOwnIds = acctBOwnCatalog.map((m) => m.id);
   assert.ok(

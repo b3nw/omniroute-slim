@@ -163,6 +163,21 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
     hasFree: true,
     freeNote: "10M free tokens on signup (non-commercial), no credit card required",
   },
+  // Decision / evaluation API (System One / Jev, #15278). Not a chat provider — no
+  // chat models in the registry; served only by POST /v1/systemone (#17994).
+  typesafe: {
+    id: "typesafe",
+    alias: "typesafe",
+    name: "TypeSafe AI",
+    icon: "psychology",
+    color: "#4F46E5",
+    textIcon: "TS",
+    website: "https://docs.typesafe.ai",
+    authHint:
+      "Bearer API key for api.typesafe.ai. OmniRoute uses it for System One typed decisions (Jev) on POST /v1/systemone — not chat completions.",
+    apiHint:
+      "TypeSafe System One answers typed questions (noul / choice / score) against a state. OmniRoute does not expose TypeSafe models in chat pickers or combos.",
+  },
   "fal-ai": {
     id: "fal-ai",
     alias: "fal",

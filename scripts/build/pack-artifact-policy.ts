@@ -167,6 +167,8 @@ export const PACK_ARTIFACT_ROOT_ALLOWED_PATH_PREFIXES: string[] = [
   // to allow TypeScript-first imports from the published package.
   "open-sse/",
   "src/domain/",
+  // Extension-point fallback stubs imported by src/lib/ and src/shared/ (MCP closure).
+  "src/extensions/",
   "src/lib/",
   "src/models/",
   "src/mitm/",

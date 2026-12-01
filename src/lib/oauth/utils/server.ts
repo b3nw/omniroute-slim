@@ -5,11 +5,13 @@ import { URL } from "url";
  * Start a local HTTP server to receive OAuth callback
  * @param {Function} onCallback - Called with query params when callback received
  * @param {number} fixedPort - Optional fixed port number (default: random)
+ * @param {string} host - Bind address (default: all interfaces; "127.0.0.1" for loopback-only)
  * @returns {Promise<{server: http.Server, port: number, close: Function}>}
  */
 export function startLocalServer(
   onCallback: (params: Record<string, string>) => void,
-  fixedPort: number | null = null
+  fixedPort: number | null = null,
+  host = "0.0.0.0"
 ): Promise<{ server: any; port: number; close: () => void }> {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
@@ -69,7 +71,7 @@ export function startLocalServer(
 
     // Listen on fixed port or find available port
     const portToUse = fixedPort || 0;
-    server.listen(portToUse, "0.0.0.0", () => {
+    server.listen(portToUse, host, () => {
       const addr = server.address() as { port: number };
       resolve({
         server,

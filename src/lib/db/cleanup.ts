@@ -637,73 +637,117 @@ export async function cleanupProxyLogs(): Promise<CleanupResult> {
 // ──────────────── Background Cleanup Scheduler ────────────────
 
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const CLEANUP_STARTUP_DELAY_MS = 30_000; // 30 seconds
+const CLEANUP_INITIAL_PERIODIC_DELAY_MS = 4 * 60 * 60 * 1000; // 4 hours (staggered from 2h WAL truncate and 6h DB health check)
+const INCREMENTAL_VACUUM_MAX_PAGES = 200;
+
+let _cleanupSchedulerActive = false;
+let _cleanupPassInFlight = false;
+let _cleanupStartupTimer: ReturnType<typeof setTimeout> | null = null;
+let _cleanupInitialPeriodicTimer: ReturnType<typeof setTimeout> | null = null;
 let _cleanupSchedulerTimer: ReturnType<typeof setInterval> | null = null;
 
 /**
- * Start the background cleanup scheduler. Runs cleanup on startup
- * and then every 6 hours. Runs VACUUM after deletes to reclaim disk space.
- *
- * Without this, tables grow unboundedly (compression_analytics 600K+ rows,
- * usage_history 250K+ rows) causing 1.4GB+ SQLite files and 3-8GB RSS
- * from better-sqlite3 memory mapping.
+ * Execute a single scheduled cleanup pass. Full VACUUM is intentionally NOT
+ * run here — it is delegated to src/lib/db/vacuumScheduler.ts so cleanup never
+ * blocks event-loop / writer traffic with a synchronous full-database rebuild.
  */
-export function startCleanupScheduler(): void {
-  if (_cleanupSchedulerTimer) return;
+async function runScheduledCleanupPass(trigger: "startup" | "periodic"): Promise<void> {
+  if (_cleanupPassInFlight) return;
 
-  // Run cleanup 30s after startup (let the server initialize first).
-  setTimeout(async () => {
-    try {
-      const result = await runAutoCleanup();
-      const proxyResult = await cleanupProxyLogs();
-      const totalDeleted = result.totalDeleted + proxyResult.deleted;
-      if (totalDeleted > 0) {
-        console.log(`[Cleanup] Startup cleanup freed ${totalDeleted} rows. Running VACUUM...`);
-        try {
-          const db = getDbInstance();
-          db.exec("VACUUM");
-          console.log("[Cleanup] VACUUM completed after startup cleanup.");
-        } catch (vacErr) {
-          console.error("[Cleanup] VACUUM after cleanup failed:", vacErr);
+  _cleanupPassInFlight = true;
+  try {
+    const result = await runAutoCleanup();
+    const proxyResult = result.results.proxyLogs ? null : await cleanupProxyLogs();
+    const totalDeleted = result.totalDeleted + (proxyResult?.deleted ?? 0);
+    if (totalDeleted > 0) {
+      try {
+        const db = getDbInstance();
+        const autoVacuumMode = db.pragma("auto_vacuum", { simple: true });
+        if (autoVacuumMode === 2) {
+          db.pragma(`incremental_vacuum(${INCREMENTAL_VACUUM_MAX_PAGES})`);
+          console.log(
+            `[Cleanup] ${trigger === "startup" ? "Startup" : "Periodic"} cleanup freed ${totalDeleted} rows; ran incremental_vacuum(${INCREMENTAL_VACUUM_MAX_PAGES}).`
+          );
         }
+      } catch (vacErr) {
+        console.warn("[Cleanup] Incremental vacuum after cleanup failed:", vacErr);
       }
-    } catch (err) {
-      console.error("[Cleanup] Startup cleanup failed:", err);
     }
-  }, 30_000);
-
-  // Schedule periodic cleanup every 6 hours.
-  _cleanupSchedulerTimer = setInterval(async () => {
-    try {
-      const result = await runAutoCleanup();
-      const proxyResult = await cleanupProxyLogs();
-      const totalDeleted = result.totalDeleted + proxyResult.deleted;
-      if (totalDeleted > 0) {
-        console.log(`[Cleanup] Periodic cleanup freed ${totalDeleted} rows. Running VACUUM...`);
-        try {
-          const db = getDbInstance();
-          db.exec("VACUUM");
-          console.log("[Cleanup] VACUUM completed after periodic cleanup.");
-        } catch (vacErr) {
-          console.error("[Cleanup] VACUUM after cleanup failed:", vacErr);
-        }
-      }
-    } catch (err) {
-      console.error("[Cleanup] Periodic cleanup failed:", err);
-    }
-  }, CLEANUP_INTERVAL_MS);
-
-  // Don't keep the process alive solely for cleanup.
-  if (_cleanupSchedulerTimer && typeof _cleanupSchedulerTimer.unref === "function") {
-    _cleanupSchedulerTimer.unref();
+  } catch (err) {
+    console.error(
+      `[Cleanup] ${trigger === "startup" ? "Startup" : "Periodic"} cleanup failed:`,
+      err
+    );
+  } finally {
+    _cleanupPassInFlight = false;
   }
+}
 
-  console.log("[Cleanup] Background cleanup scheduler started (every 6 hours).");
+export interface CleanupSchedulerOptions {
+  startupDelayMs?: number;
+  initialPeriodicDelayMs?: number;
+  intervalMs?: number;
+}
+
+function resolveNonNegativeDelay(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/**
+ * Start the background cleanup scheduler. Runs cleanup shortly after startup
+ * and then periodically (staggered from WAL truncate and DB health-check jobs).
+ * Full VACUUM is delegated to src/lib/db/vacuumScheduler.ts.
+ */
+export function startCleanupScheduler(options?: CleanupSchedulerOptions): void {
+  if (_cleanupSchedulerActive) return;
+
+  const startupDelayMs = resolveNonNegativeDelay(options?.startupDelayMs, CLEANUP_STARTUP_DELAY_MS);
+  const initialPeriodicDelayMs = resolveNonNegativeDelay(
+    options?.initialPeriodicDelayMs,
+    CLEANUP_INITIAL_PERIODIC_DELAY_MS
+  );
+  const intervalMs = resolveNonNegativeDelay(options?.intervalMs, CLEANUP_INTERVAL_MS);
+
+  _cleanupSchedulerActive = true;
+
+  _cleanupStartupTimer = setTimeout(() => {
+    _cleanupStartupTimer = null;
+    if (!_cleanupSchedulerActive) return;
+    void runScheduledCleanupPass("startup");
+  }, startupDelayMs);
+  _cleanupStartupTimer.unref?.();
+
+  _cleanupInitialPeriodicTimer = setTimeout(() => {
+    _cleanupInitialPeriodicTimer = null;
+    if (!_cleanupSchedulerActive) return;
+    void runScheduledCleanupPass("periodic");
+    if (!_cleanupSchedulerActive) return;
+    _cleanupSchedulerTimer = setInterval(() => {
+      if (!_cleanupSchedulerActive) return;
+      void runScheduledCleanupPass("periodic");
+    }, intervalMs);
+    _cleanupSchedulerTimer.unref?.();
+  }, initialPeriodicDelayMs);
+  _cleanupInitialPeriodicTimer.unref?.();
+
+  console.log("[Cleanup] Background cleanup scheduler started (every 6 hours, staggered).");
 }
 
 /**
  * Stop the background cleanup scheduler (for tests).
  */
 export function stopCleanupScheduler(): void {
+  _cleanupSchedulerActive = false;
+
+  if (_cleanupStartupTimer) {
+    clearTimeout(_cleanupStartupTimer);
+    _cleanupStartupTimer = null;
+  }
+  if (_cleanupInitialPeriodicTimer) {
+    clearTimeout(_cleanupInitialPeriodicTimer);
+    _cleanupInitialPeriodicTimer = null;
+  }
   if (_cleanupSchedulerTimer) {
     clearInterval(_cleanupSchedulerTimer);
     _cleanupSchedulerTimer = null;

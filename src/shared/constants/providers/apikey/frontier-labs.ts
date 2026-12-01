@@ -117,7 +117,7 @@ export const APIKEY_PROVIDERS_FRONTIER = {
   mistral: {
     id: "mistral",
     alias: "mistral",
-    name: "Mistral",
+    name: "Mistral (API)",
     icon: "air",
     color: "#FF7000",
     textIcon: "MI",
@@ -125,6 +125,20 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     hasFree: true,
     freeNote: "Free Experiment tier: rate-limited access to all models, no credit card required",
     serviceKinds: ["llm", "imageToText"],
+  },
+  // #57: a Vibe-scoped API key sent with the official Vibe CLI wire fingerprint so
+  // usage stays on the Vibe allowance. Kept apart from `mistral` (no family alias).
+  "mistral-vibe": {
+    id: "mistral-vibe",
+    alias: "mistral-vibe",
+    name: "Mistral (Vibe)",
+    icon: "air",
+    color: "#FF7000",
+    textIcon: "MV",
+    website: "https://mistral.ai",
+    authHint:
+      "Use a Vibe API key (from Vibe browser sign-in or the Mistral console). Do not set a custom User-Agent: the Vibe CLI identity is applied automatically.",
+    serviceKinds: ["llm"],
   },
   perplexity: {
     id: "perplexity",

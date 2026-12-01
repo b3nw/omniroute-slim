@@ -80,7 +80,8 @@ export async function POST(request, { params }) {
     rawProvider,
     null,
     null,
-    requestedModel
+    requestedModel,
+    { surface: "images" }
   );
   if (!credentials) {
     return errorResponse(

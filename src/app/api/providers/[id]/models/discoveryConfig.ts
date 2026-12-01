@@ -1,16 +1,9 @@
 import { getRegistryEntry } from "@omniroute/open-sse/config/providerRegistry.ts";
+import { extractModelArrayOrNull, hasRecordStringField } from "./discovery/normalizers";
 import type { ProviderModelsConfigEntry } from "./discovery/providerModelsConfig";
 
 function parseRegistryModelsResponse(data: unknown): unknown[] {
-  const response = data as { data?: unknown; models?: unknown } | null;
-  const models = Array.isArray(data)
-    ? data
-    : Array.isArray(response?.data)
-      ? response.data
-      : Array.isArray(response?.models)
-        ? response.models
-        : [];
-  return models;
+  return extractModelArrayOrNull(data, ["data", "models"]) ?? [];
 }
 
 /**
@@ -32,6 +25,8 @@ export function deriveConfigFromRegistryModelsUrl(
       authHeader: "Authorization",
       authPrefix: "Bearer ",
       headers: { "Content-Type": "application/json" },
+      extractRawList: (data) => extractModelArrayOrNull(data, ["data", "models"]),
+      hasRawModelId: (item) => hasRecordStringField(item, ["id", "name", "model"]),
       parseResponse: parseRegistryModelsResponse,
     };
   }

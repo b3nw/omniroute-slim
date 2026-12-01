@@ -23,8 +23,18 @@ export type UsageQuota = {
    * NOT a confirmed-exhausted state. Antigravity-specific.
    */
   fractionReported?: boolean;
-  quotaSource?: "retrieveUserQuota" | "fetchAvailableModels" | "localUsageHistory";
+  quotaSource?:
+    | "retrieveUserQuota"
+    | "fetchAvailableModels"
+    | "localUsageHistory"
+    | "inferxBillingSummary"
+    | "kilocodeProfileBalance"
+    | "mistralBillingBudget";
+  /** True when usage exceeds the included allowance (PAYG overage); used may exceed total. */
+  overPlan?: boolean;
   displayName?: string;
+  /** Canonical model ID the quota window describes (e.g. per-model AI Studio limits). */
+  model?: string;
   details?: Array<{
     name: string;
     used: number;

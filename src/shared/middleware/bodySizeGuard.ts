@@ -14,6 +14,7 @@
  */
 
 import {
+  MAX_DECISIONS_BODY_BYTES,
   normalizeRequestBodyLimitMb,
   parseRequestBodyLimitBytes,
   requestBodyLimitMbToBytes,
@@ -47,6 +48,13 @@ export const MAX_BODY_BYTES_IMAGE_EDIT = MAX_BODY_BYTES_MEDIA;
 /** Configured limit — reads from env or falls back to 10 MB */
 export const MAX_BODY_BYTES = parseRequestBodyLimitBytes(process.env.MAX_BODY_SIZE_BYTES);
 
+/**
+ * Remote-auth completion payloads are tiny ({ code, state } or
+ * { access_token, refresh_token, id_token, expires_in }). 64 KiB is a generous
+ * ceiling that still bounds chunked uploads on a valid ticket.
+ */
+export const MAX_REMOTE_CONNECT_BODY_BYTES = 64 * 1024;
+
 type BodySizeRule = {
   prefix: string;
   limit: number;
@@ -64,10 +72,14 @@ const ROUTE_LIMITS: BodySizeRule[] = [
   { prefix: "/api/db-backups/import", limit: MAX_BODY_BYTES_IMPORT },
   { prefix: "/api/v1/chat/completions", limit: MAX_BODY_BYTES_LLM_API },
   { prefix: "/api/v1/responses", limit: MAX_BODY_BYTES_LLM_API },
+  // Native Gemini generateContent carries images/PDFs as base64 `inlineData`.
+  { prefix: "/api/v1beta/models", limit: MAX_BODY_BYTES_LLM_API },
   { prefix: "/api/v1/images", limit: MAX_BODY_BYTES_MEDIA },
   { prefix: "/api/v1/videos", limit: MAX_BODY_BYTES_MEDIA },
   { prefix: "/api/v1/audio/transcriptions", limit: MAX_BODY_BYTES_AUDIO },
   { prefix: "/api/v1/files", limit: MAX_BODY_BYTES_FILE },
+  // Gemini Decisions media; the route reads at most this many bytes, chunked or not.
+  { prefix: "/api/v1/decisions", limit: MAX_DECISIONS_BODY_BYTES },
 ];
 
 const PROVIDER_IMAGE_GENERATION_ROUTE = /^\/api\/v1\/providers\/[^/]+\/images\/generations(?:\/|$)/;

@@ -6,7 +6,7 @@ import {
   isOpenAICompatibleProvider,
   isAnthropicCompatibleProvider,
 } from "@/shared/constants/providers";
-import { validateProviderApiKey } from "@/lib/providers/validation";
+import { allowLocalSpawnForRequest, validateProviderApiKey } from "@/lib/providers/validation";
 import { getProxyForLevel } from "@/lib/db/settings";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { validateProviderApiKeySchema } from "@/shared/validation/schemas";
@@ -126,15 +126,17 @@ export async function POST(request) {
         provider,
         apiKey,
         providerSpecificData,
+        allowLocalSpawn: allowLocalSpawnForRequest(request),
       })
     );
 
-    if (result.unsupported) {
+    if (result.unsupported || result.skipped) {
       // #5565/#5567: surface `unsupported` so the dashboard can treat "validation
       // not supported" as a non-blocking warning (allow Save) instead of a hard
       // "Invalid" block — providers like lmarena / piapi have no live validator.
+      // A local-CLI probe refused for a remote caller is skipped the same way.
       return NextResponse.json(
-        { error: "Provider validation not supported", unsupported: true },
+        { error: result.error || "Provider validation not supported", unsupported: true },
         { status: 400 }
       );
     }

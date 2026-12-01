@@ -9,6 +9,7 @@ const {
   COMBO_TARGET_TIMEOUT_WAIT_BUFFER_MS,
   isComboCooldownWaitEligible,
   resolveComboTargetTimeoutMsForCombo,
+  resolveComboNonStreamingTargetTimeoutMs,
   resolveComboQueueDepth,
 } = await import("../../open-sse/services/comboConfig.ts");
 const { createComboSchema, updateComboDefaultsSchema } =
@@ -42,6 +43,7 @@ test("getDefaultComboConfig returns a fresh copy of the defaults", () => {
   assert.equal(first.fallbackCompressionMode, "lite");
   assert.equal(first.fallbackCompressionThreshold, 1000);
   assert.equal(first.predictiveTtftMs, 0);
+  assert.equal(first.nonStreamingTargetTimeoutMs, 0);
   assert.equal(first.evalRouting.enabled, false);
   assert.equal(first.evalRouting.maxAgeHours, 720);
 
@@ -382,6 +384,80 @@ test("combo timeout schema rejects values beyond the safe timer limit", () => {
   });
 
   assert.equal(result.success, false);
+});
+
+test("resolveComboNonStreamingTargetTimeoutMs defaults to 0 and caps at positive upstream timeout ceiling", () => {
+  assert.equal(resolveComboNonStreamingTargetTimeoutMs({}, 600000), 0);
+  assert.equal(
+    resolveComboNonStreamingTargetTimeoutMs({ nonStreamingTargetTimeoutMs: 0 }, 600000),
+    0
+  );
+  assert.equal(
+    resolveComboNonStreamingTargetTimeoutMs({ nonStreamingTargetTimeoutMs: -500 }, 600000),
+    0
+  );
+  assert.equal(
+    resolveComboNonStreamingTargetTimeoutMs({ nonStreamingTargetTimeoutMs: 50000 }, 600000),
+    50000
+  );
+  assert.equal(
+    resolveComboNonStreamingTargetTimeoutMs({ nonStreamingTargetTimeoutMs: 900000 }, 600000),
+    600000
+  );
+  assert.equal(
+    resolveComboNonStreamingTargetTimeoutMs({ nonStreamingTargetTimeoutMs: 50000 }, 0),
+    50000
+  );
+  assert.equal(
+    resolveComboNonStreamingTargetTimeoutMs({ nonStreamingTargetTimeoutMs: 999999999999 }, 0),
+    MAX_TIMER_TIMEOUT_MS
+  );
+});
+
+test("resolveComboConfig cascades nonStreamingTargetTimeoutMs cleanly", () => {
+  const settings = {
+    comboDefaults: { nonStreamingTargetTimeoutMs: 45000 },
+    providerOverrides: { inferx: { nonStreamingTargetTimeoutMs: 60000 } },
+  };
+  assert.equal(resolveComboConfig({}, settings).nonStreamingTargetTimeoutMs, 45000);
+  assert.equal(resolveComboConfig({}, settings, "inferx").nonStreamingTargetTimeoutMs, 60000);
+  assert.equal(
+    resolveComboConfig({ config: { nonStreamingTargetTimeoutMs: 50000 } }, settings, "inferx")
+      .nonStreamingTargetTimeoutMs,
+    50000
+  );
+});
+
+test("combo schemas validate, coerce, and bound nonStreamingTargetTimeoutMs", () => {
+  const valid = createComboSchema.safeParse({
+    name: "nonstreaming-valid",
+    models: ["openai/gpt-4"],
+    config: { nonStreamingTargetTimeoutMs: "50000" },
+  });
+  assert.equal(valid.success, true);
+  assert.equal(valid.data.config.nonStreamingTargetTimeoutMs, 50000);
+
+  const disabled = updateComboDefaultsSchema.safeParse({
+    comboDefaults: { nonStreamingTargetTimeoutMs: 0 },
+    providerOverrides: { inferx: { nonStreamingTargetTimeoutMs: 50000 } },
+  });
+  assert.equal(disabled.success, true);
+  assert.equal(disabled.data.comboDefaults.nonStreamingTargetTimeoutMs, 0);
+  assert.equal(disabled.data.providerOverrides.inferx.nonStreamingTargetTimeoutMs, 50000);
+
+  const negative = createComboSchema.safeParse({
+    name: "nonstreaming-negative",
+    models: ["openai/gpt-4"],
+    config: { nonStreamingTargetTimeoutMs: -1 },
+  });
+  assert.equal(negative.success, false);
+
+  const tooLarge = createComboSchema.safeParse({
+    name: "nonstreaming-too-large",
+    models: ["openai/gpt-4"],
+    config: { nonStreamingTargetTimeoutMs: MAX_TIMER_TIMEOUT_MS + 1 },
+  });
+  assert.equal(tooLarge.success, false);
 });
 
 test("resolveComboConfig preserves explicit empty handoffProviders overrides", () => {

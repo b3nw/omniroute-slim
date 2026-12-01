@@ -205,6 +205,7 @@ const KNOWN_SVGS = new Set([
 
 const LOCAL_SVG_ALIASES: Record<string, string> = {
   "cursor-api": "cursor",
+  "mistral-vibe": "mistral",
   "qwen-cloud": "qwencloud",
   "qwen-cloud-token-plan": "qwencloud",
 };
@@ -318,6 +319,8 @@ const THEMED_SVGS: Record<string, { light: string; dark: string }> = {
 };
 
 const PROVIDER_ICON_ALIASES: Record<string, string> = {
+  // Sign in with ChatGPT (#15201) reuses the provenance-recorded OpenAI mark.
+  chatgpt: "openai",
   "opencode-go": "opencode",
   "opencode-zen": "opencode",
   "poe-web": "poe",

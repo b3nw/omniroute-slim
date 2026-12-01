@@ -128,6 +128,24 @@ export function resolveBrowserOAuthRedirectUri(
   }
 }
 
+/** Per-flow OAuth client credentials (e.g. collected by an extension config step). */
+export type OAuthClientCredentials = { clientId?: string; clientSecret?: string };
+
+/**
+ * Overlay per-flow client credentials onto a provider's static config.
+ * Blank values are ignored so the provider's built-in credentials stay in effect.
+ */
+function withClientCredentials(config, credentials?: OAuthClientCredentials) {
+  const clientId = credentials?.clientId?.trim();
+  const clientSecret = credentials?.clientSecret?.trim();
+  if (!clientId && !clientSecret) return config;
+  return {
+    ...config,
+    ...(clientId ? { clientId } : {}),
+    ...(clientSecret ? { clientSecret } : {}),
+  };
+}
+
 /**
  * Get provider handler
  */
@@ -146,9 +164,13 @@ export function getProvider(name) {
  * browser-OAuth flow is currently disabled — e.g. Devin Desktop / Devin CLI.
  * Callers (UI / API route) should surface the `error` string and route the
  * user to the import-token flow instead.
+ *
+ * `context.clientId` / `context.clientSecret` override the provider's static
+ * client credentials for this flow only.
  */
-export function generateAuthData(providerName, redirectUri) {
+export function generateAuthData(providerName, redirectUri, context?: OAuthClientCredentials) {
   const provider = getProvider(providerName);
+  const config = withClientCredentials(provider.config, context);
   const pkce = generatePKCE(provider.pkceVerifierBytes || 32);
   let codeVerifier = pkce.codeVerifier;
   const { codeChallenge, state } = pkce;
@@ -188,11 +210,11 @@ export function generateAuthData(providerName, redirectUri) {
   // grokCli keeps flowType "device_code" but sets supportsBrowserPkce so this
   // branch still builds its PKCE authUrl for the "Browser Login" method.
   if (provider.flowType === "authorization_code_pkce" || provider.supportsBrowserPkce) {
-    authUrl = provider.buildAuthUrl(provider.config, redirectUri, state, codeChallenge);
+    authUrl = provider.buildAuthUrl(config, redirectUri, state, codeChallenge);
   } else if (provider.flowType === "device_code") {
     authUrl = null;
   } else {
-    const built = provider.buildAuthUrl(provider.config, redirectUri, state);
+    const built = provider.buildAuthUrl(config, redirectUri, state);
     // Some non-PKCE "authorization_code" providers (e.g. zed-hosted) need to
     // override the auto-generated PKCE codeVerifier/redirectUri with their own
     // provider-specific verifier (e.g. an RSA private-key verifier) instead of
@@ -226,7 +248,11 @@ export function generateAuthData(providerName, redirectUri) {
 }
 
 /**
- * Exchange code for tokens
+ * Exchange code for tokens.
+ *
+ * Per-flow `context.clientId` / `context.clientSecret` override the provider's
+ * static credentials for the exchange, and are forwarded to postExchange and
+ * mapTokens so a provider can persist them for later refreshes.
  */
 export async function exchangeTokens(
   providerName: string,
@@ -234,12 +260,12 @@ export async function exchangeTokens(
   redirectUri: string,
   codeVerifier?: string,
   state?: string,
-  context?: { projectId?: string }
+  context?: { projectId?: string } & OAuthClientCredentials
 ) {
   const provider = getProvider(providerName);
 
   const tokens = await provider.exchangeToken(
-    provider.config,
+    withClientCredentials(provider.config, context),
     code,
     redirectUri,
     codeVerifier,
@@ -251,7 +277,7 @@ export async function exchangeTokens(
     extra = await provider.postExchange(tokens, context);
   }
 
-  return provider.mapTokens(tokens, extra);
+  return provider.mapTokens(tokens, extra, context);
 }
 
 /**

@@ -198,7 +198,8 @@ function accountReason(
     };
   }
 
-  if (isModelExcludedByConnection(options.model, connection.providerSpecificData)) {
+  const providerScope = connection.provider ?? options.provider;
+  if (isModelExcludedByConnection(options.model, connection.providerSpecificData, providerScope)) {
     return {
       state: "skipped",
       reason: {
@@ -210,7 +211,7 @@ function accountReason(
     };
   }
 
-  if (!isModelAllowedByConnection(options.model, connection.providerSpecificData)) {
+  if (!isModelAllowedByConnection(options.model, connection.providerSpecificData, providerScope)) {
     return {
       state: "skipped",
       reason: {

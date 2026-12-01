@@ -12,9 +12,8 @@ import assert from "node:assert/strict";
 // ─── resolveEndpointCategory: pure function tests ─────────────────────────
 // Import the pure resolver without DB dependencies
 
-const { resolveEndpointCategory } = await import(
-  "../../src/shared/constants/endpointCategories.ts"
-);
+const { resolveEndpointCategory } =
+  await import("../../src/shared/constants/endpointCategories.ts");
 
 test("resolveEndpointCategory: maps /v1/chat/completions to 'chat'", () => {
   assert.equal(resolveEndpointCategory("/v1/chat/completions"), "chat");
@@ -120,4 +119,20 @@ test("resolveEndpointCategory: handles sub-paths under category", () => {
   assert.equal(resolveEndpointCategory("/v1/files/some-file-id"), "files");
   assert.equal(resolveEndpointCategory("/v1/batches/batch-123"), "batches");
   assert.equal(resolveEndpointCategory("/v1/responses/some/path"), "chat");
+});
+
+// ─── decisions (System One #13987, native OpenAI #18838 and Gemini #20079; #39) ────────
+
+test("resolveEndpointCategory: maps /v1/systemone and its catalog to 'decisions'", () => {
+  assert.equal(resolveEndpointCategory("/v1/systemone"), "decisions");
+  assert.equal(resolveEndpointCategory("/v1/systemone/models"), "decisions");
+});
+
+// /v1/decisions serves the native OpenAI/Gemini wire formats (never translated to System
+// One) but shares the "decisions" permission category, so a key whose endpoint allowlist
+// excludes typed decisions cannot reach it; an uncategorized route would bypass the list.
+test("resolveEndpointCategory: native /v1/decisions shares the decisions permission category", () => {
+  assert.equal(resolveEndpointCategory("/v1/decisions"), "decisions");
+  assert.equal(resolveEndpointCategory("/v1/decisions/extra"), "decisions");
+  assert.equal(resolveEndpointCategory("/v1/decisionsx"), null);
 });

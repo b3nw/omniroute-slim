@@ -5,11 +5,17 @@ import {
   updateApiKeyPermissions,
   ApiKeyPolicyInvariantError,
 } from "@/lib/db/apiKeys";
+import {
+  deleteApiKeySelfServiceSettings,
+  getApiKeySelfServiceSettings,
+  updateApiKeySelfServiceSettings,
+} from "@/lib/db/apiKeySelfServiceSettings";
 import { isCloudEnabled } from "@/lib/db/settings";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { syncToCloud } from "@/lib/cloudSync";
 import { updateKeyPermissionsSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
+import { parseNullablePositiveNumber } from "@/lib/db/apiKeyUsageLimitFields";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import * as log from "@/sse/utils/logger";
 import { buildErrorBody } from "@omniroute/open-sse/utils/error.ts";
@@ -31,6 +37,7 @@ export async function GET(request, { params }) {
     const keyValue = typeof key.key === "string" ? key.key : null;
     return NextResponse.json({
       ...key,
+      ...getApiKeySelfServiceSettings(id),
       key: keyValue ? keyValue.slice(0, 8) + "****" + keyValue.slice(-4) : null,
     });
   } catch (error) {
@@ -91,7 +98,10 @@ export async function PATCH(request, { params }) {
       usageLimitEnabled,
       dailyUsageLimitUsd,
       weeklyUsageLimitUsd,
+      fiveHourUsageLimitUsd,
       chaosModeEnabled,
+      sharedQuotaProviders,
+      anthropicRateLimitHeaders,
     } = validation.data;
 
     const payload: Parameters<typeof updateApiKeyPermissions>[1] = {};
@@ -117,16 +127,43 @@ export async function PATCH(request, { params }) {
     if (cacheDefaultMode !== undefined) payload.cacheDefaultMode = cacheDefaultMode;
     if (disableNonPublicModels !== undefined)
       payload.disableNonPublicModels = disableNonPublicModels;
+    const normalizedDailyUsageLimitUsd =
+      dailyUsageLimitUsd !== undefined
+        ? parseNullablePositiveNumber(dailyUsageLimitUsd)
+        : undefined;
+    const normalizedWeeklyUsageLimitUsd =
+      weeklyUsageLimitUsd !== undefined
+        ? parseNullablePositiveNumber(weeklyUsageLimitUsd)
+        : undefined;
+    const normalizedFiveHourUsageLimitUsd =
+      fiveHourUsageLimitUsd !== undefined
+        ? parseNullablePositiveNumber(fiveHourUsageLimitUsd)
+        : undefined;
+
     if (allowUsageCommand !== undefined) payload.allowUsageCommand = allowUsageCommand;
     if (usageLimitEnabled !== undefined) payload.usageLimitEnabled = usageLimitEnabled;
-    if (dailyUsageLimitUsd !== undefined) payload.dailyUsageLimitUsd = dailyUsageLimitUsd;
-    if (weeklyUsageLimitUsd !== undefined) payload.weeklyUsageLimitUsd = weeklyUsageLimitUsd;
+    if (normalizedDailyUsageLimitUsd !== undefined)
+      payload.dailyUsageLimitUsd = normalizedDailyUsageLimitUsd;
+    if (normalizedWeeklyUsageLimitUsd !== undefined)
+      payload.weeklyUsageLimitUsd = normalizedWeeklyUsageLimitUsd;
+    if (normalizedFiveHourUsageLimitUsd !== undefined)
+      payload.fiveHourUsageLimitUsd = normalizedFiveHourUsageLimitUsd;
     if (chaosModeEnabled !== undefined) payload.chaosModeEnabled = chaosModeEnabled;
 
-    const updated = await updateApiKeyPermissions(id, payload);
+    const hasSelfServiceUpdate =
+      sharedQuotaProviders !== undefined || anthropicRateLimitHeaders !== undefined;
+    // updateApiKeyPermissions() returns false for an empty payload, so a
+    // settings-only PATCH checks the key exists instead.
+    const updated =
+      Object.keys(payload).length > 0
+        ? await updateApiKeyPermissions(id, payload)
+        : hasSelfServiceUpdate && Boolean(await getApiKeyById(id));
     if (!updated) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
+    const selfServiceSettings = hasSelfServiceUpdate
+      ? updateApiKeySelfServiceSettings(id, { sharedQuotaProviders, anthropicRateLimitHeaders })
+      : null;
 
     // Auto sync to Cloud if enabled
     await syncKeysToCloudIfEnabled();
@@ -156,9 +193,24 @@ export async function PATCH(request, { params }) {
       ...(disableNonPublicModels !== undefined && { disableNonPublicModels }),
       ...(allowUsageCommand !== undefined && { allowUsageCommand }),
       ...(usageLimitEnabled !== undefined && { usageLimitEnabled }),
-      ...(dailyUsageLimitUsd !== undefined && { dailyUsageLimitUsd }),
-      ...(weeklyUsageLimitUsd !== undefined && { weeklyUsageLimitUsd }),
+      ...(normalizedDailyUsageLimitUsd !== undefined && {
+        dailyUsageLimitUsd: normalizedDailyUsageLimitUsd,
+      }),
+      ...(normalizedWeeklyUsageLimitUsd !== undefined && {
+        weeklyUsageLimitUsd: normalizedWeeklyUsageLimitUsd,
+      }),
+      ...(normalizedFiveHourUsageLimitUsd !== undefined && {
+        fiveHourUsageLimitUsd: normalizedFiveHourUsageLimitUsd,
+      }),
       ...(chaosModeEnabled !== undefined && { chaosModeEnabled }),
+      ...(selfServiceSettings && {
+        ...(sharedQuotaProviders !== undefined && {
+          sharedQuotaProviders: selfServiceSettings.sharedQuotaProviders,
+        }),
+        ...(anthropicRateLimitHeaders !== undefined && {
+          anthropicRateLimitHeaders: selfServiceSettings.anthropicRateLimitHeaders,
+        }),
+      }),
     });
   } catch (error) {
     if (error instanceof ApiKeyPolicyInvariantError) {
@@ -187,6 +239,7 @@ export async function DELETE(request, { params }) {
     if (!deleted) {
       return NextResponse.json({ error: "Key not found" }, { status: 404 });
     }
+    deleteApiKeySelfServiceSettings(id);
 
     // Auto sync to Cloud if enabled
     await syncKeysToCloudIfEnabled();

@@ -33,11 +33,12 @@ const RETRY_DEADLINE_MULTIPLIER = 1.5;
  * the session-affinity pin (and with it the warm prompt cache).
  */
 export const MAX_ADAPTIVE_GEMINI_CLI_FIRST_BYTE_TIMEOUT_MS = 26_000;
-const ADAPTIVE_BODY_BYTES_FREE = 40_000; // ~10k tokens
+export const ADAPTIVE_BODY_BYTES_FREE = 40_000; // ~10k tokens
 const ADAPTIVE_BODY_BYTES_STEP = 40_000;
 const ADAPTIVE_MS_PER_BODY_STEP = 2_500;
 const ADAPTIVE_MAX_BODY_BONUS_MS = 14_000;
 const ADAPTIVE_HIGH_THINKING_BONUS_MS = 8_000;
+const ADAPTIVE_THINKING_ACTIVE_BONUS_MS = 6_000;
 const HIGH_THINKING_BUDGET_TOKENS = 16_384;
 
 export type AdaptiveFirstByteInput = {
@@ -69,11 +70,20 @@ export function computeAdaptiveGeminiCliFirstByteTimeoutMs(input: AdaptiveFirstB
     );
   }
 
+  const level = typeof thinkingLevel === "string" ? thinkingLevel.toLowerCase() : null;
   const highThinking =
-    (typeof thinkingLevel === "string" && thinkingLevel.toLowerCase() === "high") ||
+    level === "high" ||
     (typeof thinkingBudget === "number" &&
       (thinkingBudget < 0 || thinkingBudget >= HIGH_THINKING_BUDGET_TOKENS));
+  // Low/medium reasoning still delays the first data event on small prompts.
+  const activeThinking =
+    level === "low" ||
+    level === "medium" ||
+    (typeof thinkingBudget === "number" &&
+      thinkingBudget > 0 &&
+      thinkingBudget < HIGH_THINKING_BUDGET_TOKENS);
   if (highThinking) timeoutMs += ADAPTIVE_HIGH_THINKING_BONUS_MS;
+  else if (activeThinking) timeoutMs += ADAPTIVE_THINKING_ACTIVE_BONUS_MS;
 
   if (timeoutMs > input.baseTimeoutMs) {
     timeoutMs = Math.min(

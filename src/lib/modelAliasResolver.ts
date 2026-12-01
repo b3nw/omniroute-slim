@@ -11,29 +11,14 @@
 import { getModelAliases } from "@/lib/db/models/aliases";
 import { DEFAULT_MODEL_ALIAS_SEED } from "@/lib/modelAliasSeed";
 import { getComboByName } from "@/lib/db/combos";
-import { getHiddenModelSetForProvider, getModelIsHidden } from "@/lib/db/models";
-import { isHiddenModelMatch } from "@/shared/utils/hiddenModelMatch";
-import { resolveProviderId } from "@/shared/constants/providers";
+import { isTargetProviderModelHidden } from "@/lib/db/models";
 
 let cachedAliases: Record<string, unknown> | null = null;
 let lastFetch = 0;
 const CACHE_TTL_MS = 60_000; // 1 minute
 
-// Exact hidden flag first (keeps getModelIsHidden's case-insensitive custom-row
-// fallback), then the vendor-slug bridge: a target `kc/claude-fable-5` is hidden by
-// `anthropic/claude-fable-5`, and `kc/anthropic/claude-fable-5` by a hidden bare tail.
-function isTargetModelHiddenFor(provider: string, modelId: string): boolean {
-  if (getModelIsHidden(provider, modelId)) return true;
-  return isHiddenModelMatch(getHiddenModelSetForProvider(provider), modelId);
-}
-
 function isTargetModelHidden(provider: string, modelId: string): boolean {
-  if (isTargetModelHiddenFor(provider, modelId)) return true;
-  const canonicalProvider = resolveProviderId(provider);
-  if (canonicalProvider !== provider && isTargetModelHiddenFor(canonicalProvider, modelId)) {
-    return true;
-  }
-  return false;
+  return isTargetProviderModelHidden(provider, modelId);
 }
 
 async function loadAliases(): Promise<Record<string, unknown>> {
@@ -72,40 +57,55 @@ export async function resolveModelAliasWithSeedFallback(
   if (target === undefined) return model;
 
   if (typeof target === "string") {
-    const slashIndex = target.indexOf("/");
+    const trimmed = target.trim();
+    const slashIndex = trimmed.indexOf("/");
     if (slashIndex > 0) {
-      const targetProvider = target.slice(0, slashIndex);
-      const targetModel = target.slice(slashIndex + 1);
+      const targetProvider = trimmed.slice(0, slashIndex).trim();
+      const targetModel = trimmed.slice(slashIndex + 1).trim();
       if (isTargetModelHidden(targetProvider, targetModel)) {
         return model;
       }
     }
-    return target;
+    return trimmed || target;
   }
 
   if (Array.isArray(target) && target.length > 0) {
     const first = target[0];
     if (typeof first === "string") {
-      const slashIndex = first.indexOf("/");
+      const trimmed = first.trim();
+      const slashIndex = trimmed.indexOf("/");
       if (slashIndex > 0) {
-        const targetProvider = first.slice(0, slashIndex);
-        const targetModel = first.slice(slashIndex + 1);
+        const targetProvider = trimmed.slice(0, slashIndex).trim();
+        const targetModel = trimmed.slice(slashIndex + 1).trim();
         if (isTargetModelHidden(targetProvider, targetModel)) {
           return model;
         }
       }
-      return first;
+      return trimmed || first;
+    }
+    if (typeof first === "object" && first !== null && !Array.isArray(first)) {
+      const t = first as { provider?: unknown; model?: unknown };
+      const targetProvider = typeof t.provider === "string" ? t.provider.trim() : "";
+      const targetModel = typeof t.model === "string" ? t.model.trim() : "";
+      if (targetProvider && targetModel) {
+        if (isTargetModelHidden(targetProvider, targetModel)) {
+          return model;
+        }
+        return `${targetProvider}/${targetModel}`;
+      }
     }
     return model;
   }
 
   if (typeof target === "object" && target !== null) {
-    const t = target as { provider?: string; model?: string };
-    if (t.provider && t.model) {
-      if (isTargetModelHidden(t.provider, t.model)) {
+    const t = target as { provider?: unknown; model?: unknown };
+    const targetProvider = typeof t.provider === "string" ? t.provider.trim() : "";
+    const targetModel = typeof t.model === "string" ? t.model.trim() : "";
+    if (targetProvider && targetModel) {
+      if (isTargetModelHidden(targetProvider, targetModel)) {
         return model;
       }
-      return `${t.provider}/${t.model}`;
+      return `${targetProvider}/${targetModel}`;
     }
   }
 

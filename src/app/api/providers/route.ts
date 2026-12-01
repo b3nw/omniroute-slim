@@ -34,6 +34,7 @@ import {
 } from "@/lib/providers/requestDefaults";
 import { getQuotaWindowObservation } from "@/domain/quotaCache";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { allowLocalSpawnForRequest } from "@/lib/providers/validation";
 import { isManagedProviderConnectionId } from "@/lib/providers/catalog";
 import { isApiKeyRevealEnabled, maskStoredApiKey } from "@/lib/apiKeyExposure";
 import { cleanupProviderModelsAfterConnectionDelete } from "@/lib/db/models";
@@ -340,7 +341,17 @@ export async function POST(request: Request) {
     // seconds (OAuth refresh, upstream round-trip) and must not block the
     // 201 response. testSingleConnection() persists testStatus/lastError/etc.
     // itself, so nothing further is needed here beyond logging failures.
-    void testSingleConnection(newConnection.id).catch((testError: unknown) => {
+    // Only a row this request actually inserted carries an onboardingToken; a
+    // re-added existing credential (upsert) keeps its own active/disabled state
+    // and is tested without activation provenance.
+    const onboardingToken =
+      typeof newConnection.onboardingToken === "string" ? newConnection.onboardingToken : "";
+    void testSingleConnection(newConnection.id, undefined, {
+      allowLocalSpawn: allowLocalSpawnForRequest(request),
+      ...(onboardingToken
+        ? { isInitialConnection: true, onboardingToken }
+        : { isInitialConnection: false }),
+    }).catch((testError: unknown) => {
       console.log(
         `[providers] Auto-test failed for ${newConnection.id}:`,
         (testError as { message?: string })?.message || testError
@@ -352,9 +363,13 @@ export async function POST(request: Request) {
     // Hide sensitive fields
     const result: Record<string, any> = { ...newConnection };
     delete result.apiKey;
+    delete result.onboardingToken;
     if (result.providerSpecificData) {
+      // The creation activation token is server-internal; never echo it back.
+      const providerSpecificDataForResponse = { ...result.providerSpecificData };
+      delete providerSpecificDataForResponse.onboardingToken;
       result.providerSpecificData = sanitizeProviderSpecificDataForResponse(
-        result.providerSpecificData
+        providerSpecificDataForResponse
       );
     }
 

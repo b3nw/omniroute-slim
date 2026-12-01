@@ -10,6 +10,10 @@
 
 import { extractApiKey } from "@/sse/services/auth";
 import { getApiKeyMetadata, isModelAllowedForKey, getApiKeyById } from "@/lib/db/apiKeys";
+import {
+  getApiKeySelfServiceSettings,
+  type AnthropicRateLimitHeaderMode,
+} from "@/lib/db/apiKeySelfServiceSettings";
 import { getComboByName } from "@/lib/db/combos";
 import { isDashboardSessionAuthenticated } from "./apiAuth";
 import { resolveComboForModel } from "@/lib/db/modelComboMappings";
@@ -72,6 +76,7 @@ export interface ApiKeyMetadata {
   name?: string;
   modelAccessMode?: "all" | "restricted";
   allowedModels?: string[];
+  blockedModels?: string[];
   allowedCombos?: string[];
   allowedConnections?: string[];
   allowedQuotas?: string[];
@@ -95,7 +100,11 @@ export interface ApiKeyMetadata {
   usageLimitEnabled?: boolean;
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
+  fiveHourUsageLimitUsd?: number | null;
   compressionEnabled?: boolean;
+  /** Self-service settings (db/apiKeySelfServiceSettings). null = all providers. */
+  sharedQuotaProviders?: string[] | null;
+  anthropicRateLimitHeaders?: AnthropicRateLimitHeaderMode;
 }
 
 /**
@@ -294,6 +303,16 @@ async function validateQuotaRoutingTarget(
   }
 }
 
+/** Any model rule on the key, including a deny-only `blockedModels` list in all-models mode. */
+function hasModelRestrictionsForKey(apiKeyInfo: ApiKeyMetadata): boolean {
+  return (
+    apiKeyInfo.modelAccessMode === "restricted" ||
+    Boolean(apiKeyInfo.allowedModels?.length) ||
+    Boolean(apiKeyInfo.blockedModels?.length) ||
+    apiKeyInfo.disableNonPublicModels === true
+  );
+}
+
 async function validateStandardRoutingTarget(
   request: Request,
   apiKey: string,
@@ -317,10 +336,7 @@ async function validateStandardRoutingTarget(
     }
   }
 
-  const hasModelRestrictions =
-    apiKeyInfo.modelAccessMode === "restricted" ||
-    Boolean(apiKeyInfo.allowedModels?.length) ||
-    apiKeyInfo.disableNonPublicModels === true;
+  const hasModelRestrictions = hasModelRestrictionsForKey(apiKeyInfo);
   if (!requestedComboName && hasModelRestrictions && modelStr.startsWith("auto/")) {
     requestedComboName = modelStr;
   }
@@ -423,7 +439,22 @@ export async function resolvePlaygroundTestKey(request: Request): Promise<string
   }
 }
 
-type PolicyContext = {
+export interface ApiKeyPolicyOptions {
+  /**
+   * Endpoint category the calling route serves. Checked against `allowedEndpoints` even when
+   * the request URL resolves to no category (an unforeseen rewrite alias), so the allowlist
+   * can never be skipped on that route.
+   */
+  expectedEndpointCategory?: string;
+  /**
+   * The route dispatches `modelStr` itself and never runs a combo (decision routes): a combo
+   * name or `model_combo_mappings` rule matching the id grants no exemption from the key's
+   * model rules, and combo allowlists do not apply.
+   */
+  directModelTarget?: boolean;
+}
+
+type PolicyContext = ApiKeyPolicyOptions & {
   request: Request;
   apiKey: string;
   apiKeyInfo: ApiKeyMetadata;
@@ -461,6 +492,7 @@ async function validateKeyScheduleAndUsage(context: PolicyContext): Promise<Resp
       usageLimitEnabled: apiKeyInfo.usageLimitEnabled,
       dailyUsageLimitUsd: apiKeyInfo.dailyUsageLimitUsd,
       weeklyUsageLimitUsd: apiKeyInfo.weeklyUsageLimitUsd,
+      fiveHourUsageLimitUsd: apiKeyInfo.fiveHourUsageLimitUsd,
     });
     return rejection;
   } catch (error) {
@@ -469,21 +501,26 @@ async function validateKeyScheduleAndUsage(context: PolicyContext): Promise<Resp
   }
 }
 
-function validateEndpointAccess(context: PolicyContext): Response | null {
-  const { request, apiKeyInfo } = context;
-  if (!apiKeyInfo.allowedEndpoints?.length) return null;
+function resolveRequestEndpointCategory(request: Request): string | null {
   try {
-    const category = resolveEndpointCategory(new URL(request.url).pathname);
-    if (category && !apiKeyInfo.allowedEndpoints.includes(category)) {
-      return errorResponse(
-        HTTP_STATUS.FORBIDDEN,
-        `Endpoint category "${category}" is not allowed for this API key`
-      );
-    }
+    return resolveEndpointCategory(new URL(request.url).pathname);
   } catch {
-    // URL parse failure — fail open, let other checks decide.
+    // URL parse failure — no URL category; an expected route category still applies.
+    return null;
   }
-  return null;
+}
+
+function validateEndpointAccess(context: PolicyContext): Response | null {
+  const { request, apiKeyInfo, expectedEndpointCategory } = context;
+  const allowedEndpoints = apiKeyInfo.allowedEndpoints;
+  if (!allowedEndpoints?.length) return null;
+  const categories = [expectedEndpointCategory, resolveRequestEndpointCategory(request)];
+  const denied = categories.find((category) => category && !allowedEndpoints.includes(category));
+  if (!denied) return null;
+  return errorResponse(
+    HTTP_STATUS.FORBIDDEN,
+    `Endpoint category "${denied}" is not allowed for this API key`
+  );
 }
 
 async function validateQuotaAccess(context: PolicyContext): Promise<Response | null> {
@@ -517,17 +554,37 @@ async function validateQuotaAccess(context: PolicyContext): Promise<Response | n
   }
 }
 
+function modelNotAllowedResponse(request: Request, modelStr: string): Response {
+  return policyErrorResponse(
+    request,
+    HTTP_STATUS.FORBIDDEN,
+    `Model "${modelStr}" is not allowed for this API key`,
+    `Model "${modelStr}" is not enabled or quota is insufficient. Choose another allowed model.`,
+    "invalid_request_error",
+    HTTP_STATUS.BAD_REQUEST
+  );
+}
+
+/** A direct target is the model the route calls: only the key's model rules decide. */
+async function validateDirectModelAccess(
+  context: PolicyContext,
+  modelStr: string
+): Promise<Response | null> {
+  const { request, apiKey, apiKeyInfo } = context;
+  if (!hasModelRestrictionsForKey(apiKeyInfo)) return null;
+  if (await isModelAllowedForKey(apiKey, modelStr)) return null;
+  return modelNotAllowedResponse(request, modelStr);
+}
+
 async function validateModelAccess(context: PolicyContext): Promise<Response | null> {
   const { request, apiKey, apiKeyInfo, modelStr } = context;
   if (!modelStr || apiKeyInfo.allowedQuotas?.length) return null;
+  if (context.directModelTarget) return validateDirectModelAccess(context, modelStr);
   const comboAccess = await validateComboAccess(apiKeyInfo.allowedCombos, modelStr);
   if (comboAccess.rejection) return comboAccess.rejection;
   let requestedComboName = comboAccess.comboName;
 
-  const hasModelRestrictions =
-    apiKeyInfo.modelAccessMode === "restricted" ||
-    Boolean(apiKeyInfo.allowedModels?.length) ||
-    apiKeyInfo.disableNonPublicModels === true;
+  const hasModelRestrictions = hasModelRestrictionsForKey(apiKeyInfo);
   if (!requestedComboName && hasModelRestrictions) {
     if (modelStr.startsWith("auto/") || modelStr.startsWith("qtSd/")) {
       requestedComboName = modelStr;
@@ -541,14 +598,7 @@ async function validateModelAccess(context: PolicyContext): Promise<Response | n
   }
   if (requestedComboName || !hasModelRestrictions) return null;
   if (await isModelAllowedForKey(apiKey, modelStr)) return null;
-  return policyErrorResponse(
-    request,
-    HTTP_STATUS.FORBIDDEN,
-    `Model "${modelStr}" is not allowed for this API key`,
-    `Model "${modelStr}" is not enabled or quota is insufficient. Choose another allowed model.`,
-    "invalid_request_error",
-    HTTP_STATUS.BAD_REQUEST
-  );
+  return modelNotAllowedResponse(request, modelStr);
 }
 
 async function validateComboAccess(
@@ -592,8 +642,20 @@ function validateBudget(context: PolicyContext): Response | null {
 function validateTokenLimit(context: PolicyContext): Response | null {
   const { apiKeyInfo, modelStr } = context;
   if (!apiKeyInfo.id) return null;
+  return checkApiKeyTokenLimit(apiKeyInfo.id, undefined, modelStr ?? undefined);
+}
+
+/**
+ * 429 when a global, provider or model token limit of the key is spent. Routes that resolve
+ * the provider after the policy check call this again with the dimensions they record usage on.
+ */
+export function checkApiKeyTokenLimit(
+  apiKeyId: string,
+  provider?: string,
+  model?: string
+): Response | null {
   try {
-    const breach = checkTokenLimits(apiKeyInfo.id, undefined, modelStr ?? undefined);
+    const breach = checkTokenLimits(apiKeyId, provider, model);
     if (!breach) return null;
     const scopeLabel =
       breach.scopeType === "global" ? "account" : `${breach.scopeType} "${breach.scopeValue}"`;
@@ -660,10 +722,38 @@ function extractUngatedClientApiKey(request: Request): string | null {
   return null;
 }
 
-export async function enforceApiKeyPolicy(
-  request: Request,
-  modelStr: string | null
-): Promise<ApiKeyPolicyResult> {
+/**
+ * Merge the key's self-service settings into its metadata so downstream
+ * apiKeyInfo consumers (upstream header policy) see them. Never mutates the
+ * cached metadata object. The env key has no DB row: it belongs to the deployment
+ * owner, so upstream anthropic account headers keep flowing to it unchanged.
+ */
+function withSelfServiceSettings(apiKeyInfo: ApiKeyMetadata): ApiKeyMetadata {
+  if (apiKeyInfo.id === "env-key") return { ...apiKeyInfo, anthropicRateLimitHeaders: "forward" };
+  if (!apiKeyInfo.id) return apiKeyInfo;
+  try {
+    const settings = getApiKeySelfServiceSettings(apiKeyInfo.id);
+    return {
+      ...apiKeyInfo,
+      sharedQuotaProviders: settings.sharedQuotaProviders,
+      anthropicRateLimitHeaders: settings.anthropicRateLimitHeaders,
+    };
+  } catch (error) {
+    log.warn(
+      "API_POLICY",
+      "API key self-service settings unavailable; withholding account quotas.",
+      { error }
+    );
+    return {
+      ...apiKeyInfo,
+      sharedQuotaProviders: [],
+      anthropicRateLimitHeaders: "strip",
+    };
+  }
+}
+
+/** The request's key and its metadata; a `rejection` or missing metadata ends the policy. */
+async function resolvePolicyKey(request: Request): Promise<ApiKeyPolicyResult> {
   // A real bearer key wins; then a bare x-api-key/x-goog-api-key that auth
   // accepted but extractApiKey() gates out; otherwise an authenticated dashboard
   // playground may test a specific key's policy by id (resolved server-side,
@@ -678,10 +768,10 @@ export async function enforceApiKeyPolicy(
     return { apiKey: null, apiKeyInfo: null, rejection: null };
   }
 
-  // Fetch key metadata (includes allowedModels)
-  let apiKeyInfo: ApiKeyMetadata | null = null;
+  // Fetch key metadata (includes allowedModels). Key not found in DB → skip policy
+  // (the auth layer handles validation).
   try {
-    apiKeyInfo = await getApiKeyMetadata(apiKey);
+    return { apiKey, apiKeyInfo: await getApiKeyMetadata(apiKey), rejection: null };
   } catch (error) {
     // Fail-closed: if policy backend fails, reject the request
     log.error("API_POLICY", "Failed to fetch API key metadata. Request blocked.", { error });
@@ -691,31 +781,65 @@ export async function enforceApiKeyPolicy(
       rejection: errorResponse(HTTP_STATUS.SERVICE_UNAVAILABLE, "API key policy unavailable"),
     };
   }
+}
 
-  // Key not found in DB — skip policy (auth layer handles validation)
-  if (!apiKeyInfo) {
-    return { apiKey, apiKeyInfo: null, rejection: null };
+type PolicyCheck = (context: PolicyContext) => Response | null | Promise<Response | null>;
+
+/** Read-only checks: nothing here charges a rate-limit window or sleeps a throttle. */
+const PRE_BODY_CHECKS: readonly PolicyCheck[] = [
+  validateKeyStatus,
+  validateKeyScheduleAndUsage,
+  validateEndpointAccess,
+  validateBudget,
+  validateTokenLimit,
+];
+
+const FULL_CHECKS: readonly PolicyCheck[] = [
+  validateKeyStatus,
+  validateKeyScheduleAndUsage,
+  validateEndpointAccess,
+  validateQuotaAccess,
+  validateModelAccess,
+  validateBudget,
+  validateTokenLimit,
+  validateRateLimitAndThrottle,
+];
+
+async function runPolicyChecks(
+  request: Request,
+  modelStr: string | null,
+  options: ApiKeyPolicyOptions,
+  checks: readonly PolicyCheck[]
+): Promise<ApiKeyPolicyResult> {
+  const resolved = await resolvePolicyKey(request);
+  const { apiKey, apiKeyInfo } = resolved;
+  if (resolved.rejection || !apiKey || !apiKeyInfo) return resolved;
+
+  const context: PolicyContext = { ...options, request, apiKey, apiKeyInfo, modelStr };
+  for (const check of checks) {
+    const rejection = await check(context);
+    if (rejection) return { apiKey, apiKeyInfo, rejection };
   }
+  return { apiKey, apiKeyInfo: withSelfServiceSettings(apiKeyInfo), rejection: null };
+}
 
-  const context = { request, apiKey, apiKeyInfo, modelStr };
-  const statusRejection = validateKeyStatus(context);
-  if (statusRejection) return { apiKey, apiKeyInfo, rejection: statusRejection };
-  const scheduleRejection = await validateKeyScheduleAndUsage(context);
-  if (scheduleRejection) return { apiKey, apiKeyInfo, rejection: scheduleRejection };
-  const endpointRejection = validateEndpointAccess(context);
-  if (endpointRejection) return { apiKey, apiKeyInfo, rejection: endpointRejection };
+export async function enforceApiKeyPolicy(
+  request: Request,
+  modelStr: string | null,
+  options: ApiKeyPolicyOptions = {}
+): Promise<ApiKeyPolicyResult> {
+  return runPolicyChecks(request, modelStr, options, FULL_CHECKS);
+}
 
-  const quotaRejection = await validateQuotaAccess(context);
-  if (quotaRejection) return { apiKey, apiKeyInfo, rejection: quotaRejection };
-  const modelRejection = await validateModelAccess(context);
-  if (modelRejection) return { apiKey, apiKeyInfo, rejection: modelRejection };
-
-  const budgetRejection = validateBudget(context);
-  if (budgetRejection) return { apiKey, apiKeyInfo, rejection: budgetRejection };
-  const tokenRejection = validateTokenLimit(context);
-  if (tokenRejection) return { apiKey, apiKeyInfo, rejection: tokenRejection };
-  const rateRejection = await validateRateLimitAndThrottle(context);
-  if (rateRejection) return { apiKey, apiKeyInfo, rejection: rateRejection };
-
-  return { apiKey, apiKeyInfo, rejection: null };
+/**
+ * The body-independent part of the key policy — status, schedule/usage limits, endpoint
+ * category, budget and the key's global token limit — for routes that must refuse a key
+ * before buffering a large body. It charges no rate-limit window: the route still runs
+ * `enforceApiKeyPolicy` once the model is known, and that call charges the request once.
+ */
+export async function enforceApiKeyPreBodyPolicy(
+  request: Request,
+  options: Pick<ApiKeyPolicyOptions, "expectedEndpointCategory"> = {}
+): Promise<ApiKeyPolicyResult> {
+  return runPolicyChecks(request, null, options, PRE_BODY_CHECKS);
 }

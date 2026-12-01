@@ -42,9 +42,17 @@ interface OpenAIToolCallDelta {
   id?: string;
   type?: string;
   function?: { name?: string; arguments?: string };
+  thought_signature?: string;
+  thoughtSignature?: string;
 }
 
-interface OpenAIChoiceDelta {
+/** Reasoning fields that can carry a Gemini thought signature through the OpenAI pivot. */
+interface OpenAIReasoningSignatureFields {
+  reasoning_signature?: string | null;
+  reasoning_details?: unknown;
+}
+
+interface OpenAIChoiceDelta extends OpenAIReasoningSignatureFields {
   content?: string | null;
   reasoning_content?: string | null;
   role?: string;
@@ -52,6 +60,7 @@ interface OpenAIChoiceDelta {
 }
 
 interface OpenAIChoice {
+  index?: number;
   delta?: OpenAIChoiceDelta;
   finish_reason?: string | null;
 }
@@ -60,6 +69,9 @@ interface OpenAIUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
+  prompt_tokens_details?: {
+    cached_tokens?: number;
+  };
   completion_tokens_details?: {
     reasoning_tokens?: number;
   };
@@ -72,6 +84,7 @@ interface OpenAIStreamChunk {
 }
 
 interface GeminiFunctionCall {
+  id?: string;
   name: string;
   args: Record<string, unknown>;
 }
@@ -84,18 +97,38 @@ interface GeminiFunctionResponse {
 interface GeminiPart {
   text?: string;
   thought?: boolean;
+  thoughtSignature?: string;
   functionCall?: GeminiFunctionCall;
   functionResponse?: GeminiFunctionResponse;
+}
+
+/** Response-shaping options derived from the client's Gemini request. */
+export interface GeminiResponseOptions {
+  /**
+   * The request's `generationConfig.thinkingConfig.includeThoughts`. `false`
+   * suppresses `thought: true` parts; `undefined`/`true` keep them.
+   */
+  includeThoughts?: boolean;
 }
 
 /**
  * Per-stream mutable accumulator for OpenAI streamed tool calls. OpenAI emits
  * a tool call's `arguments` as partial JSON fragments across several delta
  * chunks, keyed by `index`; we buffer them here and flush a complete
- * `functionCall` part once `finish_reason` arrives.
+ * `functionCall` part once that choice's `finish_reason` arrives. Accumulators
+ * are kept per choice index, since `candidateCount > 1` (OpenAI `n`) streams
+ * several choices whose tool calls all start at `index: 0`.
  */
 export interface GeminiToolCallState {
-  toolCallAccum?: Record<number, { id: string; name: string; arguments: string }>;
+  toolCallAccum?: Record<number, Record<number, ToolCallAccumEntry>>;
+  usageEmitted?: boolean;
+}
+
+interface ToolCallAccumEntry {
+  id: string;
+  name: string;
+  arguments: string;
+  thoughtSignature?: string;
 }
 
 interface GeminiCandidate {
@@ -109,67 +142,129 @@ interface GeminiUsageMetadata {
   candidatesTokenCount: number;
   totalTokenCount: number;
   thoughtsTokenCount?: number;
+  cachedContentTokenCount?: number;
 }
 
 interface GeminiStreamChunk {
-  candidates: GeminiCandidate[];
+  candidates?: GeminiCandidate[];
   usageMetadata?: GeminiUsageMetadata;
   modelVersion?: string;
 }
 
 /**
- * Build a Gemini-shape chunk from a single OpenAI delta event.
- *
- * Returns `null` when the event has nothing to forward (pure role-only
- * delta with no content and no finish_reason) so the caller can skip it.
- *
- * Exported for unit testing the per-chunk mapping in isolation.
+ * OpenAI usage → Gemini usageMetadata. OpenAI's completion_tokens INCLUDES the
+ * reasoning tokens, while Gemini reports them separately (thoughtsTokenCount), so
+ * candidatesTokenCount is completion minus reasoning; cached prompt tokens map to
+ * cachedContentTokenCount.
  */
-export function openAIChunkToGeminiChunk(
-  parsed: OpenAIStreamChunk,
-  fallbackModel: string,
-  state?: GeminiToolCallState
-): GeminiStreamChunk | null {
-  const choice = parsed.choices?.[0];
-  if (!choice) return null;
+export function openAIUsageToGeminiUsageMetadata(u: OpenAIUsage): GeminiUsageMetadata {
+  const reasoningTokens = u.completion_tokens_details?.reasoning_tokens || 0;
+  const usageMetadata: GeminiUsageMetadata = {
+    promptTokenCount: u.prompt_tokens || 0,
+    candidatesTokenCount: Math.max(0, (u.completion_tokens || 0) - reasoningTokens),
+    totalTokenCount: u.total_tokens || 0,
+  };
+  if (reasoningTokens) {
+    usageMetadata.thoughtsTokenCount = reasoningTokens;
+  }
+  const cachedTokens = u.prompt_tokens_details?.cached_tokens;
+  if (cachedTokens) {
+    usageMetadata.cachedContentTokenCount = cachedTokens;
+  }
+  return usageMetadata;
+}
 
+/** Thought signature carried on reasoning_signature or a reasoning_details item. */
+function readReasoningSignature(source: OpenAIReasoningSignatureFields): string | undefined {
+  if (typeof source.reasoning_signature === "string" && source.reasoning_signature) {
+    return source.reasoning_signature;
+  }
+  if (!Array.isArray(source.reasoning_details)) return undefined;
+  for (const detail of source.reasoning_details) {
+    const sig = (detail as { signature?: unknown } | null)?.signature;
+    if (typeof sig === "string" && sig) return sig;
+  }
+  return undefined;
+}
+
+function readToolCallSignature(tc: OpenAIToolCallDelta): string | undefined {
+  const sig = tc.thought_signature ?? tc.thoughtSignature;
+  return typeof sig === "string" && sig ? sig : undefined;
+}
+
+function buildThoughtPart(text: string, source: OpenAIReasoningSignatureFields): GeminiPart {
+  const signature = readReasoningSignature(source);
+  return { text, thought: true, ...(signature ? { thoughtSignature: signature } : {}) };
+}
+
+function buildFunctionCallPart(
+  id: string | undefined,
+  name: string,
+  rawArguments: string | undefined,
+  thoughtSignature: string | undefined
+): GeminiPart {
+  let args: Record<string, unknown> = {};
+  try {
+    args = JSON.parse(rawArguments || "{}") as Record<string, unknown>;
+  } catch {
+    args = {};
+  }
+  // The id lets the client echo it back, so the next turn's functionCall matches
+  // the thought signature cached for that tool call id.
+  return {
+    ...(thoughtSignature ? { thoughtSignature } : {}),
+    functionCall: { ...(id ? { id } : {}), name, args },
+  };
+}
+
+/**
+ * One streamed OpenAI choice → its Gemini candidate (`index` = the choice index).
+ * Returns `null` for a pure role-only delta (no content, no finish_reason).
+ */
+function streamChoiceToCandidate(
+  choice: OpenAIChoice,
+  choiceIndex: number,
+  state: GeminiToolCallState | undefined,
+  options: GeminiResponseOptions
+): GeminiCandidate | null {
   const delta: OpenAIChoiceDelta = choice.delta || {};
 
   const parts: GeminiPart[] = [];
-  if (delta.reasoning_content) {
-    parts.push({ text: String(delta.reasoning_content), thought: true });
+  if (delta.reasoning_content && options.includeThoughts !== false) {
+    parts.push(buildThoughtPart(String(delta.reasoning_content), delta));
   }
   if (delta.content) {
     parts.push({ text: String(delta.content) });
   }
 
   // Accumulate streamed tool-call fragments (OpenAI streams partial JSON
-  // `arguments` across chunks, keyed by index). Requires a caller-supplied
-  // per-stream `state`; nothing is emitted until finish_reason arrives.
+  // `arguments` across chunks, keyed by index) under this choice only. Requires a
+  // caller-supplied per-stream `state`; nothing is emitted until finish_reason arrives.
   if (state && Array.isArray(delta.tool_calls)) {
-    const accum = (state.toolCallAccum ??= {});
+    const accum = ((state.toolCallAccum ??= {})[choiceIndex] ??= {});
     for (const tc of delta.tool_calls) {
       const idx = tc.index ?? 0;
       const entry = (accum[idx] ??= { id: "", name: "", arguments: "" });
       if (tc.id) entry.id = tc.id;
       if (tc.function?.name) entry.name += tc.function.name;
       if (tc.function?.arguments) entry.arguments += tc.function.arguments;
+      const signature = readToolCallSignature(tc);
+      if (signature) entry.thoughtSignature = signature;
     }
   }
 
-  // On finish, flush accumulated tool calls as complete functionCall parts.
-  if (choice.finish_reason && state?.toolCallAccum) {
-    for (const key of Object.keys(state.toolCallAccum)) {
-      const entry = state.toolCallAccum[Number(key)];
+  // On finish, flush this choice's accumulated tool calls as complete functionCall
+  // parts, then drop them so a later chunk can never flush them again.
+  const pending = state?.toolCallAccum?.[choiceIndex];
+  if (choice.finish_reason && state?.toolCallAccum && pending) {
+    for (const key of Object.keys(pending)) {
+      const entry = pending[Number(key)];
       if (!entry.name) continue;
-      let args: Record<string, unknown> = {};
-      try {
-        args = JSON.parse(entry.arguments || "{}") as Record<string, unknown>;
-      } catch {
-        args = {};
-      }
-      parts.push({ functionCall: { name: entry.name, args } });
+      parts.push(
+        buildFunctionCallPart(entry.id, entry.name, entry.arguments, entry.thoughtSignature)
+      );
     }
+    delete state.toolCallAccum[choiceIndex];
   }
 
   // Skip pure role-only deltas with no content and no finish signal.
@@ -180,29 +275,64 @@ export function openAIChunkToGeminiChunk(
       role: "model",
       parts: parts.length > 0 ? parts : [{ text: "" }],
     },
-    index: 0,
+    index: choiceIndex,
   };
 
   if (choice.finish_reason) {
     candidate.finishReason = OPENAI_TO_GEMINI_FINISH_REASON[choice.finish_reason] ?? "STOP";
   }
+  return candidate;
+}
 
-  const out: GeminiStreamChunk = { candidates: [candidate] };
+/**
+ * Build a Gemini-shape chunk from a single OpenAI delta event — one candidate per
+ * choice (`candidateCount > 1` streams several choices).
+ *
+ * Returns `null` when the event has nothing to forward (only role-only or
+ * buffered tool-call deltas with no finish_reason, or a usage-only chunk after
+ * usage was already emitted) so the caller can skip it.
+ *
+ * Exported for unit testing the per-chunk mapping in isolation.
+ */
+export function openAIChunkToGeminiChunk(
+  parsed: OpenAIStreamChunk,
+  fallbackModel: string,
+  state?: GeminiToolCallState,
+  options: GeminiResponseOptions = {}
+): GeminiStreamChunk | null {
+  const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
 
-  // Attach usage + modelVersion on the final chunk (when finish_reason is set).
-  if (choice.finish_reason && parsed.usage) {
-    const u = parsed.usage;
-    const usageMetadata: GeminiUsageMetadata = {
-      promptTokenCount: u.prompt_tokens || 0,
-      candidatesTokenCount: u.completion_tokens || 0,
-      totalTokenCount: u.total_tokens || 0,
+  if (choices.length === 0) {
+    // Trailing usage-only chunk (`choices: []` + `usage`, stream_options.include_usage).
+    if (!parsed.usage || state?.usageEmitted) return null;
+    if (state) state.usageEmitted = true;
+    return {
+      usageMetadata: openAIUsageToGeminiUsageMetadata(parsed.usage),
+      modelVersion: parsed.model || fallbackModel,
     };
-    const reasoningTokens = u.completion_tokens_details?.reasoning_tokens;
-    if (reasoningTokens) {
-      usageMetadata.thoughtsTokenCount = reasoningTokens;
-    }
-    out.usageMetadata = usageMetadata;
+  }
+
+  const candidates: GeminiCandidate[] = [];
+  let finished = false;
+  choices.forEach((choice, arrayIdx) => {
+    if (!choice) return;
+    if (choice.finish_reason) finished = true;
+    const choiceIndex = typeof choice.index === "number" ? choice.index : arrayIdx;
+    const candidate = streamChoiceToCandidate(choice, choiceIndex, state, options);
+    if (candidate) candidates.push(candidate);
+  });
+
+  // Role-only / buffered tool-call deltas: nothing to forward. Any partial usage
+  // they carry is dropped so it never burns `usageEmitted` before the real total.
+  if (candidates.length === 0) return null;
+
+  const out: GeminiStreamChunk = { candidates };
+
+  // Attach usage + modelVersion on a final chunk (when a finish_reason is set).
+  if (finished && parsed.usage) {
+    out.usageMetadata = openAIUsageToGeminiUsageMetadata(parsed.usage);
     out.modelVersion = parsed.model || fallbackModel;
+    if (state) state.usageEmitted = true;
   }
 
   return out;
@@ -215,7 +345,11 @@ export function openAIChunkToGeminiChunk(
  * Non-OK / no-body responses are passed through unchanged so that callers
  * upstream of the route can surface the error to the client untouched.
  */
-export function transformOpenAISSEToGeminiSSE(upstreamResponse: Response, model: string): Response {
+export function transformOpenAISSEToGeminiSSE(
+  upstreamResponse: Response,
+  model: string,
+  options: GeminiResponseOptions = {}
+): Response {
   if (!upstreamResponse.ok || !upstreamResponse.body) {
     return upstreamResponse;
   }
@@ -255,7 +389,7 @@ export function transformOpenAISSEToGeminiSSE(upstreamResponse: Response, model:
           continue;
         }
 
-        const geminiChunk = openAIChunkToGeminiChunk(parsed, model, toolCallState);
+        const geminiChunk = openAIChunkToGeminiChunk(parsed, model, toolCallState, options);
         if (!geminiChunk) continue;
 
         controller.enqueue(encoder.encode("data: " + JSON.stringify(geminiChunk) + "\r\n\r\n"));
@@ -275,7 +409,7 @@ export function transformOpenAISSEToGeminiSSE(upstreamResponse: Response, model:
       } catch {
         return;
       }
-      const geminiChunk = openAIChunkToGeminiChunk(parsed, model, toolCallState);
+      const geminiChunk = openAIChunkToGeminiChunk(parsed, model, toolCallState, options);
       if (!geminiChunk) return;
       controller.enqueue(encoder.encode("data: " + JSON.stringify(geminiChunk) + "\r\n\r\n"));
     },
@@ -295,9 +429,11 @@ interface OpenAIToolCall {
   id?: string;
   type?: string;
   function?: { name?: string; arguments?: string };
+  thought_signature?: string;
+  thoughtSignature?: string;
 }
 
-interface OpenAIMessage {
+interface OpenAIMessage extends OpenAIReasoningSignatureFields {
   content?: string | null;
   reasoning_content?: string | null;
   role?: string;
@@ -305,6 +441,7 @@ interface OpenAIMessage {
 }
 
 interface OpenAINonStreamChoice {
+  index?: number;
   message?: OpenAIMessage;
   finish_reason?: string | null;
 }
@@ -317,14 +454,49 @@ interface OpenAINonStreamResponse {
   model?: string;
 }
 
+interface GeminiNonStreamCandidate {
+  content: { role: "model"; parts: GeminiPart[] };
+  finishReason: string;
+  index: number;
+}
+
 interface GeminiNonStreamResponse {
-  candidates: Array<{
-    content: { role: "model"; parts: GeminiPart[] };
-    finishReason: string;
-    index: number;
-  }>;
+  candidates: GeminiNonStreamCandidate[];
   modelVersion: string;
   usageMetadata?: GeminiUsageMetadata;
+}
+
+/** One OpenAI choice (with a message) → its Gemini candidate. */
+function messageChoiceToCandidate(
+  message: OpenAIMessage,
+  finish_reason: string | null | undefined,
+  index: number,
+  options: GeminiResponseOptions
+): GeminiNonStreamCandidate {
+  const parts: GeminiPart[] = [];
+  if (message.reasoning_content && options.includeThoughts !== false) {
+    parts.push(buildThoughtPart(String(message.reasoning_content), message));
+  }
+  // Text content — only emit a text part when there is actual text, so a
+  // pure tool-call response isn't padded with an empty-string part.
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  if (message.content || toolCalls.length === 0) {
+    parts.push({ text: String(message.content ?? "") });
+  }
+  // Tool calls → functionCall parts (arguments JSON string → object).
+  for (const tc of toolCalls) {
+    parts.push(
+      buildFunctionCallPart(
+        tc.id,
+        tc.function?.name || "",
+        tc.function?.arguments,
+        readToolCallSignature(tc)
+      )
+    );
+  }
+
+  const finishReason = OPENAI_TO_GEMINI_FINISH_REASON[finish_reason ?? "stop"] ?? "STOP";
+  return { content: { role: "model", parts }, finishReason, index };
 }
 
 /**
@@ -334,7 +506,8 @@ interface GeminiNonStreamResponse {
  */
 export async function convertOpenAIResponseToGemini(
   response: Response,
-  model: string
+  model: string,
+  options: GeminiResponseOptions = {}
 ): Promise<Response> {
   if (!response.ok) return response;
 
@@ -368,61 +541,26 @@ export async function convertOpenAIResponseToGemini(
     });
   }
 
-  const choice = body.choices?.[0];
-  if (!choice || !choice.message) {
+  // Every choice becomes its own candidate (candidateCount > 1 is forwarded as `n`).
+  const candidates: GeminiNonStreamCandidate[] = [];
+  (Array.isArray(body.choices) ? body.choices : []).forEach((choice, idx) => {
+    if (!choice?.message) return;
+    const index = typeof choice.index === "number" ? choice.index : idx;
+    candidates.push(messageChoiceToCandidate(choice.message, choice.finish_reason, index, options));
+  });
+  if (candidates.length === 0) {
     return Response.json(body, {
       headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
     });
   }
 
-  const { message, finish_reason } = choice;
-
-  const parts: GeminiPart[] = [];
-  if (message.reasoning_content) {
-    parts.push({ text: String(message.reasoning_content), thought: true });
-  }
-  // Text content — only emit a text part when there is actual text, so a
-  // pure tool-call response isn't padded with an empty-string part.
-  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-  if (message.content || toolCalls.length === 0) {
-    parts.push({ text: String(message.content ?? "") });
-  }
-  // Tool calls → functionCall parts (arguments JSON string → object).
-  for (const tc of toolCalls) {
-    let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(tc.function?.arguments || "{}") as Record<string, unknown>;
-    } catch {
-      args = {};
-    }
-    parts.push({ functionCall: { name: tc.function?.name || "", args } });
-  }
-
-  const finishReason = OPENAI_TO_GEMINI_FINISH_REASON[finish_reason ?? "stop"] ?? "STOP";
-
   const geminiResponse: GeminiNonStreamResponse = {
-    candidates: [
-      {
-        content: { role: "model", parts },
-        finishReason,
-        index: 0,
-      },
-    ],
+    candidates,
     modelVersion: body.model || model,
   };
 
   if (body.usage) {
-    const u = body.usage;
-    const usageMetadata: GeminiUsageMetadata = {
-      promptTokenCount: u.prompt_tokens || 0,
-      candidatesTokenCount: u.completion_tokens || 0,
-      totalTokenCount: u.total_tokens || 0,
-    };
-    const reasoningTokens = u.completion_tokens_details?.reasoning_tokens;
-    if (reasoningTokens) {
-      usageMetadata.thoughtsTokenCount = reasoningTokens;
-    }
-    geminiResponse.usageMetadata = usageMetadata;
+    geminiResponse.usageMetadata = openAIUsageToGeminiUsageMetadata(body.usage);
   }
 
   return Response.json(geminiResponse, {

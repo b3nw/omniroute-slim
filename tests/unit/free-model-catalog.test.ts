@@ -68,6 +68,7 @@ test("recurring-uncapped models are surfaced but NEVER summed into the steady he
   for (const p of ["siliconflow", "glm-cn", "kilo-gateway"]) {
     assert.ok(t.uncappedProviders.includes(p), `expected ${p} among uncapped providers`);
   }
+  assert.ok(!t.uncappedProviders.includes("tencent"), "retired Hunyuan must not be uncapped");
 });
 
 test("deposit-unlock boost is reported separately, not folded into steady", () => {

@@ -431,3 +431,22 @@ test("parseSSEToGeminiResponse ignores thought/thoughtSignature parts", () => {
   assert.ok(parsed);
   assert.equal(parsed.choices[0].message.content, "visible answer");
 });
+
+test("parseSSEToGeminiResponse extracts top-level candidates and usageMetadata from standard Gemini SSE", () => {
+  const rawSSE = [
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello "}]}}]}',
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"totalTokenCount":6}}',
+  ].join("\n");
+
+  const parsed = parseSSEToGeminiResponse(rawSSE, "gemini-3.8-flash");
+
+  assert.ok(parsed);
+  assert.equal(parsed.object, "chat.completion");
+  assert.equal(parsed.choices[0].message.content, "Hello Gemini");
+  assert.equal(parsed.choices[0].finish_reason, "stop");
+  assert.deepEqual(parsed.usage, {
+    prompt_tokens: 4,
+    completion_tokens: 2,
+    total_tokens: 6,
+  });
+});

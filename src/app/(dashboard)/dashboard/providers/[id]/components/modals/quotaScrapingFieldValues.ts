@@ -20,6 +20,8 @@ export type QuotaScrapingFieldValues = {
   alibabaConsoleSecToken: string;
   qwenCloudCookie: string;
   qwenCloudSecToken: string;
+  inferxTenantId: string;
+  inferxSessionCookie: string;
 };
 
 export const EMPTY_QUOTA_SCRAPING_FIELDS: QuotaScrapingFieldValues = {
@@ -30,6 +32,8 @@ export const EMPTY_QUOTA_SCRAPING_FIELDS: QuotaScrapingFieldValues = {
   alibabaConsoleSecToken: "",
   qwenCloudCookie: "",
   qwenCloudSecToken: "",
+  inferxTenantId: "",
+  inferxSessionCookie: "",
 };
 
 export function assignQuotaScrapingProviderData(
@@ -61,4 +65,13 @@ export function assignQuotaScrapingProviderData(
       target.qwenCloudSecToken = values.qwenCloudSecToken.trim();
     }
   }
+
+  // InferX credit monitoring — independent of the branches above because the fields
+  // are also offered on OpenAI-compatible nodes pointed at inferx.net. Blank values
+  // are skipped so an edit keeps the stored tenant ID / session cookie.
+  // Optional access for the same partial-form reason as the Qwen branch.
+  const inferxTenantId = values.inferxTenantId?.trim();
+  const inferxSessionCookie = values.inferxSessionCookie?.trim();
+  if (inferxTenantId) target.inferxTenantId = inferxTenantId;
+  if (inferxSessionCookie) target.inferxSessionCookie = inferxSessionCookie;
 }

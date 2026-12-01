@@ -151,11 +151,7 @@ function isComboTargetVisible(
   target: ResolvedComboTarget,
   hiddenModelsByProvider: HiddenModelsByProvider
 ): boolean {
-  return isComboModelVisible(
-    target.modelStr,
-    target.providerId || target.provider,
-    hiddenModelsByProvider
-  );
+  return isComboModelVisible(target.modelStr, target.providerId, hiddenModelsByProvider);
 }
 
 export function filterVisibleComboTargets(

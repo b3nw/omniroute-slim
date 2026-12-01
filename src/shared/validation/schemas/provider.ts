@@ -19,6 +19,7 @@ import {
 import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
 import { validateProviderSpecificData } from "@/shared/validation/providerSpecificData";
 import {
+  isLegacyCompatibleNodePrefix,
   isReservedProviderPrefix,
   reservedProviderPrefixMessage,
 } from "@/shared/constants/reservedProviderPrefixes";
@@ -277,7 +278,11 @@ export const providerModelMutationSchema = z.object({
   upstreamHeaders: upstreamHeadersRecordSchema.nullable().optional(),
   /** Zod 4: `z.record(z.enum([...]), …)` requires every enum key; use `partialRecord` for sparse patches. */
   compatByProtocol: z
-    .partialRecord(z.enum(["openai", "openai-responses", "claude"]), modelCompatPerProtocolSchema)
+    .partialRecord(
+      z.enum(["openai", "openai-responses", "claude"]),
+      modelCompatPerProtocolSchema.nullable()
+    )
+    .nullable()
     .optional(),
   // #9820: optional async video-generation job preset for a custom
   // OpenAI-compatible provider whose /videos surface is a submit→poll API
@@ -398,40 +403,58 @@ export const createProviderNodeSchema = z
     }
   });
 
-export const updateProviderNodeSchema = z
-  .object({
-    name: z.string().trim().min(1, "Name is required"),
-    prefix: z.string().trim().min(1, "Prefix is required"),
-    apiType: z
-      .enum([
-        "chat",
-        "responses",
-        "embeddings",
-        "audio-transcriptions",
-        "audio-speech",
-        "images-generations",
-      ])
-      .optional(),
-    baseUrl: z.string().trim().min(1, "Base URL is required"),
-    chatPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
-    modelsPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
-    // #2166: same optional remote icon URL as createProviderNodeSchema — empty string
-    // clears a previously stored custom icon.
-    iconUrl: providerNodeIconUrlSchema,
-    customHeaders: customHeadersSchema,
-  })
-  .superRefine((value, ctx) => {
-    // Reserved-prefix guard (tokenrouter bug) — same rationale as the guard in
-    // createProviderNodeSchema: renaming a node's prefix onto a built-in
-    // registry id/alias would make it unreachable via that prefix.
-    if (isReservedProviderPrefix(value.prefix)) {
+/**
+ * Build the PUT /api/provider-nodes/[id] schema. `currentPrefix` is the stored
+ * prefix of the node being updated: an existing node that already owns a legacy
+ * compatible-node prefix (e.g. `inferx`, promoted to a built-in provider after
+ * such nodes existed) may keep it unchanged. Switching any node ONTO a reserved
+ * prefix is still rejected. The server-derived factory argument always wins over
+ * a `currentPrefix` field in the parse input; pass `""` to ignore the field.
+ */
+export function createUpdateProviderNodeSchema(currentPrefix?: string) {
+  return z
+    .object({
+      name: z.string().trim().min(1, "Name is required"),
+      prefix: z.string().trim().min(1, "Prefix is required"),
+      apiType: z
+        .enum([
+          "chat",
+          "responses",
+          "embeddings",
+          "audio-transcriptions",
+          "audio-speech",
+          "images-generations",
+        ])
+        .optional(),
+      baseUrl: z.string().trim().min(1, "Base URL is required"),
+      chatPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
+      modelsPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
+      // #2166: same optional remote icon URL as createProviderNodeSchema — empty string
+      // clears a previously stored custom icon.
+      iconUrl: providerNodeIconUrlSchema,
+      customHeaders: customHeadersSchema,
+      currentPrefix: z.string().trim().optional(),
+    })
+    .superRefine((value, ctx) => {
+      // Reserved-prefix guard (tokenrouter bug) — same rationale as the guard in
+      // createProviderNodeSchema: renaming a node's prefix onto a built-in
+      // registry id/alias would make it unreachable via that prefix.
+      if (!isReservedProviderPrefix(value.prefix)) return;
+      const existingPrefix = currentPrefix ?? value.currentPrefix;
+      const keepsLegacyPrefix =
+        existingPrefix !== undefined &&
+        value.prefix === existingPrefix &&
+        isLegacyCompatibleNodePrefix(value.prefix);
+      if (keepsLegacyPrefix) return;
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: reservedProviderPrefixMessage(value.prefix),
         path: ["prefix"],
       });
-    }
-  });
+    });
+}
+
+export const updateProviderNodeSchema = createUpdateProviderNodeSchema();
 
 export const providerNodeValidateSchema = z.object({
   baseUrl: z.string().trim().min(1, "Base URL and API key required"),

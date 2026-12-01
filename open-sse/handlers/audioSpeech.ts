@@ -27,6 +27,7 @@ import { GttsUpstreamError, normalizeGttsLang, synthesizeGtts } from "../executo
 import { errorResponse } from "../utils/error.ts";
 import { resolveElevenLabsVoiceId } from "./elevenLabsVoiceMap.ts";
 import { audioStreamResponse, upstreamErrorResponse } from "../utils/audioResponse.ts";
+import { handleRenderhourSpeech } from "./renderhourSpeech.ts";
 import {
   getKieCallbackUrl,
   getKieErrorMessage,
@@ -843,6 +844,8 @@ export async function handleAudioSpeech({
   credentials,
   resolvedProvider = null,
   resolvedModel = null,
+  signal = null,
+  connectionId = null,
 }) {
   if (!body.model) {
     return errorResponse(400, "model is required");
@@ -893,6 +896,9 @@ export async function handleAudioSpeech({
         model: modelId,
         text: body.input,
         voice: body.voice,
+        connectionId:
+          connectionId ||
+          (typeof credentials?.connectionId === "string" ? credentials.connectionId : null),
       });
     }
 
@@ -962,6 +968,10 @@ export async function handleAudioSpeech({
 
     if (providerConfig.format === "tortoise") {
       return handleTortoiseSpeech(providerConfig, body);
+    }
+
+    if (providerConfig.format === "renderhour-tts") {
+      return handleRenderhourSpeech({ providerConfig, body, modelId, credentials, signal });
     }
 
     // Default: OpenAI-compatible JSON → audio stream proxy (also used by Qwen3)

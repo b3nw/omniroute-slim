@@ -23,8 +23,11 @@ export interface ClassifyFailureArgs {
   provider?: string;
 }
 
+// `mistral-vibe` (#57) talks to the same api.mistral.ai upstream with the same 401 shape.
+const MISTRAL_AMBIGUOUS_401_PROVIDERS = new Set(["mistral", "mistral-vibe"]);
+
 function isMistralAmbiguous401(provider: string | undefined, normalized: string): boolean {
-  if (provider !== "mistral") return false;
+  if (!provider || !MISTRAL_AMBIGUOUS_401_PROVIDERS.has(provider)) return false;
   const hasAuthSignal =
     normalized.includes("invalid api key") ||
     normalized.includes("token invalid") ||

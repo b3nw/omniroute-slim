@@ -11,6 +11,7 @@ import {
   WEB_COOKIE_PROVIDERS,
 } from "@/shared/constants/providers";
 import { MODAL_DEFAULT_VALIDATION_MODEL_ID } from "@/shared/constants/modal";
+import { AUTHZ_HEADER_PEER_LOCALITY } from "@/server/authz/headers";
 import { validateImageProviderApiKey } from "@/lib/providers/imageValidation";
 import { usesCcWireImage } from "@omniroute/open-sse/services/ccWireImageBuiltins.ts";
 import {
@@ -79,6 +80,7 @@ import {
   validateNousResearchProvider,
   validatePoeProvider,
 } from "./validation/audioMiscProviders";
+import { validateTypesafeProvider } from "./validation/typesafe";
 import { validateChatGptWebCodexProvider } from "./validation/chatgptWebCodex";
 import { validateZaiWebProvider } from "./validation/zaiWeb";
 import { validateSearchProvider, SEARCH_VALIDATOR_CONFIGS } from "./validation/searchProviders";
@@ -175,7 +177,25 @@ export async function validateFreebuffProvider({ apiKey }: { apiKey: string }) {
   }
 }
 
-export async function validateProviderApiKey({ provider, apiKey, providerSpecificData = {} }: any) {
+/**
+ * Local-spawn policy for remote-reachable validation routes (Hard Rules #15/#17): only a
+ * caller the authz pipeline stamped as loopback/LAN from the real TCP peer (never the
+ * spoofable Host header) may make the host start a provider CLI. No verdict → fail closed.
+ */
+export function allowLocalSpawnForRequest(request: Request): boolean {
+  const locality = request.headers.get(AUTHZ_HEADER_PEER_LOCALITY);
+  return locality === "loopback" || locality === "lan";
+}
+
+export async function validateProviderApiKey({
+  provider,
+  apiKey,
+  providerSpecificData = {},
+  // Forwarded to specialty validators that can start a local process (the Auggie CLI
+  // probe, the Qoder PAT `qodercli` probe). Remote-reachable routes pass `false` for
+  // non-loopback callers; direct/internal callers keep the permissive default.
+  allowLocalSpawn = true,
+}: any) {
   provider = typeof provider === "string" ? resolveProviderId(provider) : provider;
   const requiresApiKey = !providerAllowsOptionalApiKey(provider);
   const isLocal = isLocalProvider(provider);
@@ -247,6 +267,8 @@ export async function validateProviderApiKey({ provider, apiKey, providerSpecifi
     soniox: validateSonioxProvider,
     "fal-ai": ({ apiKey, providerSpecificData }: any) =>
       validateImageProviderApiKey({ provider: "fal-ai", apiKey, providerSpecificData }),
+    renderhour: ({ apiKey, providerSpecificData }: any) =>
+      validateImageProviderApiKey({ provider: "renderhour", apiKey, providerSpecificData }),
     "stability-ai": ({ apiKey, providerSpecificData }: any) =>
       validateImageProviderApiKey({ provider: "stability-ai", apiKey, providerSpecificData }),
     "black-forest-labs": ({ apiKey, providerSpecificData }: any) =>
@@ -302,6 +324,7 @@ export async function validateProviderApiKey({ provider, apiKey, providerSpecifi
     nlpcloud: validateNlpCloudProvider,
     oneminai: validateOneMinAiProvider,
     runwayml: validateRunwayProvider,
+    typesafe: ({ apiKey }: { apiKey?: string | null }) => validateTypesafeProvider({ apiKey }),
     snowflake: validateSnowflakeProvider,
     gigachat: validateGigachatProvider,
     "deepseek-web": validateDeepSeekWebProvider,
@@ -368,7 +391,11 @@ export async function validateProviderApiKey({ provider, apiKey, providerSpecifi
 
   if (SPECIALTY_VALIDATORS[provider]) {
     try {
-      return await SPECIALTY_VALIDATORS[provider]({ apiKey, providerSpecificData });
+      return await SPECIALTY_VALIDATORS[provider]({
+        apiKey,
+        providerSpecificData,
+        allowLocalSpawn,
+      });
     } catch (error: any) {
       return toValidationErrorResult(error);
     }
@@ -422,6 +449,7 @@ export async function validateProviderApiKey({ provider, apiKey, providerSpecifi
   try {
     if (OPENAI_LIKE_FORMATS.has(entry.format)) {
       return await validateOpenAILikeProvider({
+        provider,
         apiKey,
         baseUrl,
         headers: entry.headers || {},

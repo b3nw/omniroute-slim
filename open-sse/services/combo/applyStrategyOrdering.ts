@@ -1,5 +1,6 @@
 import { fisherYatesShuffle, getNextFromDeck } from "../../../src/shared/utils/shuffleDeck";
 import { generateRoutingHints } from "../manifestAdapter";
+import { resolvePromptCacheAffinityMaxPerTarget } from "../comboConfig.ts";
 import { resolveMaxConcurrentByConnection } from "./concurrencyCaps.ts";
 import { sortTargetsByContextSize } from "./comboStructure.ts";
 import { selectQuotaShareTarget } from "./quotaShareStrategy.ts";
@@ -43,6 +44,7 @@ export interface ApplyStrategyOrderingDeps {
   log: ComboLogger;
   apiKeyAllowedConnections: string[] | null;
   sessionKey?: string | null;
+  settings?: Record<string, unknown> | null;
 }
 
 type StrategyOrderer = (
@@ -198,13 +200,21 @@ async function orderByCost(
 
 async function orderByCacheAffinity(
   orderedTargets: ResolvedComboTarget[],
-  { body, log, sessionKey }: ApplyStrategyOrderingDeps
+  { body, config, log, sessionKey, settings }: ApplyStrategyOrderingDeps
 ): Promise<ApplyStrategyOrderingResult> {
   let nextTargets = orderedTargets;
   if (resolvePromptCacheAffinityKey(body)) {
     nextTargets = await expandPromptCacheAffinityTargets(nextTargets);
   }
-  const affinity = applyPromptCacheAffinity(nextTargets, body, true, "global", sessionKey);
+  const maxPerTarget = resolvePromptCacheAffinityMaxPerTarget(config, settings);
+  const affinity = applyPromptCacheAffinity(
+    nextTargets,
+    body,
+    true,
+    "global",
+    sessionKey,
+    maxPerTarget
+  );
   nextTargets = affinity.targets;
   log.info("COMBO", `Cache-optimized ordering: ${describeFirstTarget(nextTargets)} first`);
   return orderedOnly(nextTargets);

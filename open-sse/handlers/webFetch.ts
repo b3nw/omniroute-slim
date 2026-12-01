@@ -4,6 +4,7 @@
  * Handles POST /v1/web/fetch requests.
  * Dispatches to a web-fetch provider executor (Firecrawl, Jina Reader, Tavily, or TinyFish).
  * Also AnySearch extract for free public fetch.
+ * Also Keenable fetch (markdown only, keyless by default, optional key).
  *
  * Request format:
  * {
@@ -24,6 +25,7 @@ import { tavilyFetch } from "../executors/tavily-fetch.ts";
 import { tinyfishFetch } from "../executors/tinyfish-fetch.ts";
 import { nimbleFetch } from "../executors/nimble-fetch.ts";
 import { anysearchFetch } from "../executors/anysearch-fetch.ts";
+import { keenableFetch } from "../executors/keenable-fetch.ts";
 
 export type WebFetchFormat = "markdown" | "html" | "links" | "screenshot";
 
@@ -36,7 +38,8 @@ export interface WebFetchRequest {
     | "tinyfish"
     | "context7"
     | "nimble-search"
-    | "anysearch-search";
+    | "anysearch-search"
+    | "keenable-search";
   format?: WebFetchFormat;
   depth?: 0 | 1 | 2;
   wait_for_selector?: string;
@@ -73,6 +76,7 @@ export const WEB_FETCH_PROVIDERS = Object.freeze([
   "anysearch-search",
   "context7",
   "nimble-search",
+  "keenable-search",
 ] as const);
 // Derived from the array — adding a provider to WEB_FETCH_PROVIDERS
 // automatically widens the union; they cannot drift apart.
@@ -96,7 +100,39 @@ export const EXPLICIT_ONLY_WEB_FETCH_PROVIDERS: ReadonlySet<WebFetchProviderId> 
  * Compile-time protection only (see the note above on ReadonlySet).
  */
 export const ANONYMOUS_CAPABLE_WEB_FETCH_PROVIDERS: ReadonlySet<WebFetchProviderId> =
-  new Set<WebFetchProviderId>(["context7"]);
+  new Set<WebFetchProviderId>(["context7", "keenable-search"]);
+
+const ALL_WEB_FETCH_FORMATS: readonly WebFetchFormat[] = Object.freeze([
+  "markdown",
+  "html",
+  "links",
+  "screenshot",
+]);
+const MARKDOWN_ONLY_WEB_FETCH_FORMATS: readonly WebFetchFormat[] = Object.freeze(["markdown"]);
+
+/**
+ * Formats each web-fetch provider accepts without rejecting with a format-mismatch 400.
+ * Auto-select and quota fallback skip providers that cannot serve the requested format.
+ */
+export const WEB_FETCH_SUPPORTED_FORMATS: Readonly<
+  Record<WebFetchProviderId, readonly WebFetchFormat[]>
+> = Object.freeze({
+  firecrawl: ALL_WEB_FETCH_FORMATS,
+  "jina-reader": ALL_WEB_FETCH_FORMATS,
+  "tavily-search": ALL_WEB_FETCH_FORMATS,
+  tinyfish: ALL_WEB_FETCH_FORMATS,
+  "anysearch-search": ALL_WEB_FETCH_FORMATS,
+  context7: MARKDOWN_ONLY_WEB_FETCH_FORMATS,
+  "nimble-search": ALL_WEB_FETCH_FORMATS,
+  "keenable-search": MARKDOWN_ONLY_WEB_FETCH_FORMATS,
+});
+
+export function supportsWebFetchFormat(
+  providerId: WebFetchProviderId,
+  format: WebFetchFormat = "markdown"
+): boolean {
+  return WEB_FETCH_SUPPORTED_FORMATS[providerId].includes(format);
+}
 
 /**
  * Execute a web fetch request against the specified (or auto-selected) provider.
@@ -160,6 +196,15 @@ export async function handleWebFetch(
 
       case "nimble-search":
         return await nimbleFetch({
+          url: req.url,
+          format,
+          includeMetadata,
+          credentials,
+        });
+
+      case "keenable-search":
+        // Keenable fetch is markdown-only; keenableFetch rejects other formats with 400.
+        return await keenableFetch({
           url: req.url,
           format,
           includeMetadata,

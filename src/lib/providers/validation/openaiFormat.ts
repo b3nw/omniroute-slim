@@ -56,6 +56,45 @@ export async function validateBedrockProvider({ apiKey, providerSpecificData = {
   }
 }
 
+function extractUpstream401Message(rawBody: string): string {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return "Unauthorized";
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      const nestedError =
+        record.error && typeof record.error === "object" && !Array.isArray(record.error)
+          ? (record.error as Record<string, unknown>)
+          : null;
+      const candidates = [
+        record.detail,
+        record.message,
+        typeof record.error === "string" ? record.error : null,
+        nestedError?.message,
+        nestedError?.detail,
+      ];
+      for (const candidate of candidates) {
+        if (typeof candidate === "string" && candidate.trim()) {
+          return candidate.trim().slice(0, 300);
+        }
+      }
+    }
+  } catch {
+    // Non-JSON upstream error body — preserve trimmed plain text as-is.
+  }
+  return trimmed.slice(0, 300);
+}
+
+async function buildMistralVibe401ValidationResult(response: Response) {
+  const rawBody = await response.text().catch(() => "");
+  return {
+    valid: false,
+    statusCode: 401,
+    error: extractUpstream401Message(rawBody),
+  };
+}
+
 export async function validateOpenAILikeProvider({
   provider = "openai",
   apiKey,
@@ -101,6 +140,9 @@ export async function validateOpenAILikeProvider({
     }
 
     if (response.status === 401) {
+      if (provider === "mistral-vibe") {
+        return await buildMistralVibe401ValidationResult(response);
+      }
       return { valid: false, error: "Invalid API key" };
     }
 
@@ -157,6 +199,10 @@ export async function validateOpenAILikeProvider({
       if (cozeError) {
         return { valid: false, error: cozeError };
       }
+    }
+
+    if (chatRes.status === 401 && provider === "mistral-vibe") {
+      return await buildMistralVibe401ValidationResult(chatRes);
     }
 
     if (chatRes.status === 401 || chatRes.status === 403) {

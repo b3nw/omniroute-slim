@@ -52,7 +52,7 @@ import {
   isAlibabaFreeTierTextComboName,
   isAlibabaFreeTierVisionComboName,
 } from "../dashscopeTextModels.ts";
-import type { ComboLike } from "./types.ts";
+import type { ComboCollectionLike, ComboLike } from "./types.ts";
 
 /** Sentinel pattern used for "all models of a provider". */
 const PROVIDER_WILDCARD_SENTINEL = "*";
@@ -135,19 +135,71 @@ function parseWildcardEntry(entry: unknown): ProviderWildcardSpec | null {
   return null;
 }
 
+type WildcardSurface = "chat" | "embeddings" | "images" | "image-edits" | "all";
+
+const SPECIALTY_SURFACES =
+  "audio|speech|transcriptions|translations|rerank|videos|music|ocr|moderations|classify|segment|realtime";
+const SPECIALTY_ENDPOINT = new RegExp(
+  `^(?:${SPECIALTY_SURFACES})$|/(?:${SPECIALTY_SURFACES})(?:/|$)`
+);
+
+/**
+ * Map the request endpoint to the catalog surface a wildcard expands into.
+ * Embeddings (incl. Gemini `:embedContent`), image generation and image
+ * edits/variations get their own models; a
+ * specialty endpoint (audio, rerank, video, ...) keeps every live model since the
+ * catalog has no finer tag for it. Everything else — every chat dialect, no
+ * endpoint, or an unknown path — is chat.
+ */
+function resolveWildcardSurface(endpointPath?: string | null): WildcardSurface {
+  const normalized = (endpointPath || "").trim().toLowerCase().split("?")[0];
+  if (
+    normalized === "embeddings" ||
+    /\/embeddings(?:\/|$)/.test(normalized) ||
+    /:(?:batch)?embedcontents?(?:\/|$)/.test(normalized)
+  ) {
+    return "embeddings";
+  }
+  if (/^(?:.*\/)?images\/(?:edits|variations)(?:\/|$)/.test(normalized)) return "image-edits";
+  if (normalized === "images" || /\/images(?:\/|$)/.test(normalized)) return "images";
+  if (SPECIALTY_ENDPOINT.test(normalized)) return "all";
+  return "chat";
+}
+
+/**
+ * The connections a wildcard step is pinned to: `connectionId` intersected with
+ * `allowedConnectionIds` (a contradictory pair pins nothing), or `undefined` when
+ * the step is unpinned.
+ */
+function resolveScopedConnectionIds(spec: ProviderWildcardSpec): string[] | undefined {
+  if (spec.connectionId && spec.allowedConnectionIds) {
+    return spec.allowedConnectionIds.includes(spec.connectionId) ? [spec.connectionId] : [];
+  }
+  if (spec.connectionId) return [spec.connectionId];
+  return spec.allowedConnectionIds ?? undefined;
+}
+
 /**
  * Collect candidate model IDs using the active synced catalog as the
  * authoritative source when it is non-empty. Static registry models remain a
  * fail-open fallback when no active usable catalog exists.
  */
-async function collectProviderModelIds(providerId: string): Promise<string[]> {
-  const liveCatalog = await getActiveSyncedCatalog(providerId);
-
-  if (liveCatalog.authoritative) {
-    return liveCatalog.models.map((model) => model.id);
-  }
-
-  return getProviderModels(providerId).map((model) => model.id);
+async function collectProviderModelIds(
+  providerId: string,
+  endpointPath?: string | null,
+  connectionIds?: string[]
+): Promise<string[]> {
+  if (connectionIds && connectionIds.length === 0) return [];
+  // Self-hosted catalogs keep embeddings/images models (#11088); a combo step
+  // expands into the pinned hosts' models that serve the request's surface.
+  const surface = resolveWildcardSurface(endpointPath);
+  const liveCatalog = await getActiveSyncedCatalog(providerId, {
+    ...(surface !== "all" ? { surface } : {}),
+    ...(connectionIds ? { connectionIds } : {}),
+  });
+  return liveCatalog.authoritative
+    ? liveCatalog.models.map((model) => model.id)
+    : getProviderModels(providerId).map((model) => model.id);
 }
 
 async function filterAlibabaFreeDrainedModelIds(
@@ -214,9 +266,11 @@ async function filterAlibabaFreeDrainedModelIds(
  */
 async function expandWildcardSpec(
   spec: ProviderWildcardSpec,
-  comboName: string
+  comboName: string,
+  endpointPath?: string | null
 ): Promise<unknown[] | null> {
-  let modelIds = await collectProviderModelIds(spec.providerId);
+  const scopedConnectionIds = resolveScopedConnectionIds(spec);
+  let modelIds = await collectProviderModelIds(spec.providerId, endpointPath, scopedConnectionIds);
   if (modelIds.length === 0) return null;
 
   modelIds = await filterAlibabaFreeDrainedModelIds(
@@ -226,11 +280,10 @@ async function expandWildcardSpec(
     comboName
   );
 
-  const pattern = spec.modelPattern;
   const matchingIds =
-    pattern === PROVIDER_WILDCARD_SENTINEL
+    spec.modelPattern === PROVIDER_WILDCARD_SENTINEL
       ? modelIds
-      : modelIds.filter((id) => wildcardMatch(id, pattern));
+      : modelIds.filter((id) => wildcardMatch(id, spec.modelPattern));
 
   if (matchingIds.length === 0) return null;
 
@@ -242,7 +295,7 @@ async function expandWildcardSpec(
       providerId: spec.providerId,
       weight: spec.weight,
       // Tag so downstream can identify the origin of this expanded step.
-      _expandedFromWildcard: `${spec.providerId}/${pattern}`,
+      _expandedFromWildcard: `${spec.providerId}/${spec.modelPattern}`,
       _parentCombo: comboName,
     };
     if (spec.label !== null) step.label = spec.label;
@@ -258,11 +311,15 @@ async function expandWildcardSpec(
  *
  * Non-wildcard entries are passed through unchanged.
  *
- * @param combo  The combo whose `models` may contain wildcard entries.
- * @returns      A shallow copy of `combo` with wildcards expanded, or the
- *               original if no wildcards were found.
+ * @param combo         The combo whose `models` may contain wildcard entries.
+ * @param endpointPath  The request endpoint; selects the catalog surface.
+ * @returns             A shallow copy of `combo` with wildcards expanded, or the
+ *                      original if no wildcards were found.
  */
-export async function expandProviderWildcardsInCombo(combo: ComboLike): Promise<ComboLike> {
+export async function expandProviderWildcardsInCombo(
+  combo: ComboLike,
+  endpointPath?: string | null
+): Promise<ComboLike> {
   const models = combo.models;
   if (!Array.isArray(models) || models.length === 0) return combo;
 
@@ -289,7 +346,7 @@ export async function expandProviderWildcardsInCombo(combo: ComboLike): Promise<
       continue;
     }
 
-    const resolved = await expandWildcardSpec(spec, combo.name);
+    const resolved = await expandWildcardSpec(spec, combo.name, endpointPath);
     if (resolved && resolved.length > 0) {
       expanded.push(...resolved);
     } else {
@@ -308,7 +365,34 @@ export async function expandProviderWildcardsInCombo(combo: ComboLike): Promise<
  * wildcard entries in referenced sub-combos are also materialized.
  */
 export async function expandProviderWildcardsInCollection(
-  combos: ComboLike[]
+  combos: ComboLike[],
+  endpointPath?: string | null
 ): Promise<ComboLike[]> {
-  return Promise.all(combos.map((c) => expandProviderWildcardsInCombo(c)));
+  return Promise.all(combos.map((c) => expandProviderWildcardsInCombo(c, endpointPath)));
+}
+
+/**
+ * #2562: Expand provider-wildcard steps (e.g. `fta/*`, `openai/gpt-4*`) in a combo
+ * and in the combos collection its nested references resolve against. Must run
+ * before any step-group / target resolution so that wildcard-originated steps are
+ * treated identically to hand-authored entries by all downstream logic.
+ */
+export async function expandComboWildcards(
+  combo: ComboLike,
+  allCombos: ComboCollectionLike,
+  endpointPath?: string | null
+): Promise<{ expandedCombo: ComboLike; expandedAllCombos: ComboCollectionLike }> {
+  const expandedCombo = await expandProviderWildcardsInCombo(combo, endpointPath);
+  const expandedAllCombos = allCombos
+    ? Array.isArray(allCombos)
+      ? await expandProviderWildcardsInCollection(allCombos as ComboLike[], endpointPath)
+      : {
+          ...allCombos,
+          combos: await expandProviderWildcardsInCollection(
+            ((allCombos as { combos?: ComboLike[] }).combos || []) as ComboLike[],
+            endpointPath
+          ),
+        }
+    : allCombos;
+  return { expandedCombo, expandedAllCombos };
 }

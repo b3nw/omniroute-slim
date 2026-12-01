@@ -5,16 +5,19 @@ import { providerText } from "../providerPageHelpers";
 
 type UseExternalLinkFlowParams = {
   providerId: string;
+  providerName?: string;
   notify: { success: (msg: string) => void; error: (msg: string) => void };
   fetchConnections: () => Promise<void> | void;
 };
 
 export function useExternalLinkFlow({
   providerId,
+  providerName,
   notify,
   fetchConnections,
 }: UseExternalLinkFlowParams) {
   const t = useTranslations("providers") as any;
+  const resolvedProviderName = providerName?.trim() || providerId;
   const [externalLinkModalOpen, setExternalLinkModalOpen] = useState(false);
   const [externalLinkUrl, setExternalLinkUrl] = useState("");
   const [externalLinkToken, setExternalLinkToken] = useState<string | null>(null);
@@ -22,38 +25,47 @@ export function useExternalLinkFlow({
   const [externalLinkError, setExternalLinkError] = useState<string | null>(null);
   const { copied: externalLinkCopied, copy: externalLinkCopy } = useCopyToClipboard();
 
-  // External Codex link: generate a single-use public link so a third party can
-  // complete the Codex device flow in their own browser.
-  const openExternalLinkFlow = useCallback(async () => {
-    setExternalLinkModalOpen(true);
-    setExternalLinkUrl("");
-    setExternalLinkToken(null);
-    setExternalLinkError(null);
-    setExternalLinkLoading(true);
-    try {
-      const res = await fetch(`/api/oauth/${providerId}/public-link`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.url) {
-        setExternalLinkUrl(data.url);
-        setExternalLinkToken(data.token || null);
-      } else {
+  // Remote auth link: generate a single-use public link so a third party can
+  // complete provider authentication in their own browser.
+  const openExternalLinkFlow = useCallback(
+    async (connectionId?: string) => {
+      const normalizedConnectionId =
+        typeof connectionId === "string" && connectionId.trim() ? connectionId.trim() : undefined;
+
+      setExternalLinkModalOpen(true);
+      setExternalLinkUrl("");
+      setExternalLinkToken(null);
+      setExternalLinkError(null);
+      setExternalLinkLoading(true);
+      try {
+        const res = await fetch(`/api/oauth/${providerId}/public-link`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            normalizedConnectionId ? { connectionId: normalizedConnectionId } : {}
+          ),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.url) {
+          setExternalLinkUrl(data.url);
+          setExternalLinkToken(data.token || null);
+        } else {
+          setExternalLinkError(
+            typeof data?.error === "string"
+              ? data.error
+              : providerText(t, "remoteAuthLinkCreateFailed", "Failed to generate the link.")
+          );
+        }
+      } catch {
         setExternalLinkError(
-          data?.error ||
-            providerText(t, "codexExternalLinkCreateFailed", "Failed to generate the link.")
+          providerText(t, "remoteAuthLinkNetworkError", "Could not contact the server.")
         );
+      } finally {
+        setExternalLinkLoading(false);
       }
-    } catch {
-      setExternalLinkError(
-        providerText(t, "codexExternalLinkNetworkError", "Could not contact the server.")
-      );
-    } finally {
-      setExternalLinkLoading(false);
-    }
-  }, [providerId, t]);
+    },
+    [providerId, t]
+  );
 
   // While the share popup is open, poll the ticket status so the dashboard can
   // notify + refresh the connections the moment the external visitor finishes.
@@ -74,8 +86,9 @@ export function useExternalLinkFlow({
           notify.success(
             providerText(
               t,
-              "codexExternalLinkConnected",
-              "Codex account connected through the external link."
+              "remoteAuthLinkConnected",
+              "{providerName} account connected through the auth link.",
+              { providerName: resolvedProviderName }
             )
           );
           fetchConnections();
@@ -85,7 +98,7 @@ export function useExternalLinkFlow({
           active = false;
           clearInterval(interval);
           setExternalLinkError(
-            providerText(t, "codexExternalLinkExpired", "The link expired before completion.")
+            providerText(t, "remoteAuthLinkExpired", "The link expired before completion.")
           );
         }
       } catch {
@@ -96,7 +109,15 @@ export function useExternalLinkFlow({
       active = false;
       clearInterval(interval);
     };
-  }, [externalLinkModalOpen, externalLinkToken, providerId, notify, fetchConnections, t]);
+  }, [
+    externalLinkModalOpen,
+    externalLinkToken,
+    providerId,
+    resolvedProviderName,
+    notify,
+    fetchConnections,
+    t,
+  ]);
 
   return {
     externalLinkModalOpen,

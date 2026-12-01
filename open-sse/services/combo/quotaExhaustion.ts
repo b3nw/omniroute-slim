@@ -1,4 +1,5 @@
 import { checkFallbackError, type ProviderProfile } from "../accountFallback.ts";
+import { getRegistryEntry } from "../../config/providerRegistry.ts";
 import { classifyGeminiQuotaMetricFromText } from "../geminiRateLimitTracker.ts";
 
 const TERMINAL_QUOTA_CODES = new Set([
@@ -17,11 +18,14 @@ const trustedClassifications = new WeakMap<Response, boolean>();
 type ParsedError = {
   text: string;
   structuredError: { code?: string; type?: string } | null;
+  /** The upstream JSON `error` object verbatim (code/status/details intact), or null. */
+  rawError: Record<string, unknown> | null;
 };
 
 async function parseError(response: Response): Promise<ParsedError> {
   let text = response.statusText;
   let structuredError: ParsedError["structuredError"] = null;
+  let rawError: ParsedError["rawError"] = null;
   try {
     const body = (await response.clone().json()) as {
       error?: string | { message?: unknown; code?: unknown; type?: unknown };
@@ -29,6 +33,7 @@ async function parseError(response: Response): Promise<ParsedError> {
     };
     if (typeof body.error === "string") text = body.error;
     else if (body.error && typeof body.error === "object") {
+      rawError = body.error as Record<string, unknown>;
       if (typeof body.error.message === "string") text = body.error.message;
       structuredError = {
         ...(body.error.code == null ? {} : { code: String(body.error.code) }),
@@ -42,7 +47,7 @@ async function parseError(response: Response): Promise<ParsedError> {
       // The status and trusted in-process classification remain available.
     }
   }
-  return { text, structuredError };
+  return { text, structuredError, rawError };
 }
 
 export function recordQuotaExhaustionClassification(response: Response, exhausted: boolean): void {
@@ -74,7 +79,13 @@ export async function isQuotaExhaustionResponse(
   // key, no matching quota signal) still falls through to `false`.
   if (response.status !== 402 && response.status !== 429 && response.status !== 403) return false;
 
-  const { text, structuredError } = await parseError(response);
+  const { text, structuredError, rawError } = await parseError(response);
+  // A registry-declared predicate is authoritative for its provider. It receives the
+  // full upstream error object so it can inspect fields beyond the message text.
+  const entry = provider ? getRegistryEntry(provider) : null;
+  if (entry?.isQuotaExhaustion) {
+    return Boolean(await entry.isQuotaExhaustion(response, text, rawError ?? undefined));
+  }
   if (provider === "gemini" && response.status === 429) {
     const metric = classifyGeminiQuotaMetricFromText(text);
     if (metric === "rpm" || metric === "tpm") return false;

@@ -1,16 +1,11 @@
-import {
-  deleteModelAlias,
-  getModelAliases,
-  getModelIsHidden,
-  setModelAlias,
-} from "@/lib/db/models";
+import { deleteModelAlias, getModelAliases, syncManagedModelAliasesSync } from "@/lib/db/models";
 import { getProviderNodeById } from "@/lib/db/providers";
 import {
   getProviderAlias,
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
 } from "@/shared/constants/providers";
-import { resolveManagedModelAlias } from "@/shared/utils/providerModelAliases";
+import { getProviderStorageKeysRequestedFirst } from "@/shared/utils/providerStorageKeys";
 
 function isCompatibleProvider(providerId: string): boolean {
   return isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
@@ -20,12 +15,20 @@ export function usesManagedAvailableModels(providerId: string): boolean {
   return providerId === "openrouter" || isCompatibleProvider(providerId);
 }
 
-function getProviderStoragePrefix(providerId: string): string {
+export function getProviderStoragePrefix(providerId: string): string {
   if (isCompatibleProvider(providerId)) return providerId;
   return getProviderAlias(providerId) || providerId;
 }
 
-async function getProviderDisplayPrefix(providerId: string): Promise<string> {
+export function getManagedAvailableModelStoragePrefixes(keys: readonly string[]): string[] {
+  const prefixes = new Set<string>();
+  for (const key of keys) {
+    if (usesManagedAvailableModels(key)) prefixes.add(getProviderStoragePrefix(key));
+  }
+  return [...prefixes];
+}
+
+export async function getProviderDisplayPrefix(providerId: string): Promise<string> {
   if (!isCompatibleProvider(providerId)) {
     return getProviderAlias(providerId) || providerId;
   }
@@ -90,76 +93,28 @@ export async function deleteManagedAvailableModelAliasesForProvider(
 export async function syncManagedAvailableModelAliases(
   providerId: string,
   modelIds: string[],
-  { pruneMissing = true }: { pruneMissing?: boolean } = {}
+  {
+    pruneMissing = true,
+    requireLiveInventory = false,
+  }: { pruneMissing?: boolean; requireLiveInventory?: boolean } = {}
 ) {
+  const storagePrefix = getProviderStoragePrefix(providerId);
   if (!usesManagedAvailableModels(providerId)) {
     return {
       assignedAliases: [],
       removedAliases: [],
-      storagePrefix: getProviderStoragePrefix(providerId),
+      storagePrefix,
     };
   }
 
-  const storagePrefix = getProviderStoragePrefix(providerId);
   const displayPrefix = await getProviderDisplayPrefix(providerId);
-  const existingAliasesRaw = await getModelAliases();
-  const workingAliases = Object.fromEntries(
-    Object.entries(existingAliasesRaw).filter((entry): entry is [string, string] => {
-      const [, value] = entry;
-      return typeof value === "string";
-    })
-  );
-
-  const targetModelIds = normalizeModelIds(modelIds);
-  const targetFullModels = new Set(targetModelIds.map((modelId) => `${storagePrefix}/${modelId}`));
-  const removedAliases: string[] = [];
-
-  if (pruneMissing) {
-    for (const [alias, value] of Object.entries(workingAliases)) {
-      if (!value.startsWith(`${storagePrefix}/`)) continue;
-      if (targetFullModels.has(value)) continue;
-
-      await deleteModelAlias(alias);
-      delete workingAliases[alias];
-      removedAliases.push(alias);
-    }
-  }
-
-  const assignedAliases: string[] = [];
-
-  for (const modelId of targetModelIds) {
-    if (getModelIsHidden(providerId, modelId)) {
-      const fullModel = `${storagePrefix}/${modelId}`;
-      for (const [alias, value] of Object.entries(workingAliases)) {
-        if (value !== fullModel) continue;
-        await deleteModelAlias(alias);
-        delete workingAliases[alias];
-        removedAliases.push(alias);
-      }
-      continue;
-    }
-
-    const fullModel = `${storagePrefix}/${modelId}`;
-    const alias = resolveManagedModelAlias({
-      modelId,
-      fullModel,
-      providerDisplayAlias: displayPrefix,
-      existingAliases: workingAliases,
-    });
-
-    if (!alias) continue;
-
-    if (workingAliases[alias] !== fullModel) {
-      await setModelAlias(alias, fullModel);
-      workingAliases[alias] = fullModel;
-    }
-
-    assignedAliases.push(alias);
-  }
-
-  return {
-    assignedAliases,
-    removedAliases,
+  const storageKeys = getProviderStorageKeysRequestedFirst(providerId);
+  return syncManagedModelAliasesSync({
     storagePrefix,
-  };
+    displayPrefix,
+    storageKeys,
+    targetModelIds: normalizeModelIds(modelIds),
+    pruneMissing,
+    ...(requireLiveInventory ? { requireLiveInventoryForKeys: storageKeys } : {}),
+  });
 }

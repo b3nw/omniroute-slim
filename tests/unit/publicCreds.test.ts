@@ -60,6 +60,12 @@ test("resolvePublicCred('openference_id') returns the public PKCE client id shap
   assert.equal(v.length, 9);
 });
 
+test("resolvePublicCred('renderhour_id') returns the RenderHour public PKCE client id shape", () => {
+  const v = resolvePublicCred("renderhour_id");
+  assert.match(v, /^rhc_[a-z]+$/);
+  assert.equal(v.length, 13);
+});
+
 test("encode/decode roundtrip is stable across arbitrary plaintexts", () => {
   for (const sample of [
     "hello world",

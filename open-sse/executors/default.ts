@@ -386,6 +386,7 @@ export class DefaultExecutor extends BaseExecutor {
         }
         const url = this.config.baseUrl;
         const entry = getRegistryEntry(this.provider);
+        if (entry?.urlBuilder && url) return entry.urlBuilder(url, model, stream);
         return entry?.urlSuffix ? `${url}${entry.urlSuffix}` : url;
       }
     }
@@ -621,8 +622,12 @@ export class DefaultExecutor extends BaseExecutor {
 
   /**
    * Downgrade `response_format: { type: "json_schema" }` to `json_object` for
-   * `openai-compatible-*` providers AND `kilocode`, injecting the JSON schema
-   * into the system prompt instead. DeepSeek / Ollama / local OpenAI-compatible
+   * `openai-compatible-*` providers, the native `deepseek` provider AND
+   * `kilocode`, injecting the JSON schema into the system prompt instead.
+   * Native DeepSeek documents only `json_object` and answers `json_schema` with
+   * HTTP 400 "This response_format type is unavailable now" (upstream report
+   * 9router#5139) — revisit this gate if DeepSeek ever ships native
+   * `json_schema`. DeepSeek / Ollama / local OpenAI-compatible
    * models often lack native Structured Output and return empty or malformed
    * content when a `json_schema` response_format is forwarded as-is (kilocode's
    * DeepSeek V4 Flash rejects it with HTTP 400 `Invalid input: response_format`,
@@ -633,8 +638,9 @@ export class DefaultExecutor extends BaseExecutor {
   applyJsonSchemaFallback<T>(body: T): T {
     const provider = this.provider ?? "";
     const isOpenAiCompatible = provider.startsWith("openai-compatible-");
+    const isDeepSeek = provider === "deepseek";
     const isKiloCode = provider === "kilocode";
-    if (!isOpenAiCompatible && !isKiloCode) return body;
+    if (!isOpenAiCompatible && !isDeepSeek && !isKiloCode) return body;
     if (!body || typeof body !== "object" || Array.isArray(body)) return body;
 
     const record = body as Record<string, unknown>;
@@ -646,9 +652,12 @@ export class DefaultExecutor extends BaseExecutor {
     // json_schema form needs downgrading there. kilocode rejects BOTH forms,
     // so it enters the strip path below regardless.
     if (isOpenAiCompatible && rf.type === "json_object") return body;
+    // Native DeepSeek accepts `text` and `json_object` — only json_schema is
+    // rewritten, and always (a schema-less json_schema 400s there too).
+    if (isDeepSeek && rf.type !== "json_schema") return body;
 
     const schema = rf.type === "json_schema" ? rf.json_schema?.schema : undefined;
-    if (rf.type === "json_schema" && !schema) return body;
+    if (rf.type === "json_schema" && !schema && !isDeepSeek) return body;
 
     const schemaJson = schema ? JSON.stringify(schema, null, 2) : null;
     const prompt =
@@ -836,6 +845,22 @@ export class DefaultExecutor extends BaseExecutor {
         const withoutStreamOptions = { ...withDefaults } as Record<string, unknown>;
         delete withoutStreamOptions.stream_options;
         withDefaults = withoutStreamOptions;
+      }
+
+      if (targetFormat === "gemini") {
+        // Google Generative Language / Vertex Gemini REST APIs select streaming via
+        // the URL (:streamGenerateContent* ?alt=sse) and reject `stream` /
+        // `stream_options` in the JSON body with 400 Unknown name "stream".
+        const geminiRecord = withDefaults as Record<string, unknown>;
+        if (
+          Object.prototype.hasOwnProperty.call(geminiRecord, "stream") ||
+          Object.prototype.hasOwnProperty.call(geminiRecord, "stream_options")
+        ) {
+          const withoutStream = { ...geminiRecord };
+          delete withoutStream.stream;
+          delete withoutStream.stream_options;
+          withDefaults = withoutStream;
+        }
       }
 
       // #1961: Map max_tokens -> max_completion_tokens for recent OpenAI models
@@ -1027,7 +1052,19 @@ export class DefaultExecutor extends BaseExecutor {
       input.credentials?.connectionId
     );
     try {
-      return await this.executeWithSessionPool(input);
+      // Registry hooks: a provider may opt out of intra-URL upstream retries and
+      // rewrite non-OK responses into a canonical shape before the caller's
+      // error handling sees them. skipUpstreamRetry is an additive opt-in:
+      // production callers always pass a boolean (usually `false`), so either
+      // the caller or the registry entry can request the skip.
+      const entry = getRegistryEntry(this.provider);
+      const shouldSkip = Boolean(input.skipUpstreamRetry || entry?.skipUpstreamRetry);
+      const effectiveInput = { ...input, skipUpstreamRetry: shouldSkip };
+      const result = await this.executeWithSessionPool(effectiveInput);
+      if (entry?.normalizeErrorResponse && result?.response && !result.response.ok) {
+        result.response = await entry.normalizeErrorResponse(result.response);
+      }
+      return result;
     } finally {
       releaseNvidiaSlot?.();
     }

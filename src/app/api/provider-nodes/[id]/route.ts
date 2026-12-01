@@ -9,7 +9,7 @@ import {
   updateProviderNode,
 } from "@/models";
 import { isClaudeCodeCompatibleProvider } from "@/shared/constants/providers";
-import { updateProviderNodeSchema } from "@/shared/validation/schemas";
+import { createUpdateProviderNodeSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { validateProviderNodeBaseUrl } from "../urlGuard";
 
@@ -52,17 +52,22 @@ export async function PUT(request: Request, { params }: { params: Promise<{ id: 
 
   try {
     const { id } = await params;
-    const validation = validateBody(updateProviderNodeSchema, rawBody);
-    if (isValidationFailure(validation)) {
-      return NextResponse.json({ error: validation.error }, { status: 400 });
-    }
-    const { name, prefix, apiType, baseUrl, chatPath, modelsPath, customHeaders, iconUrl } =
-      validation.data;
     const node: any = await getProviderNodeById(id);
 
     if (!node) {
       return NextResponse.json({ error: "Provider node not found" }, { status: 404 });
     }
+
+    // Validate against the STORED prefix so an existing node that owns a legacy
+    // compatible-node prefix (e.g. `inferx`) can still be edited. "" (never a
+    // body-supplied `currentPrefix`) when the stored node has no prefix.
+    const storedPrefix = typeof node.prefix === "string" ? node.prefix : "";
+    const validation = validateBody(createUpdateProviderNodeSchema(storedPrefix), rawBody);
+    if (isValidationFailure(validation)) {
+      return NextResponse.json({ error: validation.error }, { status: 400 });
+    }
+    const { name, prefix, apiType, baseUrl, chatPath, modelsPath, customHeaders, iconUrl } =
+      validation.data;
 
     // Only validate apiType for OpenAI Compatible nodes
     const validApiTypes = [

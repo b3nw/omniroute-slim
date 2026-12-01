@@ -9,14 +9,26 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RequestPipelinePayloads } from "@omniroute/open-sse/utils/requestLogger.ts";
 import { getDbInstance } from "../db/core";
+import { getPricingForModel } from "../db/settings/pricing";
+import {
+  readCacheWriteUsage,
+  reportedCacheWriteTotal,
+  storedCacheWriteUsage,
+} from "@omniroute/open-sse/utils/cacheWriteUsage.ts";
+import { estimateApiEquivalentCacheWrite } from "./cacheWriteEstimate";
 import { getRequestDetailLogByCallLogId } from "../db/detailedLogs";
 import { shouldPersistToDisk } from "./migrations";
 import { getCallLogApiKeyContext } from "./callLogApiKeyContext";
+import { getCallLogRequestTypeContext } from "./callLogRequestTypeContext";
+import {
+  buildExcludeCategoriesSqlCondition,
+  buildHideInternalSqlCondition,
+  parseComboFilter,
+} from "./callLogs/classification";
 import {
   getLoggedInputTokens,
   getLoggedOutputTokens,
   getPromptCacheReadTokensOrNull,
-  getPromptCacheCreationTokensOrNull,
   getReasoningTokensOrNull,
   getObservedReasoning,
 } from "./tokenAccounting";
@@ -85,6 +97,11 @@ type CallLogSummaryRow = {
   tokens_out: number | null;
   tokens_cache_read: number | null;
   tokens_cache_creation: number | null;
+  tokens_cache_creation_5m?: number | null;
+  tokens_cache_creation_1h?: number | null;
+  cache_creation_tier_status?: string | null;
+  cache_write_cost_usd?: number | null;
+  cache_write_priced_tokens?: number | null;
   tokens_reasoning: number | null;
   tokens_compressed: number | null;
   cache_source: string | null;
@@ -225,6 +242,7 @@ function buildArtifact(
     comboName: string | null;
     comboStepId: string | null;
     comboExecutionKey: string | null;
+    correlationId: string | null;
   },
   requestBody: unknown,
   responseBody: unknown,
@@ -261,6 +279,7 @@ function buildArtifact(
       comboName: logEntry.comboName,
       comboStepId: logEntry.comboStepId,
       comboExecutionKey: logEntry.comboExecutionKey,
+      correlationId: logEntry.correlationId,
     },
     requestBody: requestBody ?? null,
     responseBody: responseBody ?? null,
@@ -400,6 +419,17 @@ function mapSummaryRow(row: CallLogSummaryRow) {
       compressed: row.tokens_compressed != null ? toNumber(row.tokens_compressed) : null,
     },
     cacheSource: row.cache_source || "upstream",
+    cacheWriteUsage: storedCacheWriteUsage(
+      row.tokens_cache_creation,
+      row.tokens_cache_creation_5m,
+      row.tokens_cache_creation_1h,
+      row.cache_creation_tier_status
+    ),
+    cacheWriteEstimate: {
+      knownTierCostUsd: row.cache_write_cost_usd ?? null,
+      pricedTokens: row.cache_write_priced_tokens ?? 0,
+      source: "api-equivalent-estimate" as const,
+    },
     requestType: row.request_type,
     sourceFormat: row.source_format,
     targetFormat: row.target_format,
@@ -481,6 +511,29 @@ async function saveCallLogOperation(entry: any): Promise<void> {
     const tokensReasoning = getReasoningTokensOrNull(entry.tokens);
     const reasoningObservation = resolveReasoningObservation(tokensReasoning, entry.responseBody);
     const errorType = classifyCallLogError(entry.status, entry.error, entry.provider);
+    // Internal test tags (model-test/combo-test) win over handler types such as "embeddings".
+    const contextRequestType = getCallLogRequestTypeContext();
+    const resolvedRequestType = contextRequestType || entry.requestType || null;
+    const cacheWriteUsage = readCacheWriteUsage(entry.tokens);
+    let cacheWriteEstimate = estimateApiEquivalentCacheWrite(null, cacheWriteUsage, {
+      provider: rawProvider,
+      model: entry.model || "",
+    });
+    if (cacheWriteUsage.fiveMinute !== null || cacheWriteUsage.oneHour !== null) {
+      try {
+        cacheWriteEstimate = estimateApiEquivalentCacheWrite(
+          await getPricingForModel(rawProvider, entry.model || ""),
+          cacheWriteUsage,
+          {
+            provider: rawProvider,
+            model: entry.model || "",
+            inputTokens: getLoggedInputTokens(entry.tokens),
+          }
+        );
+      } catch {
+        // Diagnostic pricing is optional; a lookup failure must not discard usage.
+      }
+    }
     const logEntry = {
       id: typeof entry.id === "string" && entry.id.length > 0 ? entry.id : generateLogId(),
       timestamp: typeof entry.timestamp === "string" ? entry.timestamp : new Date().toISOString(),
@@ -498,13 +551,20 @@ async function saveCallLogOperation(entry: any): Promise<void> {
       tokensIn: toNumber(getLoggedInputTokens(entry.tokens)),
       tokensOut: toNumber(getLoggedOutputTokens(entry.tokens)),
       tokensCacheRead: getPromptCacheReadTokensOrNull(entry.tokens),
-      tokensCacheCreation: getPromptCacheCreationTokensOrNull(entry.tokens),
+      // Cost forecasts price this column: store only the reported aggregate. A tier-only
+      // total is re-derived from the bucket columns by storedCacheWriteUsage().
+      tokensCacheCreation: reportedCacheWriteTotal(entry.tokens),
+      tokensCacheCreation5m: cacheWriteUsage.fiveMinute,
+      tokensCacheCreation1h: cacheWriteUsage.oneHour,
+      cacheCreationTierStatus: cacheWriteUsage.status,
+      cacheWriteCostUsd: cacheWriteEstimate.knownTierCostUsd,
+      cacheWritePricedTokens: cacheWriteEstimate.pricedTokens,
       tokensReasoning,
       reasoningSource: reasoningObservation.source,
       reasoningChars: reasoningObservation.chars,
       tokensCompressed: entry.tokensCompressed != null ? toNumber(entry.tokensCompressed) : null,
       cacheSource: entry.cacheSource === "semantic" ? "semantic" : "upstream",
-      requestType: entry.requestType || null,
+      requestType: resolvedRequestType,
       sourceFormat: entry.sourceFormat || null,
       targetFormat: entry.targetFormat || null,
       apiKeyId,
@@ -564,6 +624,8 @@ async function saveCallLogOperation(entry: any): Promise<void> {
         id, timestamp, method, path, status, model, requested_model, provider,
         account, connection_id, duration, ttft_ms, tokens_in, tokens_out,
         tokens_cache_read, tokens_cache_creation, tokens_reasoning, tokens_compressed,
+        tokens_cache_creation_5m, tokens_cache_creation_1h, cache_creation_tier_status,
+        cache_write_cost_usd, cache_write_priced_tokens,
         reasoning_source, reasoning_chars,
         cache_source, request_type, source_format, target_format, api_key_id, api_key_name,
         combo_name, combo_step_id, combo_execution_key, error_summary, detail_state,
@@ -575,6 +637,8 @@ async function saveCallLogOperation(entry: any): Promise<void> {
         @id, @timestamp, @method, @path, @status, @model, @requestedModel, @provider,
         @account, @connectionId, @duration, @ttftMs, @tokensIn, @tokensOut,
         @tokensCacheRead, @tokensCacheCreation, @tokensReasoning, @tokensCompressed,
+        @tokensCacheCreation5m, @tokensCacheCreation1h, @cacheCreationTierStatus,
+        @cacheWriteCostUsd, @cacheWritePricedTokens,
         @reasoningSource, @reasoningChars,
         @cacheSource, @requestType, @sourceFormat, @targetFormat, @apiKeyId, @apiKeyName,
         @comboName, @comboStepId, @comboExecutionKey, @errorSummary, @detailState,
@@ -680,6 +744,16 @@ function pushLikeFilter(
   params[paramKey] = `%${value}%`;
 }
 
+/**
+ * /dashboard/logs persistent filters (`hideInternal`, `excludeCategories`). Both are
+ * static NULL-safe predicates from ./callLogs/classification — no user input in SQL.
+ */
+function pushVisibilityFilters(conditions: string[], filter: any) {
+  if (filter.hideInternal === true) conditions.push(buildHideInternalSqlCondition());
+  const excludeCategoriesSql = buildExcludeCategoriesSqlCondition(filter.excludeCategories);
+  if (excludeCategoriesSql) conditions.push(excludeCategoriesSql);
+}
+
 export async function getCallLogs(filter: any = {}) {
   const db = getDbInstance();
   let sql = `
@@ -725,9 +799,9 @@ export async function getCallLogs(filter: any = {}) {
   }
   pushLikeFilter(conditions, params, "correlation_id", "correlationId", filter.correlationId);
   pushLikeFilter(conditions, params, "session_tag", "sessionTag", filter.sessionTag);
-  if (filter.combo) {
-    conditions.push("cl.combo_name IS NOT NULL");
-  }
+  const comboFilter = parseComboFilter(filter.combo);
+  if (comboFilter === true) conditions.push("(cl.combo_name IS NOT NULL AND cl.combo_name <> '')");
+  else pushLikeFilter(conditions, params, "combo_name", "comboQ", comboFilter);
   if (filter.excludeTests) {
     // Home "Recent Requests" is an allowlist of real provider inference, not a
     // blacklist of known backend log types. Persisted provider requests enter via
@@ -736,6 +810,7 @@ export async function getCallLogs(filter: any = {}) {
     // Apply this before LIMIT so backend rows can never displace real traffic.
     conditions.push(`(cl.path LIKE '/v1/%' OR cl.path LIKE '/api/v1/%')`);
   }
+  pushVisibilityFilters(conditions, filter);
   if (filter.since) {
     conditions.push("cl.timestamp >= @since");
     params.since = filter.since instanceof Date ? filter.since.toISOString() : String(filter.since);

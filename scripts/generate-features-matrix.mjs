@@ -43,23 +43,43 @@ function loadLedger() {
   return ledger;
 }
 
-function verifyFeature(feature, run) {
-  const missing = feature.verify.filter((file) => !existsSync(path.join(REPO_ROOT, file)));
-  if (missing.length > 0) return { status: "missing-test", missing };
-  if (!run) return { status: "not-run" };
-  const result = spawnSync(process.execPath, ["--import", "tsx/esm", "--test", ...feature.verify], {
+function runVerifyCommand(command, args) {
+  const result = spawnSync(command, args, {
     cwd: REPO_ROOT,
     encoding: "utf8",
     timeout: 15 * 60_000,
     maxBuffer: 64 * 1024 * 1024,
   });
-  if (result.status === 0) return { status: "present" };
+  if (result.status === 0) return null;
   const tail = `${result.stdout ?? ""}${result.stderr ?? ""}`
     .trim()
     .split("\n")
     .slice(-15)
     .join("\n");
-  return { status: "absent", detail: result.error?.message ?? tail };
+  return result.error?.message ?? tail;
+}
+
+function verifyFeature(feature, run) {
+  const missing = feature.verify.filter((file) => !existsSync(path.join(REPO_ROOT, file)));
+  if (missing.length > 0) return { status: "missing-test", missing };
+  if (!run) return { status: "not-run" };
+  const nodeFiles = feature.verify.filter((file) => !file.endsWith(".tsx"));
+  const vitestFiles = feature.verify.filter((file) => file.endsWith(".tsx"));
+  if (nodeFiles.length > 0) {
+    const detail = runVerifyCommand(process.execPath, [
+      "--import",
+      "tsx/esm",
+      "--test",
+      ...nodeFiles,
+    ]);
+    if (detail !== null) return { status: "absent", detail };
+  }
+  if (vitestFiles.length > 0) {
+    const vitestBin = path.join(REPO_ROOT, "node_modules", "vitest", "vitest.mjs");
+    const detail = runVerifyCommand(process.execPath, [vitestBin, "run", ...vitestFiles]);
+    if (detail !== null) return { status: "absent", detail };
+  }
+  return { status: "present" };
 }
 
 function upstreamCell(upstream) {

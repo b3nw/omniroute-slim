@@ -47,8 +47,8 @@ test("getModelRpd strips gemma- prefix correctly for gemma models", () => {
   assert.equal(getModelRpd("gemini/gemma-4-31b-it"), 14400);
 });
 
-test("getModelRpd handles models with unlimited RPD (-1)", () => {
-  // gemini-3.5-live-translate has rpd: -1
+test("getModelRpd returns 0 via missing-key fallback for removed Live API model", () => {
+  // gemini-3.5-live-translate was removed from geminiRateLimits.json (out of scope); missing keys fall back to 0
   assert.equal(getModelRpd("gemini-3.5-live-translate"), 0);
 });
 
@@ -136,8 +136,8 @@ test("isRpdExhausted returns false for unknown model", () => {
   assert.equal(isRpdExhausted("gemini/unknown-model"), false);
 });
 
-test("isRpdExhausted returns false for model with unlimited RPD (-1, no data)", () => {
-  // gemini-3.5-live-translate has rpd: -1
+test("isRpdExhausted returns false via missing-key fallback for removed Live API model", () => {
+  // gemini-3.5-live-translate was removed from geminiRateLimits.json (out of scope); missing keys fall back to 0
   incrementRequestCount("gemini-3.5-live-translate");
   assert.equal(isRpdExhausted("gemini-3.5-live-translate"), false);
 });
@@ -202,7 +202,8 @@ test("getModelRpm returns 0 for empty string", () => {
   assert.equal(getModelRpm(""), 0);
 });
 
-test("getModelRpm returns 0 for models with RPM=-1", () => {
+test("getModelRpm returns 0 via missing-key fallback for removed Live API model", () => {
+  // gemini-3.5-live-translate was removed from geminiRateLimits.json (out of scope); missing keys fall back to 0
   assert.equal(getModelRpm("gemini-3.5-live-translate"), 0);
 });
 
@@ -283,7 +284,8 @@ test("isRpmExhausted returns false for unknown model", () => {
   assert.equal(isRpmExhausted("gemini/unknown-model"), false);
 });
 
-test("isRpmExhausted returns false for model with RPM=-1", () => {
+test("isRpmExhausted returns false via missing-key fallback for removed Live API model", () => {
+  // gemini-3.5-live-translate was removed from geminiRateLimits.json (out of scope); missing keys fall back to 0
   incrementRequestCount("gemini-3.5-live-translate");
   assert.equal(isRpmExhausted("gemini-3.5-live-translate"), false);
 });

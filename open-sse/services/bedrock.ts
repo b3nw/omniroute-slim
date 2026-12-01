@@ -1,6 +1,7 @@
 import {
   buildBedrockNativeInferenceProfilesUrl,
   buildBedrockNativeModelsUrl,
+  extractBedrockFoundationModelIdFromArn,
   normalizeBedrockDiscoveredModels,
   resolveBedrockRegion,
   type BedrockDiscoveredModel,
@@ -18,13 +19,18 @@ export type BedrockNativeDiscoveryResult = {
 
 export class BedrockNativeApiError extends Error {
   readonly status: number | null;
+  readonly code: string | null;
   readonly url: string;
   readonly body: unknown;
 
-  constructor(message: string, options: { status?: number | null; url: string; body?: unknown }) {
+  constructor(
+    message: string,
+    options: { status?: number | null; code?: string | null; url: string; body?: unknown }
+  ) {
     super(message);
     this.name = "BedrockNativeApiError";
     this.status = typeof options.status === "number" ? options.status : null;
+    this.code = typeof options.code === "string" ? options.code : null;
     this.url = options.url;
     this.body = options.body ?? null;
   }
@@ -93,7 +99,38 @@ async function fetchBedrockJson(
     );
   }
 
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new BedrockNativeApiError("Bedrock returned invalid JSON models payload", {
+      status: 502,
+      code: "UPSTREAM_INVALID_RESPONSE",
+      url,
+      body,
+    });
+  }
+
   return body;
+}
+
+function hasValidBedrockFoundationSummary(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const id = (item as { modelId?: unknown }).modelId;
+  return typeof id === "string" && id.trim().length > 0;
+}
+
+function hasValidBedrockInferenceProfileSummary(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const profile = item as { inferenceProfileId?: unknown; models?: unknown };
+  if (typeof profile.inferenceProfileId === "string" && profile.inferenceProfileId.trim()) {
+    return true;
+  }
+  if (Array.isArray(profile.models)) {
+    return profile.models.some((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+      const arn = (entry as { modelArn?: unknown }).modelArn;
+      return extractBedrockFoundationModelIdFromArn(arn) !== null;
+    });
+  }
+  return false;
 }
 
 async function fetchInferenceProfiles(
@@ -105,15 +142,22 @@ async function fetchInferenceProfiles(
   let nextToken: string | null = null;
 
   do {
-    const data = await fetchBedrockJson(
-      fetcher,
-      buildBedrockNativeInferenceProfilesUrl(region, { nextToken }),
-      apiKey
-    );
-    const record = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
-    const pageSummaries = Array.isArray(record.inferenceProfileSummaries)
-      ? record.inferenceProfileSummaries
-      : [];
+    const url = buildBedrockNativeInferenceProfilesUrl(region, { nextToken });
+    const data = await fetchBedrockJson(fetcher, url, apiKey);
+    const record = data as Record<string, unknown>;
+    if (!Array.isArray(record.inferenceProfileSummaries)) {
+      throw new BedrockNativeApiError(
+        "Bedrock inference profiles response missing inferenceProfileSummaries array",
+        { status: 502, code: "UPSTREAM_INVALID_RESPONSE", url, body: data }
+      );
+    }
+    const pageSummaries = record.inferenceProfileSummaries;
+    if (pageSummaries.length > 0 && !pageSummaries.some(hasValidBedrockInferenceProfileSummary)) {
+      throw new BedrockNativeApiError(
+        "Bedrock inference profiles response contained no valid profile entries",
+        { status: 502, code: "UPSTREAM_INVALID_RESPONSE", url, body: data }
+      );
+    }
     summaries.push(...pageSummaries);
     nextToken = typeof record.nextToken === "string" && record.nextToken ? record.nextToken : null;
   } while (nextToken);
@@ -131,11 +175,34 @@ export async function discoverBedrockNativeModels({
   fetcher?: BedrockNativeFetch;
 }): Promise<BedrockNativeDiscoveryResult> {
   const region = resolveBedrockRegion(providerSpecificData);
-  const foundationModelsResponse = await fetchBedrockJson(
-    fetcher,
-    buildBedrockNativeModelsUrl(region),
-    apiKey
-  );
+  const foundationModelsUrl = buildBedrockNativeModelsUrl(region);
+  const foundationModelsResponse = await fetchBedrockJson(fetcher, foundationModelsUrl, apiKey);
+  const foundationRecord = foundationModelsResponse as Record<string, unknown>;
+  if (!Array.isArray(foundationRecord.modelSummaries)) {
+    throw new BedrockNativeApiError(
+      "Bedrock foundation models response missing modelSummaries array",
+      {
+        status: 502,
+        code: "UPSTREAM_INVALID_RESPONSE",
+        url: foundationModelsUrl,
+        body: foundationModelsResponse,
+      }
+    );
+  }
+  if (
+    foundationRecord.modelSummaries.length > 0 &&
+    !foundationRecord.modelSummaries.some(hasValidBedrockFoundationSummary)
+  ) {
+    throw new BedrockNativeApiError(
+      "Bedrock foundation models response contained no valid modelId entries",
+      {
+        status: 502,
+        code: "UPSTREAM_INVALID_RESPONSE",
+        url: foundationModelsUrl,
+        body: foundationModelsResponse,
+      }
+    );
+  }
 
   let inferenceProfilesResponse: unknown = { inferenceProfileSummaries: [] };
   const warnings: string[] = [];
@@ -143,7 +210,10 @@ export async function discoverBedrockNativeModels({
   try {
     inferenceProfilesResponse = await fetchInferenceProfiles(fetcher, region, apiKey);
   } catch (error) {
-    if (isBedrockNativeAuthError(error)) {
+    if (
+      isBedrockNativeAuthError(error) ||
+      (isBedrockNativeApiError(error) && error.code === "UPSTREAM_INVALID_RESPONSE")
+    ) {
       throw error;
     }
     const message = error instanceof Error ? error.message : String(error || "unknown error");

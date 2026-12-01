@@ -35,6 +35,7 @@ export type WizardProviderOption = {
 };
 
 export const SUPPORTED_WIZARD_OAUTH_PROVIDER_IDS = new Set([
+  "chatgpt",
   "claude",
   "codex",
   "antigravity",

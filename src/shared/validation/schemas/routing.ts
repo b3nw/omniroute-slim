@@ -13,6 +13,11 @@ import {
   isForbiddenCustomHeaderName,
 } from "@/shared/constants/upstreamHeaders";
 import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
+import {
+  TIER_CATEGORIES,
+  TASK_CATEGORY_ALIASES,
+  resolveIntelligenceCategory,
+} from "@omniroute/open-sse/services/autoCombo/tierFitness";
 
 import { modelIdSchema, jsonObjectSchema, resetStatsActionSchema } from "./misc.ts";
 
@@ -41,6 +46,27 @@ export const updateModelAliasSchema = z.object({
 export const intelligenceSyncRequestSchema = z
   .object({
     dryRun: z.boolean().optional(),
+  })
+  .strict();
+
+export const INTELLIGENCE_CATEGORIES = TIER_CATEGORIES;
+
+export const INTELLIGENCE_CATEGORY_ALIASES = TASK_CATEGORY_ALIASES;
+
+const intelligenceCategorySchema = z
+  .string()
+  .trim()
+  .transform((value) => value.toLowerCase())
+  .refine((value) => resolveIntelligenceCategory(value) !== null, {
+    message: `category must be one of: ${INTELLIGENCE_CATEGORIES.join(", ")} (or aliases: ${Object.keys(TASK_CATEGORY_ALIASES).join(", ")})`,
+  })
+  .transform((value) => resolveIntelligenceCategory(value)!);
+
+export const intelligenceOverrideRequestSchema = z
+  .object({
+    model: z.string().trim().min(1, "model is required"),
+    category: intelligenceCategorySchema,
+    score: z.number().min(0, "score must be >= 0").max(1, "score must be <= 1"),
   })
   .strict();
 

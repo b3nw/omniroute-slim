@@ -81,7 +81,8 @@ export function parseDetailedRetryHintFromJsonBody(
     return null;
   }
 
-  const root = objectRecord(parsed);
+  const unwrapped = Array.isArray(parsed) && parsed.length > 0 ? parsed[0] : parsed;
+  const root = objectRecord(unwrapped);
   if (!Object.keys(root).length) return null;
   const errorObj = objectRecord(root.error);
 

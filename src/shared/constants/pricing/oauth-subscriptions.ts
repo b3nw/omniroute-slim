@@ -19,6 +19,18 @@ const ANTIGRAVITY_GEMINI_3_7_PRICING = {
   "gemini-3.7-flash-high": GEMINI_3_7_FLASH_PROMO_PRICING,
 };
 
+// Claude Sonnet 5.5 list pricing ($2/$10 per MTok, cache reads $0.20) as shipped by
+// upstream #17260. Kept local instead of reusing CLAUDE_SONNET_5_PRICING because that
+// shared tier is the Sonnet-5 standard rate ($3/$15) and is also consumed by
+// frontier-labs for `claude-sonnet-5`; repricing it here would reprice that model.
+const CLAUDE_SONNET_5_5_PRICING = {
+  input: 2.0,
+  output: 10.0,
+  cached: 0.2,
+  reasoning: 10.0,
+  cache_creation: 2.5,
+};
+
 export const DEFAULT_PRICING_OAUTH = {
   cc: {
     "claude-fable-5": {
@@ -65,6 +77,7 @@ export const DEFAULT_PRICING_OAUTH = {
       reasoning: 15.0,
       cache_creation: 3.75,
     },
+    "claude-sonnet-5-5": CLAUDE_SONNET_5_5_PRICING,
     "claude-opus-4-5-20251101": {
       input: 5.0,
       output: 25.0,

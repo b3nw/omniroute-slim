@@ -3,6 +3,7 @@
  * Converts streaming chunks from Chat Completions to Responses API events
  */
 import { register } from "../registry.ts";
+import { cacheCreationFields, mergeCacheCreationFields } from "../../utils/cacheWriteUsage.ts";
 import { FORMATS } from "../formats.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
 import { fallbackToolCallId } from "../helpers/toolCallHelper.ts";
@@ -173,6 +174,7 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
     const input_tokens = u.input_tokens ?? u.prompt_tokens ?? 0;
     const output_tokens = u.output_tokens ?? u.completion_tokens ?? 0;
     state.usage = {
+      ...mergeCacheCreationFields(state.usage, u),
       input_tokens,
       output_tokens,
       total_tokens: u.total_tokens ?? input_tokens + output_tokens,
@@ -319,9 +321,9 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
 
         if (state.inThinking && content) {
           emitReasoningDelta(state, emit, content);
-          // Pre-existing behaviour (unrelated to #8081): a still-open
-          // textual <think> block ends this chunk's handling early.
-          return events;
+          // Keep processing this chunk: reasoning text can arrive in the same
+          // delta as a tool call and/or finish_reason.
+          content = "";
         }
       }
 
@@ -1389,6 +1391,7 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
         ("cache_read_input_tokens" in responseUsage ? cacheReadTokens + cacheCreationTokens : 0);
 
       state.usage = {
+        ...mergeCacheCreationFields(state.usage, responseUsage),
         prompt_tokens: promptTokens,
         completion_tokens: outputTokens,
         total_tokens: promptTokens + outputTokens,
@@ -1396,7 +1399,7 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
 
       // Add prompt_tokens_details if cache tokens exist
       if (cacheReadTokens > 0 || cacheCreationTokens > 0) {
-        state.usage.prompt_tokens_details = {};
+        state.usage.prompt_tokens_details = { ...cacheCreationFields(state.usage) };
         if (cacheReadTokens > 0) {
           state.usage.prompt_tokens_details.cached_tokens = cacheReadTokens;
         }

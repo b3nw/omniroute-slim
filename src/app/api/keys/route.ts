@@ -5,12 +5,14 @@ import {
   createApiKey,
   updateApiKeyPermissions,
 } from "@/lib/db/apiKeys";
+import { getApiKeySelfServiceSettings } from "@/lib/db/apiKeySelfServiceSettings";
 import { isCloudEnabled } from "@/lib/db/settings";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
-import { syncToCloud } from "@/lib/cloudSync";
+import { syncKeysToCloudIfEnabled } from "@/lib/api/keyCloudSync";
 import { createKeySchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { isApiKeyRevealEnabled, maskStoredApiKey } from "@/lib/apiKeyExposure";
+import { parseNullablePositiveNumber } from "@/lib/db/apiKeyUsageLimitFields";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { normalizeSelfServiceScopesForCreate } from "@/shared/constants/selfServiceScopes";
 import * as log from "@/sse/utils/logger";
@@ -42,6 +44,7 @@ export async function GET(request: Request) {
     const keys = await getApiKeys(dbLimit, offset);
     const maskedKeys = keys.map((k) => ({
       ...k,
+      ...getApiKeySelfServiceSettings(typeof k.id === "string" ? k.id : ""),
       key: maskStoredApiKey(k.key),
     }));
 
@@ -78,8 +81,22 @@ export async function POST(request) {
       usageLimitEnabled,
       dailyUsageLimitUsd,
       weeklyUsageLimitUsd,
+      fiveHourUsageLimitUsd,
       chaosModeEnabled,
     } = validation.data;
+
+    const normalizedDailyUsageLimitUsd =
+      dailyUsageLimitUsd !== undefined
+        ? parseNullablePositiveNumber(dailyUsageLimitUsd)
+        : undefined;
+    const normalizedWeeklyUsageLimitUsd =
+      weeklyUsageLimitUsd !== undefined
+        ? parseNullablePositiveNumber(weeklyUsageLimitUsd)
+        : undefined;
+    const normalizedFiveHourUsageLimitUsd =
+      fiveHourUsageLimitUsd !== undefined
+        ? parseNullablePositiveNumber(fiveHourUsageLimitUsd)
+        : undefined;
 
     // Always get machineId from server
     const machineId = await getConsistentMachineId();
@@ -89,16 +106,24 @@ export async function POST(request) {
       noLog === true ||
       allowUsageCommand === true ||
       usageLimitEnabled === true ||
-      dailyUsageLimitUsd !== undefined ||
-      weeklyUsageLimitUsd !== undefined ||
+      normalizedDailyUsageLimitUsd !== undefined ||
+      normalizedWeeklyUsageLimitUsd !== undefined ||
+      normalizedFiveHourUsageLimitUsd !== undefined ||
       chaosModeEnabled === true
     ) {
       await updateApiKeyPermissions(apiKey.id, {
         ...(noLog === true && { noLog: true }),
         ...(allowUsageCommand === true && { allowUsageCommand: true }),
         ...(usageLimitEnabled === true && { usageLimitEnabled: true }),
-        ...(dailyUsageLimitUsd !== undefined && { dailyUsageLimitUsd }),
-        ...(weeklyUsageLimitUsd !== undefined && { weeklyUsageLimitUsd }),
+        ...(normalizedDailyUsageLimitUsd !== undefined && {
+          dailyUsageLimitUsd: normalizedDailyUsageLimitUsd,
+        }),
+        ...(normalizedWeeklyUsageLimitUsd !== undefined && {
+          weeklyUsageLimitUsd: normalizedWeeklyUsageLimitUsd,
+        }),
+        ...(normalizedFiveHourUsageLimitUsd !== undefined && {
+          fiveHourUsageLimitUsd: normalizedFiveHourUsageLimitUsd,
+        }),
         ...(chaosModeEnabled === true && { chaosModeEnabled: true }),
       });
     }
@@ -123,8 +148,9 @@ export async function POST(request) {
         noLog: noLog === true,
         allowUsageCommand: allowUsageCommand === true,
         usageLimitEnabled: usageLimitEnabled === true,
-        dailyUsageLimitUsd: dailyUsageLimitUsd ?? null,
-        weeklyUsageLimitUsd: weeklyUsageLimitUsd ?? null,
+        dailyUsageLimitUsd: normalizedDailyUsageLimitUsd ?? null,
+        weeklyUsageLimitUsd: normalizedWeeklyUsageLimitUsd ?? null,
+        fiveHourUsageLimitUsd: normalizedFiveHourUsageLimitUsd ?? null,
         chaosModeEnabled: chaosModeEnabled === true,
         streamDefaultMode: "legacy",
         compressionEnabled: true,
@@ -135,20 +161,5 @@ export async function POST(request) {
   } catch (error) {
     log.error("keys", "Error creating key", error);
     return NextResponse.json({ error: "Failed to create key" }, { status: 500 });
-  }
-}
-
-/**
- * Sync API keys to Cloud if enabled
- */
-async function syncKeysToCloudIfEnabled() {
-  try {
-    const cloudEnabled = await isCloudEnabled();
-    if (!cloudEnabled) return;
-
-    const machineId = await getConsistentMachineId();
-    await syncToCloud(machineId);
-  } catch (error) {
-    log.error("keys", "Error syncing keys to cloud", error);
   }
 }

@@ -33,6 +33,7 @@ import { buildJinaSearchRequest, extractJinaSearchItems } from "./search/jinaSea
 import * as xSearch from "./search/xSearch.ts";
 import * as xquikSearch from "./search/xquikSearch.ts";
 import * as anysearchSearch from "./search/anysearchSearch.ts";
+import { executeCodexSearch } from "./search/codexSearch.ts";
 import { freeWebSearch } from "../services/freeWebSearch.ts";
 import { saveCallLog } from "@/lib/usageDb";
 import { safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
@@ -121,6 +122,13 @@ interface SearchHandlerOptions {
 // ── Constants ────────────────────────────────────────────────────────────
 
 const GLOBAL_TIMEOUT_MS = 15_000;
+
+// Codex web search typically takes 10–40 s, so it gets its own 60 s budget (#17933).
+function resolveGlobalTimeoutMs(provider?: string, alternate?: string): number {
+  return provider === "codex-search" || alternate === "codex-search"
+    ? getSearchProvider("codex-search")!.timeoutMs
+    : GLOBAL_TIMEOUT_MS;
+}
 
 // Non-retriable HTTP status codes — fail immediately, don't try alternate
 const NON_RETRIABLE = new Set([400, 401, 403, 404]);
@@ -1574,7 +1582,7 @@ export async function handleSearch(options: SearchHandlerOptions): Promise<Searc
     alternateConfig &&
     alternateCredentials &&
     !NON_RETRIABLE.has(result.status || 0) &&
-    Date.now() - startTime < GLOBAL_TIMEOUT_MS
+    Date.now() - startTime < resolveGlobalTimeoutMs(providerId, alternateProvider)
   ) {
     if (log) {
       log.warn(
@@ -1714,8 +1722,12 @@ async function tryProvider(
       ? credentials.providerSpecificData
       : undefined;
   const token = credentials.apiKey || credentials.accessToken || undefined;
+  const codexRefreshToken =
+    config.id === "codex-search" && typeof credentials?.refreshToken === "string"
+      ? credentials.refreshToken
+      : undefined;
 
-  if (config.authType !== "none" && !token) {
+  if (config.authType !== "none" && !token && !codexRefreshToken) {
     return {
       success: false,
       status: 401,
@@ -1724,6 +1736,29 @@ async function tryProvider(
   }
 
   const { query, searchType, maxResults } = params;
+
+  if (config.id === "codex-search") {
+    const effectiveConnectionId =
+      connectionId ||
+      (typeof credentials?.connectionId === "string" ? credentials.connectionId : undefined);
+    return executeCodexSearch(
+      config,
+      {
+        ...params,
+        token,
+        refreshToken: codexRefreshToken,
+        expiresAt: credentials?.expiresAt ?? credentials?.tokenExpiresAt,
+        providerSpecificData,
+      },
+      {
+        connectionId: effectiveConnectionId,
+        apiKeyId,
+        globalStartTime,
+        globalTimeoutMs: config.timeoutMs,
+      },
+      makeResult
+    );
+  }
 
   if (config.id === "duckduckgo-free") {
     return tryDuckDuckGoFreeProvider(config, params, startTime, globalStartTime, log);

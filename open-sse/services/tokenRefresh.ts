@@ -12,19 +12,21 @@
 // tests) keep a stable surface.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PROVIDERS } from "../config/constants.ts";
+import { getRegistryEntry } from "../config/providerRegistry.ts";
 import { getCodexAuthIdentityHeaders } from "../config/codexClient.ts";
 import { runWithProxyContext } from "../utils/proxyFetch.ts";
 import { serializeRefresh } from "./refreshSerializer.ts";
 import { parseTokenExpiryMs } from "@/lib/tokenHealthCheckExpiry";
 import {
   extractOAuthErrorCode,
+  isSupersededRefreshResult,
   isUnrecoverableRefreshError,
-  type RefreshLogger,
 } from "./tokenRefresh/shared.ts";
 import {
   getRefreshCacheKey,
   lookupRotation,
   recordRotation,
+  invalidateConnectionRotations,
   _getTokenRotationMapStats,
   _clearTokenRotationMap,
 } from "./tokenRefresh/rotationMap.ts";
@@ -33,13 +35,23 @@ import {
   getActiveCasGuard,
   getCasGuardStats,
   _resetCasGuardStats,
-  casGuardShouldSkipPersist,
+  createConnectionCasGuard,
 } from "./tokenRefresh/casGuard.ts";
+import {
+  persistLayer1RefreshResult,
+  persistLayer2RefreshResult,
+} from "./tokenRefresh/persistGuard.ts";
 import {
   isProviderBlocked,
   getCircuitBreakerStatus,
   refreshWithRetry,
 } from "./tokenRefresh/circuitBreaker.ts";
+import {
+  awaitConnectionCredentialWrites,
+  getConnectionCredentialGeneration,
+  isConnectionCredentialGenerationCurrent,
+  registerRefreshMutexEvictor,
+} from "./tokenRefresh/credentialLock.ts";
 import { refreshCodebuddyCnToken } from "./tokenRefresh/providers/codebuddyCn.ts";
 import { refreshClineToken } from "./tokenRefresh/providers/cline.ts";
 import { refreshKimiCodingToken } from "./tokenRefresh/providers/kimiCoding.ts";
@@ -49,8 +61,10 @@ import { refreshGoogleToken } from "./tokenRefresh/providers/google.ts";
 import { ensureAntigravityProjectAssigned } from "./antigravityProjectBootstrap.ts";
 import { persistDiscoveredAntigravityProjectId } from "./antigravityProjectPersist.ts";
 import { refreshCodexToken } from "./tokenRefresh/providers/codex.ts";
+import { refreshChatGptToken } from "./tokenRefresh/providers/chatgpt.ts";
 import { refreshCursorToken } from "./tokenRefresh/providers/cursor.ts";
 import { refreshOpenferenceToken } from "./tokenRefresh/providers/openference.ts";
+import { refreshRenderhourToken } from "./tokenRefresh/providers/renderhour.ts";
 import { refreshKiroToken } from "./tokenRefresh/providers/kiro.ts";
 import { refreshQoderToken } from "./tokenRefresh/providers/qoder.ts";
 import { refreshGitHubToken } from "./tokenRefresh/providers/github.ts";
@@ -66,22 +80,31 @@ export {
   refreshCodexToken,
   refreshCursorToken,
   refreshOpenferenceToken,
+  refreshRenderhourToken,
   refreshKiroToken,
   refreshQoderToken,
   refreshGitHubToken,
   refreshCopilotToken,
   extractOAuthErrorCode,
+  isSupersededRefreshResult,
   isUnrecoverableRefreshError,
   isProviderBlocked,
   getCircuitBreakerStatus,
   refreshWithRetry,
   runWithCasGuard,
+  createConnectionCasGuard,
   getActiveCasGuard,
   getCasGuardStats,
   _resetCasGuardStats,
+  invalidateConnectionRotations,
   _getTokenRotationMapStats,
   _clearTokenRotationMap,
+  getConnectionCredentialGeneration,
 };
+export {
+  runSerializedConnectionWrite,
+  runWithConnectionCredentialWrite,
+} from "./tokenRefresh/credentialLock.ts";
 
 // Default token expiry buffer (refresh if expires within 5 minutes).
 // Used as fallback for providers without an explicit lead time in
@@ -105,6 +128,7 @@ export const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
 // Providers with non-rotating tokens (Google, Anthropic) or where multi-
 // account is naturally isolated keep longer lead times.
 export const REFRESH_LEAD_MS: Record<string, number> = {
+  chatgpt: 60_000, // Official SIWC local SDK refresh window.
   // Rotating refresh tokens — minimize refresh frequency to avoid the
   // "refresh-invalidates-siblings" cascade documented for OpenAI Auth0.
   codex: 5 * 60 * 1000, // 5 minutes
@@ -155,7 +179,8 @@ export function getDeprecationNotice(
  *      (must be a positive finite number), so an operator can tune the lead
  *      time for a single connection without touching the provider defaults.
  *   2. The provider default from REFRESH_LEAD_MS.
- *   3. TOKEN_EXPIRY_BUFFER_MS (5 min) when nothing else applies.
+ *   3. The provider registry entry's `refreshLeadMs`.
+ *   4. TOKEN_EXPIRY_BUFFER_MS (5 min) when nothing else applies.
  */
 export function getRefreshLeadMs(
   provider: string,
@@ -165,7 +190,9 @@ export function getRefreshLeadMs(
   if (typeof override === "number" && Number.isFinite(override) && override > 0) {
     return override;
   }
-  return REFRESH_LEAD_MS[provider] ?? TOKEN_EXPIRY_BUFFER_MS;
+  return (
+    REFRESH_LEAD_MS[provider] ?? getRegistryEntry(provider)?.refreshLeadMs ?? TOKEN_EXPIRY_BUFFER_MS
+  );
 }
 
 // In-flight refresh promise cache to prevent race conditions
@@ -176,6 +203,7 @@ const refreshPromiseCache = new Map();
 // Key: connectionId → Value: { promise, waiters }
 // Primary dedup when credentials.connectionId is present; refreshPromiseCache is fallback.
 const connectionRefreshMutex = new Map();
+registerRefreshMutexEvictor((connectionId) => connectionRefreshMutex.delete(connectionId));
 
 // Token Rotation Map (codex-multi-auth pattern) lives in
 // ./tokenRefresh/rotationMap.ts — see that leaf for the in-memory rotation
@@ -217,7 +245,7 @@ export function getActiveOnPersist(): RefreshPersistFn | undefined {
 export async function refreshAccessToken(
   provider,
   refreshToken,
-  credentials,
+  _credentials,
   log,
   proxyConfig: unknown = null
 ) {
@@ -297,6 +325,12 @@ export async function refreshAccessToken(
  * Get access token for a specific provider (internal, does the actual work)
  */
 async function _getAccessTokenInternal(provider, credentials, log, proxyConfig: unknown = null) {
+  // A registry-declared refresh handler takes precedence over the built-in flows.
+  const entry = getRegistryEntry(provider);
+  if (entry?.refreshTokenHandler) {
+    return await entry.refreshTokenHandler(credentials, log, proxyConfig);
+  }
+
   switch (provider) {
     case "gemini-cli": {
       let clientId = PROVIDERS["gemini-cli"]?.clientId;
@@ -472,6 +506,9 @@ async function _getAccessTokenInternal(provider, credentials, log, proxyConfig: 
     case "codex":
       return await refreshCodexToken(credentials.refreshToken, log, proxyConfig);
 
+    case "chatgpt":
+      return await refreshChatGptToken(credentials, proxyConfig);
+
     case "cursor":
       if (!credentials.refreshToken) {
         return { error: "unrecoverable_refresh_error", code: "no_refresh_token" };
@@ -480,6 +517,8 @@ async function _getAccessTokenInternal(provider, credentials, log, proxyConfig: 
 
     case "openference":
       return await refreshOpenferenceToken(credentials.refreshToken, log, proxyConfig);
+    case "renderhour":
+      return await refreshRenderhourToken(credentials.refreshToken, log, proxyConfig);
 
     case "qoder":
       return await refreshQoderToken(credentials.refreshToken, log, proxyConfig);
@@ -530,6 +569,7 @@ async function _getAccessTokenInternal(provider, credentials, log, proxyConfig: 
  */
 export function supportsTokenRefresh(provider) {
   const explicitlySupported = new Set([
+    "chatgpt",
     "gemini",
     "gemini-cli",
     "antigravity",
@@ -537,6 +577,7 @@ export function supportsTokenRefresh(provider) {
     "claude",
     "codex",
     "openference",
+    "renderhour",
     "qoder",
     "github",
     "kiro",
@@ -553,6 +594,7 @@ export function supportsTokenRefresh(provider) {
     "cursor",
   ]);
   if (explicitlySupported.has(provider)) return true;
+  if (getRegistryEntry(provider)?.refreshTokenHandler) return true;
   const config = PROVIDERS[provider];
   return !!(config?.refreshUrl || config?.tokenUrl);
 }
@@ -603,6 +645,9 @@ export async function getAccessToken(
 
   // ── Layer 1: per-connection mutex ──────────────────────────────────────────
   if (connectionId && typeof connectionId === "string") {
+    const pendingWrite = awaitConnectionCredentialWrites(connectionId);
+    if (pendingWrite) await pendingWrite;
+
     const existing = connectionRefreshMutex.get(connectionId);
     if (existing) {
       existing.waiters++;
@@ -614,36 +659,30 @@ export async function getAccessToken(
       return existing.promise;
     }
 
+    const startGen = getConnectionCredentialGeneration(connectionId);
     const entry = { promise: null, waiters: 0 };
     entry.promise = (async () => {
       const result = await _getAccessTokenWithStalenessCheck(
         provider,
         credentials,
         log,
-        proxyConfig
+        proxyConfig,
+        startGen
       );
       // Invoke onPersist INSIDE the mutex so [network call + DB write] are one atomic step.
       // This prevents a concurrent waiter from reading stale credentials before the DB is updated.
-      if (result?.accessToken && effectiveOnPersist) {
-        // #4038: skip the persist if a concurrent writer already rotated this row past the
-        // refresh_token we presented (compare-and-swap) — overwriting would revert it.
-        if (await casGuardShouldSkipPersist(log)) {
-          return result;
-        }
-        try {
-          await effectiveOnPersist(result);
-        } catch (persistErr) {
-          const { sanitizeErrorMessage } = await import("../utils/error.ts");
-          log?.error?.(
-            "TOKEN_REFRESH",
-            `onPersist callback failed for ${provider}/${connectionId}: ${sanitizeErrorMessage(persistErr instanceof Error ? persistErr : new Error(String(persistErr)))}`
-          );
-          throw persistErr;
-        }
-      }
-      return result;
+      return persistLayer1RefreshResult({
+        provider,
+        connectionId,
+        startGen,
+        result,
+        effectiveOnPersist,
+        log,
+      });
     })().finally(() => {
-      connectionRefreshMutex.delete(connectionId);
+      if (connectionRefreshMutex.get(connectionId) === entry) {
+        connectionRefreshMutex.delete(connectionId);
+      }
     });
     connectionRefreshMutex.set(connectionId, entry);
     return entry.promise;
@@ -665,31 +704,7 @@ export async function getAccessToken(
   const refreshPromise = serializeRefresh(provider, () =>
     _getAccessTokenInternal(provider, credentials, log, proxyConfig)
   )
-    .then(async (result) => {
-      if (result?.accessToken && effectiveOnPersist) {
-        // #4038: same compare-and-swap guard as Layer 1 — skip the persist if a concurrent
-        // writer already rotated this row past the refresh_token we presented.
-        if (await casGuardShouldSkipPersist(log)) {
-          return result;
-        }
-        try {
-          await effectiveOnPersist(result);
-        } catch (persistErr) {
-          const { sanitizeErrorMessage } = await import("../utils/error.ts");
-          log?.error?.(
-            "TOKEN_REFRESH",
-            `Layer 2 onPersist callback failed for ${provider}: ${sanitizeErrorMessage(persistErr instanceof Error ? persistErr : new Error(String(persistErr)))}`
-          );
-          throw persistErr;
-        }
-      } else if (result?.accessToken && !effectiveOnPersist) {
-        log?.warn?.(
-          "TOKEN_REFRESH",
-          `Layer 2 refresh succeeded for ${provider} without onPersist — DB row will not be updated with rotated token. Callers should pass connectionId for Layer 1 atomicity.`
-        );
-      }
-      return result;
-    })
+    .then((result) => persistLayer2RefreshResult({ provider, result, effectiveOnPersist, log }))
     .finally(() => {
       refreshPromiseCache.delete(cacheKey);
     });
@@ -702,7 +717,13 @@ export async function getAccessToken(
  * Internal helper: performs the DB staleness check then calls the actual refresh.
  * Only called from the per-connection mutex path (Layer 1 above).
  */
-async function _getAccessTokenWithStalenessCheck(provider, credentials, log, proxyConfig) {
+async function _getAccessTokenWithStalenessCheck(
+  provider,
+  credentials,
+  log,
+  proxyConfig,
+  startGen?: number
+) {
   // ROTATION MAP CHECK (codex-multi-auth pattern): if this refresh_token was
   // rotated very recently (within ROTATION_MAP_TTL_MS), reuse the cached new
   // tokens INSTEAD of hitting upstream. Auth0 treats re-use of a rotated token
@@ -749,11 +770,22 @@ async function _getAccessTokenWithStalenessCheck(provider, credentials, log, pro
               // from a relative expiresIn value (which would incorrectly extend the TTL).
               // expiresIn intentionally omitted here.
               expiresAt: dbConnection.expiresAt,
+              ...(provider === "chatgpt"
+                ? { providerSpecificData: dbConnection.providerSpecificData }
+                : {}),
             };
           } else {
             // DB token is also expired, but it's the NEWEST one. We must use it to refresh.
             credentials.refreshToken = dbConnection.refreshToken;
             credentials.accessToken = dbConnection.accessToken;
+            const activeCasGuard = getActiveCasGuard();
+            if (activeCasGuard) {
+              activeCasGuard.expectedRefreshToken = dbConnection.refreshToken;
+            }
+            if (provider === "chatgpt") {
+              credentials.expiresAt = dbConnection.expiresAt;
+              credentials.providerSpecificData = dbConnection.providerSpecificData;
+            }
           }
         }
         // NOTE: Fix F (skip when DB == memory and DB > now+60s) was intentionally
@@ -788,7 +820,10 @@ async function _getAccessTokenWithStalenessCheck(provider, credentials, log, pro
     typeof result === "object" &&
     !("error" in result) &&
     (result as { accessToken?: string }).accessToken &&
-    (result as { refreshToken?: string }).refreshToken
+    (result as { refreshToken?: string }).refreshToken &&
+    (!credentials.connectionId ||
+      startGen === undefined ||
+      isConnectionCredentialGenerationCurrent(credentials.connectionId, startGen))
   ) {
     recordRotation(
       provider,
@@ -798,7 +833,8 @@ async function _getAccessTokenWithStalenessCheck(provider, credentials, log, pro
         refreshToken: string;
         expiresIn?: number;
         expiresAt?: string;
-      }
+      },
+      credentials.connectionId
     );
   }
 

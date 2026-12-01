@@ -18,6 +18,11 @@ export const PROVIDER_LABEL: Record<string, string> = {
   "xai-oauth": "xAI OAuth (Grok)",
   xao: "xAI OAuth (Grok)",
   "grok-cli": "Grok Build",
+  inferx: "InferX",
+  kilocode: "Kilo Code",
+  mistral: "Mistral",
+  "mistral-vibe": "Mistral (Vibe)",
+  gemini: "Google AI Studio",
 };
 
 export const PROVIDER_ORDER: Record<string, number> = {
@@ -38,6 +43,11 @@ export const PROVIDER_ORDER: Record<string, number> = {
   "xai-oauth": 16,
   xao: 16,
   "grok-cli": 17,
+  inferx: 18,
+  kilocode: 19,
+  mistral: 20,
+  "mistral-vibe": 20,
+  gemini: 21,
 };
 
 export const TIER_FILTERS = [

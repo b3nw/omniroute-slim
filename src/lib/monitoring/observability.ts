@@ -3,6 +3,7 @@ import {
   getCodexParentAccountDiagnostic,
 } from "@omniroute/open-sse/services/codexAccount/index.ts";
 import type { AdaptiveAdmissionPublicSnapshot } from "@omniroute/open-sse/services/admission/runtime.ts";
+import { getHeapDiagnostics } from "@omniroute/open-sse/utils/heapPressure.ts";
 import type { PerConnectionAdmissionController } from "@/shared/middleware/chatBodyAdmission";
 
 type JsonRecord = Record<string, unknown>;
@@ -526,6 +527,9 @@ export function buildHealthPayload({
     version: system.version,
     uptime: system.uptime,
     memoryUsage: system.memoryUsage,
+    // #51: per-store heap attribution. Management view only — the route's publicHealthView
+    // (GHSA-mvf8-qc78-5mxm) never forwards it to anonymous callers.
+    heapDiagnostics: getHeapDiagnostics(),
     activeConnections: connections.length,
     circuitBreakers: {
       ...breakerCounts,

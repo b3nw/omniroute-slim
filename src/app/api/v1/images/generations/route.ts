@@ -11,6 +11,7 @@ import {
 } from "@omniroute/open-sse/config/imageRegistry.ts";
 import { errorResponse, unavailableResponse } from "@omniroute/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
+import { isModelSupportedOnSurface } from "@omniroute/open-sse/services/modelEndpointPolicy.ts";
 import { isAllRateLimitedCredentials } from "@/app/api/v1/_shared/rateLimit";
 import * as log from "@/sse/utils/logger";
 import { toJsonErrorPayload } from "@/shared/utils/upstreamError";
@@ -187,6 +188,12 @@ async function postHandler(request, context) {
 
   if (!provider) {
     syncedEndpointRoute = await resolveLocalSyncedEndpointRoute(body.model, "images");
+    if (syncedEndpointRoute?.blockedByDisabledHost) {
+      return errorResponse(
+        HTTP_STATUS.BAD_REQUEST,
+        `No active connection for image provider: ${syncedEndpointRoute.provider}`
+      );
+    }
     if (syncedEndpointRoute) {
       provider = syncedEndpointRoute.provider;
       body.model = `${syncedEndpointRoute.provider}/${syncedEndpointRoute.model}`;
@@ -202,7 +209,8 @@ async function postHandler(request, context) {
         if (!Array.isArray(models)) continue;
         for (const model of models) {
           if (!model?.id || !Array.isArray(model.supportedEndpoints)) continue;
-          if (!model.supportedEndpoints.includes("images")) continue;
+          if (!model.supportedEndpoints.length) continue;
+          if (!isModelSupportedOnSurface(providerId, model, "images")) continue;
           const fullId = `${providerId}/${model.id}`;
           if (fullId === body.model) {
             provider = providerId;
@@ -259,7 +267,8 @@ async function postHandler(request, context) {
       provider,
       null,
       null,
-      requestedModel
+      requestedModel,
+      { surface: "images" }
     );
     if (!credentials) {
       return errorResponse(
@@ -280,7 +289,8 @@ async function postHandler(request, context) {
       provider,
       null,
       syncedEndpointRoute?.connectionIds ?? null,
-      requestedModel
+      requestedModel,
+      { surface: "images" }
     );
     if (!credentials) {
       return errorResponse(
@@ -304,7 +314,8 @@ async function postHandler(request, context) {
       provider,
       null,
       null,
-      requestedModel
+      requestedModel,
+      { surface: "images" }
     );
     if (localCredentials && !isAllRateLimitedCredentials(localCredentials)) {
       credentials = localCredentials;

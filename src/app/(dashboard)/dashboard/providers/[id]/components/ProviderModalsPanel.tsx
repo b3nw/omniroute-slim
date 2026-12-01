@@ -5,6 +5,7 @@
 import {
   ConfirmModal,
   OAuthModal,
+  ChatGptOAuthModal,
   KiroOAuthWrapper,
   CursorAuthModal,
   TraeAuthModal,
@@ -18,6 +19,7 @@ import AddApiKeyModal from "./modals/AddApiKeyModal";
 import EditConnectionModal from "./modals/EditConnectionModal";
 import EditCompatibleNodeModal from "./modals/EditCompatibleNodeModal";
 import ExternalLinkModal from "./ExternalLinkModal";
+import { supportsRemoteAuthLink } from "@/shared/constants/remoteAuthLinks";
 import BatchTestResultsModal from "./BatchTestResultsModal";
 import ImportProgressModal from "./ImportProgressModal";
 import { AdaptaTutorialModal } from "./AdaptaTutorialModal";
@@ -230,6 +232,13 @@ export default function ProviderModalsPanel({
   t,
 }: ProviderModalsPanelProps) {
   const oauthProviderId = resolveProviderOAuthBackendId(providerId, providerInfo);
+  // Compatible nodes hide the Base URL input, so surface the node's own base URL
+  // to the modals (InferX credit-field detection) without persisting an override.
+  const verifiedNodeBaseUrl = isCompatible
+    ? (typeof providerInfo.baseUrl === "string" && providerInfo.baseUrl) ||
+      (typeof providerNode?.baseUrl === "string" && providerNode.baseUrl) ||
+      undefined
+    : undefined;
 
   return (
     <>
@@ -263,6 +272,13 @@ export default function ProviderModalsPanel({
             isOpen={showOAuthModal}
             reauthConnection={reauthConnection}
             providerInfo={{ ...providerInfo, id: providerId }}
+            onSuccess={handleOAuthSuccess}
+            onClose={() => setShowOAuthModal(false)}
+          />
+        ) : providerId === "chatgpt" ? (
+          <ChatGptOAuthModal
+            isOpen={showOAuthModal}
+            reauthConnection={reauthConnection}
             onSuccess={handleOAuthSuccess}
             onClose={() => setShowOAuthModal(false)}
           />
@@ -310,7 +326,8 @@ export default function ProviderModalsPanel({
           provider={providerId}
           providerName={providerInfo.name}
           providerWebsite={providerInfo.website}
-          initialBaseUrl={siliconFlowInitialBaseUrl}
+          initialBaseUrl={siliconFlowInitialBaseUrl || verifiedNodeBaseUrl}
+          nodeBaseUrl={verifiedNodeBaseUrl}
           existingConnectionCount={existingConnectionCount}
           isCompatible={isCompatible}
           isAnthropic={isAnthropicProtocolCompatible}
@@ -362,6 +379,7 @@ export default function ProviderModalsPanel({
           connection={selectedConnection}
           providerId={providerId}
           providerWebsite={providerInfo.website}
+          nodeBaseUrl={verifiedNodeBaseUrl}
           onSave={handleUpdateConnection}
           onResyncModels={(id) => handleCompatibleImportWithProgress(id, "sync")}
           onClose={() => setShowEditModal(false)}
@@ -388,7 +406,7 @@ export default function ProviderModalsPanel({
           }}
         />
       )}
-      {providerId === "codex" && externalLinkModalOpen && (
+      {supportsRemoteAuthLink(providerId) && externalLinkModalOpen && (
         <ExternalLinkModal
           isOpen={externalLinkModalOpen}
           onClose={() => setExternalLinkModalOpen(false)}
@@ -397,6 +415,7 @@ export default function ProviderModalsPanel({
           url={externalLinkUrl}
           copied={externalLinkCopied}
           onCopy={externalLinkCopy}
+          providerName={providerInfo?.name || providerId}
         />
       )}
       {providerId === "claude" && applyClaudeModalConnectionId && (

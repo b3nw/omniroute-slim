@@ -40,6 +40,7 @@ function harness(label: string, env: Record<string, string> = {}) {
       },
       nowMs: () => 1_700_000_000_000,
       stderr: { write: (s: string) => stderrLines.push(s) },
+      bootEpoch: "test-boot",
     });
   return { stateFilePath, kills, stderrLines, run };
 }
@@ -155,7 +156,12 @@ test("arms after first 200; SIGTERM on 3rd failure, SIGKILL on 5th; resets on 20
 
   assert.equal(h.run(true).consecutiveFailures, 0);
   const state = JSON.parse(fs.readFileSync(h.stateFilePath, "utf8"));
-  assert.deepEqual(state, { armed: true, consecutiveFailures: 0, updatedAt: 1_700_000_000_000 });
+  assert.deepEqual(state, {
+    armed: true,
+    consecutiveFailures: 0,
+    updatedAt: 1_700_000_000_000,
+    bootEpoch: "test-boot",
+  });
   assert.equal(h.run(false, econnrefused).consecutiveFailures, 1);
 });
 
@@ -216,4 +222,30 @@ test("probeHealth keeps the HTTP status/body when a later host fails at transpor
       return true;
     }
   );
+});
+
+test("probeHealth bounds cumulative runtime across hanging hosts to totalTimeoutMs", async () => {
+  let attempts = 0;
+  const fetchImpl = ((_url: string, init?: { signal?: AbortSignal }) => {
+    attempts++;
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(init.signal?.reason ?? new Error("aborted"));
+      });
+    });
+  }) as unknown as typeof fetch;
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    probeHealth({
+      port: 20128,
+      hosts: ["127.0.0.1", "localhost", "::1", "172.27.0.2"],
+      fetchImpl,
+      timeoutMs: 120,
+      totalTimeoutMs: 220,
+    })
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 400, `expected bounded total timeout (<400ms), got ${elapsedMs}ms`);
+  assert.ok(attempts <= 3, `expected loop to stop once total budget expired, got ${attempts}`);
 });

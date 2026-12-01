@@ -24,7 +24,10 @@ import {
   setReasoningCache,
 } from "../../src/lib/db/reasoningCache.ts";
 import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
-import { registerMemoryPressureEvictor } from "../utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "../utils/heapPressure.ts";
 
 // ──────────────── Provider/Model Detection ────────────────
 
@@ -221,6 +224,10 @@ registerMemoryPressureEvictor("reasoningCache.memory", () => {
   memoryCache.clear();
   stopMemorySweep();
 });
+registerMemoryStoreInspector("reasoningCache.memory", () => ({
+  entries: memoryCache.size,
+  cap: MAX_MEMORY_ENTRIES,
+}));
 
 /**
  * Cache a reasoning_content string for one tool_call ID.

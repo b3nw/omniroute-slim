@@ -44,9 +44,17 @@ import {
   setUserFitnessOverrideEntry,
   deleteUserFitnessOverrideEntry,
 } from "../../../src/lib/db/modelIntelligence.ts";
+import { getModelIntelligenceWriteGeneration } from "../../../src/lib/db/modelIntelligenceGeneration.ts";
 import { readFileSync } from "node:fs";
 import { resolveScoresAs } from "./scoresAs.ts";
 import { isVendorRetiredId } from "../modelLifecycle.ts";
+import {
+  TIER_TASK_FITNESS,
+  deriveTierFromCapabilities,
+  normalizeTaskCategory,
+  resolveIntelligenceCategory,
+  type TierCapabilityRow,
+} from "./tierFitness.ts";
 
 // #11508 — vendor lifecycle snapshot (#11507). An id the vendor has retired
 // must never earn a capability-derived tier score: models.dev keeps listing
@@ -150,57 +158,29 @@ const WILDCARD_BOOSTS: Array<{ pattern: string; taskType: string; boost: number 
 
 // ─── Models.dev tier → task fitness mapping (resolution layer 3) ────────
 
-/**
- * Intelligence tier derived from models.dev capability data.
- * Tier assignment rules:
- * - `reasoning === true` → "premium"
- * - `tool_call === true && context >= 128000` → "standard"
- * - `tool_call === true` → "fast"
- * - everything else → "budget"
- */
-const TIER_TASK_FITNESS: Record<string, Record<string, number>> = {
-  premium: {
-    coding: 0.92,
-    review: 0.93,
-    planning: 0.94,
-    analysis: 0.95,
-    debugging: 0.9,
-    documentation: 0.88,
-    default: 0.85,
-  },
-  standard: {
-    coding: 0.85,
-    review: 0.84,
-    planning: 0.85,
-    analysis: 0.85,
-    debugging: 0.82,
-    documentation: 0.85,
-    default: 0.78,
-  },
-  fast: {
-    coding: 0.78,
-    review: 0.72,
-    planning: 0.7,
-    analysis: 0.72,
-    debugging: 0.75,
-    documentation: 0.8,
-    default: 0.72,
-  },
-  budget: {
-    coding: 0.65,
-    review: 0.6,
-    planning: 0.55,
-    analysis: 0.58,
-    debugging: 0.6,
-    documentation: 0.7,
-    default: 0.55,
-  },
-};
+// TIER_TASK_FITNESS / deriveTierFromCapabilities live in ./tierFitness.ts so the persisted
+// models_dev_tier rebuild (src/lib/db/modelIntelligence.ts) shares the same table.
+
 // ─── DB access helpers ──────────────────────────────────────────────────
 
 const _intelligenceCache = new Map<string, number | null>();
+let _cachedWriteGeneration = getModelIntelligenceWriteGeneration();
+
+/**
+ * A bulk `model_intelligence` write (the models_dev_tier rebuild that follows a
+ * capabilities sync) bumps the write generation; drop cached hits and the
+ * capability snapshot so the next lookup reads the refreshed rows.
+ */
+function syncWithWriteGeneration(): void {
+  const generation = getModelIntelligenceWriteGeneration();
+  if (generation === _cachedWriteGeneration) return;
+  _cachedWriteGeneration = generation;
+  _intelligenceCache.clear();
+  _capabilitiesCache = null;
+}
 
 function queryModelIntelligence(model: string, category: string, source: string): number | null {
+  syncWithWriteGeneration();
   const cacheKey = `${model}:${category}:${source}`;
   if (_intelligenceCache.has(cacheKey)) {
     return _intelligenceCache.get(cacheKey)!;
@@ -222,18 +202,7 @@ function queryModelIntelligence(model: string, category: string, source: string)
 
 let _capabilitiesCache: Record<string, ModelCapRow> | null = null;
 
-interface ModelCapRow {
-  tool_call: boolean | null;
-  reasoning: boolean | null;
-  limit_context: number | null;
-}
-
-function deriveTierFromCapabilities(cap: ModelCapRow): string {
-  if (cap.reasoning === true) return "premium";
-  if (cap.tool_call === true && (cap.limit_context ?? 0) >= 128000) return "standard";
-  if (cap.tool_call === true) return "fast";
-  return "budget";
-}
+type ModelCapRow = TierCapabilityRow;
 
 /**
  * #11508: `model_capabilities` is keyed per (provider, model_id), and the same
@@ -344,8 +313,8 @@ export function getModelsDevTierFitnessWithSource(
   model: string,
   taskType: string
 ): { score: number; source: string } | null {
-  const normalizedModel = model.toLowerCase();
-  const normalizedTask = taskType.toLowerCase();
+  const normalizedModel = model.trim().toLowerCase();
+  const normalizedTask = normalizeTaskCategory(taskType);
 
   // Lifecycle veto runs before every other signal in this layer: a retired id
   // must fall through to the documented neutral baseline, never inherit a
@@ -436,8 +405,8 @@ function matchesAtSegmentBoundary(model: string, pattern: string): boolean {
  * See `matchesAtSegmentBoundary`.
  */
 export function getStaticFitnessTableScore(model: string, taskType: string): number | null {
-  const normalizedModel = model.toLowerCase();
-  const normalizedTask = taskType.toLowerCase();
+  const normalizedModel = model.trim().toLowerCase();
+  const normalizedTask = normalizeTaskCategory(taskType);
   const table = FITNESS_TABLE[normalizedTask] || FITNESS_TABLE.default;
   const sortedEntries = Object.entries(table).sort((a, b) => b[0].length - a[0].length);
   for (const [pattern, score] of sortedEntries) {
@@ -474,8 +443,8 @@ export function getTaskFitnessWithSource(
   model: string,
   taskType: string
 ): { score: number; source: string } {
-  const normalizedModel = model.toLowerCase();
-  const normalizedTask = taskType.toLowerCase();
+  const normalizedModel = model.trim().toLowerCase();
+  const normalizedTask = normalizeTaskCategory(taskType);
   const fitnessRetired = isFitnessRetired(normalizedModel);
 
   if (!fitnessRetired) {
@@ -551,7 +520,9 @@ function lookupInheritedFitness(
 
 export function setUserFitnessOverride(model: string, category: string, score: number): void {
   try {
-    setUserFitnessOverrideEntry(model.toLowerCase(), category.toLowerCase(), score);
+    const normalizedCategory =
+      resolveIntelligenceCategory(category) ?? category.trim().toLowerCase();
+    setUserFitnessOverrideEntry(model.trim().toLowerCase(), normalizedCategory, score);
     invalidateFitnessCache();
   } catch (err) {
     throw new Error(
@@ -562,7 +533,9 @@ export function setUserFitnessOverride(model: string, category: string, score: n
 
 export function clearUserFitnessOverride(model: string, category: string): void {
   try {
-    deleteUserFitnessOverrideEntry(model.toLowerCase(), category.toLowerCase());
+    const normalizedCategory =
+      resolveIntelligenceCategory(category) ?? category.trim().toLowerCase();
+    deleteUserFitnessOverrideEntry(model.trim().toLowerCase(), normalizedCategory);
     invalidateFitnessCache();
   } catch (err) {
     throw new Error(

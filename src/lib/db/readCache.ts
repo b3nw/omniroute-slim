@@ -12,7 +12,10 @@
  *   const settings = await dbCache.getSettings();
  */
 
-import { registerMemoryPressureEvictor } from "@omniroute/open-sse/utils/heapPressure.ts";
+import {
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "@omniroute/open-sse/utils/heapPressure.ts";
 
 type CacheEntry<T> = {
   value: T;
@@ -170,6 +173,9 @@ registerMemoryPressureEvictor("db.readCache", () => {
   for (const cache of allReadCaches()) cache.invalidate();
   stopReadCacheSweep();
 });
+registerMemoryStoreInspector("db.readCache", () => ({
+  entries: allReadCaches().reduce((sum, cache) => sum + cache.size, 0),
+}));
 
 /**
  * Cached wrapper for getSettings.

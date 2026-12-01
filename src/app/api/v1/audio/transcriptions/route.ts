@@ -25,7 +25,7 @@ import {
 import { attachOmniRouteMetaToResponse } from "@/domain/omnirouteResponseMeta";
 import { generateRequestId } from "@/shared/utils/requestId";
 import { getComboByName, getCombos } from "@/lib/db/combos";
-import { getDatabaseSettings } from "@/lib/db/databaseSettings";
+import { getCachedSettings } from "@/lib/db/readCache";
 import { handleComboChat } from "@omniroute/open-sse/services/combo.ts";
 import { log } from "@omniroute/open-sse/utils/logger.ts";
 
@@ -188,9 +188,9 @@ export async function POST(request) {
         try {
           allCombos = await getCombos();
         } catch {}
-        let settings = {};
+        let settings: Record<string, unknown> = {};
         try {
-          settings = getDatabaseSettings();
+          settings = await getCachedSettings();
         } catch {}
 
         return handleComboChat({
@@ -204,6 +204,7 @@ export async function POST(request) {
           allCombos: allCombos as any,
           relayOptions: undefined,
           signal: undefined,
+          endpointPath: "/v1/audio/transcriptions",
         } as any);
       }
     } catch (err) {

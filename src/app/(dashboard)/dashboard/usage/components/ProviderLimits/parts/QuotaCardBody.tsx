@@ -64,9 +64,10 @@ function QuotaRow({ q }: { q: any }) {
   const pct = Math.round(pctRaw);
   const colors = getBarColor(pct);
   const label = q.displayName || formatQuotaLabel(q.name);
+  const rowTitle = q.model ? `${label} (${q.model})` : q.modelKey || q.name;
 
   return (
-    <div className="flex flex-col gap-0.5 py-0.5" title={q.modelKey || q.name}>
+    <div className="flex flex-col gap-0.5 py-0.5" title={rowTitle}>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] text-text-main truncate flex-1 min-w-0">{label}</span>
         <span
@@ -125,9 +126,17 @@ export default function QuotaCardBody({
 
   const visible = topQuotas(quotas, maxVisible, providerId);
   const hidden = Math.max(0, quotas.length - visible.length);
+  const resolvedModel =
+    visible.find((q) => typeof q?.model === "string" && q.model.trim().length > 0)?.model?.trim() ||
+    null;
 
   return (
     <div className="flex flex-col gap-1 px-3 pb-2">
+      {resolvedModel && (
+        <div className="truncate font-mono text-[10px] text-text-muted" title={resolvedModel}>
+          {resolvedModel}
+        </div>
+      )}
       {visible.map((q, i) => (
         <QuotaRow key={`${q.name}-${q.modelKey ?? ""}-${i}`} q={q} />
       ))}

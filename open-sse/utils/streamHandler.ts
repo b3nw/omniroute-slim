@@ -1,5 +1,5 @@
 import type { StreamControllerOptions } from "./streamControllerTypes.ts";
-import { trackPendingRequest } from "@/lib/usageDb";
+import { trackPendingRequest, finalizePendingRequestById } from "@/lib/usageDb";
 import { formatProviderUpperLabel } from "@/lib/display/providerLogLabel";
 import { STREAM_IDLE_TIMEOUT_MS } from "../config/constants.ts";
 import { FORMATS } from "../translator/formats.ts";
@@ -218,6 +218,7 @@ export function createStreamController({
   provider,
   model,
   connectionId,
+  pendingRequestId,
   clientResponseFormat,
   clientAbortSignal,
   allowCompletedToolHandoffGrace = false,
@@ -240,20 +241,45 @@ export function createStreamController({
     );
   };
 
-  const clearPendingRequest = (error?: unknown) => {
-    if (pendingRequestCleared) return;
-    if (
-      error &&
-      typeof error === "object" &&
-      (error as Record<string, unknown>)[PENDING_REQUEST_CLEARED_MARKER] === true
-    ) {
-      pendingRequestCleared = true;
-      return;
+  const finalizePendingByRequestId = (
+    error?: unknown,
+    overrideMetadata?: {
+      status?: number;
+      error?: string;
+      errorCode?: string;
+      skipArtifactEnrichment?: boolean;
     }
+  ): boolean => {
+    if (!pendingRequestId) return false;
+    const finalized = finalizePendingRequestById(
+      pendingRequestId,
+      overrideMetadata ??
+        (error
+          ? {
+              status: getErrorStatusCode(error),
+              error: getErrorMessage(error),
+              skipArtifactEnrichment: true,
+            }
+          : { status: 499, error: "Stream ended without completion", skipArtifactEnrichment: true })
+    );
+    return finalized || Boolean(connectionId);
+  };
 
+  const clearPendingRequest = (
+    error?: unknown,
+    overrideMetadata?: {
+      status?: number;
+      error?: string;
+      errorCode?: string;
+      skipArtifactEnrichment?: boolean;
+    }
+  ) => {
+    if (pendingRequestCleared) return;
     pendingRequestCleared = true;
-    if (!model && !provider && !connectionId) return;
+    if (isPendingRequestClearedError(error)) return;
     try {
+      if (finalizePendingByRequestId(error, overrideMetadata)) return;
+      if (!model && !provider && !connectionId) return;
       trackPendingRequest(model || "", provider || "", connectionId ?? null, false);
     } catch (e) {
       console.error(
@@ -296,10 +322,18 @@ export function createStreamController({
 
     isConnected: () => !disconnected,
 
+    isPendingRequestCleared: () => pendingRequestCleared,
+    markPendingRequestCleared: () => {
+      pendingRequestCleared = true;
+    },
+    finalizePendingAfterTerminal: () =>
+      clearPendingRequest(undefined, { status: 200, skipArtifactEnrichment: true }),
+
     // Call when client disconnects
     handleDisconnect: (reason = "client_closed") => {
       if (disconnected) return;
       if (clientTerminalSeen) {
+        controller.finalizePendingAfterTerminal();
         controller.handleComplete();
         return;
       }
@@ -307,10 +341,6 @@ export function createStreamController({
       cleanupClientAbortListener();
 
       logStream(`disconnect: ${reason}`);
-
-      // Decrement pending request counter — the TransformStream flush() won't
-      // fire when the client aborts mid-stream, so we must clean up here.
-      clearPendingRequest();
 
       const deferUpstreamAbort =
         allowCompletedToolHandoffGrace &&
@@ -323,9 +353,18 @@ export function createStreamController({
         abortController.abort(reason);
       }
 
+      // Decrement pending request counter — the TransformStream flush() won't
+      // fire when the client aborts mid-stream — unless onDisconnect returns true,
+      // meaning it already finalized this request's pending entry itself.
+      let handled = false;
       try {
-        onDisconnect?.({ reason, duration: Date.now() - startTime });
+        handled = onDisconnect?.({ reason, duration: Date.now() - startTime }) === true;
       } finally {
+        if (!handled) {
+          clearPendingRequest();
+        } else {
+          pendingRequestCleared = true;
+        }
         releaseRequestCallbacks(deferUpstreamAbort);
       }
     },
@@ -766,6 +805,7 @@ export function createDisconnectAwareStream(transformStream, streamController) {
           }
 
           if (clientTerminalSeen) {
+            streamController.finalizePendingAfterTerminal?.();
             streamController.handleComplete();
             try {
               controller.close();
@@ -807,6 +847,7 @@ export function createDisconnectAwareStream(transformStream, streamController) {
         const deferCompletedToolHandoff =
           streamController.shouldDeferCompletedToolHandoff?.() === true;
         if (clientTerminalSeen) {
+          streamController.finalizePendingAfterTerminal?.();
           streamController.handleComplete();
         } else {
           streamController.handleDisconnect(reason || "cancelled");
@@ -868,16 +909,23 @@ export function pipeWithDisconnect(
   // callbacks should fire once per error.
   let stallFired = false;
 
+  let stallDisarmed = false;
   const clearStall = () => {
     if (stallTimer) {
       clearTimeout(stallTimer);
       stallTimer = null;
     }
   };
+  const disarmStall = () => {
+    stallDisarmed = true;
+    clearStall();
+  };
   const armStall = () => {
     clearStall();
+    if (stallDisarmed) return;
     stallTimer = setTimeout(() => {
       stallTimer = null;
+      if (stallDisarmed) return;
       stallFired = true;
       const stallError = new Error("stream stall timeout");
       // Notify the controller (onError callback + pending-request cleanup).
@@ -901,7 +949,10 @@ export function pipeWithDisconnect(
         console.debug(`[STREAM-HANDLER] stall watchdog abort failed:`, e);
       }
     }, stallTimeoutMs);
+    (stallTimer as { unref?: () => void })?.unref?.();
   };
+
+  streamController.signal?.addEventListener?.("abort", disarmStall, { once: true });
 
   // Wrap controller so every termination path clears the stall timer.
   // Without this, abort/complete/error/disconnect paths leave the timer armed
@@ -909,11 +960,11 @@ export function pipeWithDisconnect(
   const wrappedController: StreamController = {
     ...streamController,
     handleComplete: () => {
-      clearStall();
+      disarmStall();
       streamController.handleComplete();
     },
     handleError: (e: unknown) => {
-      clearStall();
+      disarmStall();
       // Watchdog already fired its own handleError — the inner pull() catch
       // sees the same error propagated through the pipeline; suppress the
       // duplicate to keep onError callbacks single-fire.
@@ -921,11 +972,11 @@ export function pipeWithDisconnect(
       streamController.handleError(e);
     },
     handleDisconnect: (reason?: string) => {
-      clearStall();
+      disarmStall();
       streamController.handleDisconnect(reason);
     },
     abort: () => {
-      clearStall();
+      disarmStall();
       streamController.abort();
     },
   };
@@ -944,7 +995,10 @@ export function pipeWithDisconnect(
       controller.enqueue(chunk);
     },
     flush() {
-      clearStall();
+      disarmStall();
+    },
+    cancel() {
+      disarmStall();
     },
   });
 

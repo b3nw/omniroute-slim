@@ -29,6 +29,10 @@ import {
 } from "@omniroute/open-sse/services/antigravityHeaders.ts";
 import { getGeminiCliAuthHeaders } from "@omniroute/open-sse/services/geminiCliDiscovery.ts";
 import {
+  getMistralVibeClientVersion,
+  getMistralVibeUserAgent,
+} from "@omniroute/open-sse/config/mistralVibeClient.ts";
+import {
   CLIENT_VERSION_AUTO_DETECT_FEEDS,
   CLIENT_VERSION_PRODUCTS,
   getActiveClientVersion,
@@ -53,6 +57,7 @@ export const CLIENT_VERSION_PRODUCT_LABELS: Record<ClientVersionProduct, string>
   codex: "OpenAI Codex",
   antigravity: "Google Antigravity",
   "gemini-cli": "Google Gemini CLI",
+  "mistral-vibe": "Mistral Vibe CLI",
 };
 
 /** Host env overrides that sit between the dynamic registry and the compiled pin. */
@@ -61,6 +66,7 @@ const ENV_OVERRIDE_NAMES: Record<ClientVersionProduct, string | null> = {
   codex: "CODEX_CLIENT_VERSION",
   antigravity: null,
   "gemini-cli": "GEMINI_CLI_UA_VERSION",
+  "mistral-vibe": "MISTRAL_VIBE_CLI_VERSION",
 };
 
 export type ActiveVersionSource = "manual" | "automatic" | "env" | "default";
@@ -405,6 +411,8 @@ export function getClientWirePreview(product: ClientVersionProduct): Record<stri
       };
     case "gemini-cli":
       return { "User-Agent": getGeminiCliAuthHeaders("preview")["User-Agent"] };
+    case "mistral-vibe":
+      return { "User-Agent": getMistralVibeUserAgent() };
   }
 }
 
@@ -418,6 +426,8 @@ function getActiveVersion(product: ClientVersionProduct): string {
       return getActiveAntigravityVersion();
     case "gemini-cli":
       return getActiveGeminiCliVersion();
+    case "mistral-vibe":
+      return getMistralVibeClientVersion();
   }
 }
 

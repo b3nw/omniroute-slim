@@ -67,6 +67,12 @@ export const ENDPOINT_CATEGORIES: readonly EndpointCategory[] = [
     prefixes: ["/v1/rerank"],
   },
   {
+    id: "decisions",
+    label: "Decisions",
+    description: "Typed decisions: System One (Jev), OpenAI and Gemini Decisions",
+    prefixes: ["/v1/systemone", "/v1/decisions"],
+  },
+  {
     id: "models",
     label: "Models",
     description: "List available models (read-only)",
@@ -119,13 +125,38 @@ const SORTED_PREFIXES: readonly { prefix: string; categoryId: string }[] =
     cat.prefixes.map((prefix) => ({ prefix, categoryId: cat.id }))
   ).sort((a, b) => b.prefix.length - a.prefix.length);
 
+/** Root aliases next.config.mjs rewrites onto `/api/v1/*` (same list as server/authz/classify). */
+const ROOT_CLIENT_ALIASES = ["/chat/completions", "/responses", "/models"];
+
+function isPathOrChild(path: string, prefix: string): boolean {
+  return path === prefix || path.startsWith(prefix + "/");
+}
+
+/**
+ * Fold every URL form Next.js dispatches to a `/api/v1/*` handler onto `/v1/*`: the
+ * `/api/v1/…` route path, the `/v1/v1/…` double prefix, any casing of those control segments
+ * (rewrites match case-insensitively), `/codex` and the root aliases. A form left unfolded
+ * resolves to no category and would skip a key's `allowedEndpoints` list. Management paths
+ * (`/api/keys`, …) stay outside `/v1` and keep resolving to `null`.
+ */
+export function normalizeEndpointPath(pathname: string): string {
+  let path = pathname.toLowerCase().replace(/\/{2,}/g, "/");
+  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+  if (isPathOrChild(path, "/api/v1")) path = path.slice(4);
+  while (isPathOrChild(path, "/v1/v1")) path = path.slice(3);
+  if (isPathOrChild(path, "/codex")) return "/v1/responses";
+  if (ROOT_CLIENT_ALIASES.some((alias) => isPathOrChild(path, alias))) return "/v1" + path;
+  return path;
+}
+
 /**
  * Map a request pathname to its endpoint category ID.
  * Returns `null` if the path doesn't match any category (e.g. management routes).
  */
 export function resolveEndpointCategory(pathname: string): string | null {
+  const path = normalizeEndpointPath(pathname);
   for (const { prefix, categoryId } of SORTED_PREFIXES) {
-    if (pathname === prefix || pathname.startsWith(prefix + "/")) {
+    if (path === prefix || path.startsWith(prefix + "/")) {
       return categoryId;
     }
   }

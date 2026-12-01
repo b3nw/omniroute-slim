@@ -1,5 +1,6 @@
 import { translateResponse, initState } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
+import { mergeCacheCreationFields } from "./cacheWriteUsage.ts";
 import { trackPendingRequest, finalizePendingRequestById, appendRequestLog } from "@/lib/usageDb";
 import { resolveProviderLogLabel } from "@/lib/display/providerLogLabel";
 import {
@@ -96,18 +97,57 @@ import { buildUsageOnlyChunk } from "./usageOnlyChunk.ts";
  */
 export function withBodyTimeout<T>(
   promise: Promise<T>,
-  timeoutMs: number = FETCH_BODY_TIMEOUT_MS
+  timeoutMs: number = FETCH_BODY_TIMEOUT_MS,
+  signal?: AbortSignal | null
 ): Promise<T> {
-  if (timeoutMs <= 0) return promise;
-  let timer: ReturnType<typeof setTimeout>;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const err = new Error(`Response body read timeout after ${timeoutMs}ms`);
-      err.name = "BodyTimeoutError";
-      reject(err);
-    }, timeoutMs);
+  if (signal?.aborted) {
+    promise.catch(() => {});
+    const reason = signal.reason;
+    if (reason instanceof Error) return Promise.reject(reason);
+    const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
+    err.name = "AbortError";
+    return Promise.reject(err);
+  }
+  if (timeoutMs <= 0 && !signal) return promise;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  const racers: Array<Promise<T>> = [promise];
+
+  if (timeoutMs > 0) {
+    racers.push(
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Response body read timeout after ${timeoutMs}ms`);
+          err.name = "BodyTimeoutError";
+          reject(err);
+        }, timeoutMs);
+      })
+    );
+  }
+
+  if (signal) {
+    racers.push(
+      new Promise<never>((_, reject) => {
+        onAbort = () => {
+          const reason = signal.reason;
+          if (reason instanceof Error) {
+            reject(reason);
+            return;
+          }
+          const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    );
+  }
+
+  return Promise.race(racers).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+    if (onAbort && signal) signal.removeEventListener("abort", onAbort);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 export { formatSSE };
@@ -749,12 +789,24 @@ export function createSSEStream(options: StreamOptions = {}) {
 
   let buffer = "";
   let usage: UsageLike | null = null;
+  const mergePassthroughCacheCreationUsage = (value: unknown) => {
+    if (!value) return;
+    const fields = mergeCacheCreationFields(usage, value);
+    if (Object.keys(fields).length > 0) Object.assign((usage ??= {}), fields);
+  };
   /** Passthrough (OpenAI CC shape): saw tool_calls in stream before finish_reason */
   let passthroughHasToolCalls = false;
-  /** Passthrough: whether a chunk with non-null finish_reason was seen (#7800) */
-  let passthroughSawFinishReason = false;
-  /** Passthrough: accumulate tool_calls deltas for call log responseBody */
+  /** Passthrough: every choice index seen, and those that carried a finish_reason (#7800). */
+  const passthroughSeenChoiceIndexes = new Set<number>();
+  const passthroughFinishedChoiceIndexes = new Set<number>();
+  /** Passthrough: accumulate choice-0 tool_calls deltas for call log responseBody */
   const passthroughToolCalls = new Map<string, ToolCall>();
+  /** Passthrough: tool-call slots opened so far, keyed `c<choice>:…` across every choice. */
+  const passthroughSeenToolCallKeys = new Set<string>();
+  /** Passthrough: slots whose opener id was synthesized (#4992); later ids are dropped. */
+  const passthroughSynthesizedToolCallKeys = new Set<string>();
+  /** Passthrough: every choice index that carried `delta.tool_calls` (per-choice finish). */
+  const passthroughToolCallChoiceIndexes = new Set<number>();
   let passthroughToolCallSeq = 0;
   const allowedToolNames = extractAllowedToolNames(body);
   let skipPassthroughEvent = false;
@@ -825,6 +877,109 @@ export function createSSEStream(options: StreamOptions = {}) {
   let lastToolCallChunkTime: number | null = null;
   let toolFinishTime: number | null = null;
   let contentAfterToolSeen = false;
+
+  // Passthrough OpenAI `delta.tool_calls` normalization shared by EVERY emission
+  // site (transform line, multi-line EOF tail, single-line EOF tail) so none can
+  // bypass it: coerce ids, synthesize a missing opener id (9router #4992), drop
+  // late upstream ids on synthesized slots, and accumulate deltas for the call log.
+  // Slots are scoped per `choice.index` (n > 1); only choice 0 feeds the call log.
+  const normalizePassthroughOpenAIToolCalls = (parsed: JsonRecord, timestamp?: number): boolean => {
+    if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) return false;
+    let coerced = false;
+    for (let i = 0; i < parsed.choices.length; i++) {
+      const choice = parsed.choices[i] as JsonRecord | undefined;
+      if (!choice || typeof choice !== "object" || Array.isArray(choice)) continue;
+      const delta = asRecord(choice.delta);
+      if (!Array.isArray(delta.tool_calls) || delta.tool_calls.length === 0) continue;
+      const choiceIndex = Number.isInteger(choice.index) ? (choice.index as number) : i;
+      passthroughToolCallChoiceIndexes.add(choiceIndex);
+      if (choiceIndex === 0) passthroughHasToolCalls = true;
+      lastToolCallChunkTime = timestamp ?? Date.now();
+      for (const item of delta.tool_calls as unknown[]) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const tc = item as JsonRecord;
+        if (tc.id != null && typeof tc.id !== "string") {
+          tc.id = String(tc.id);
+          coerced = true;
+        }
+        const fn = asRecord(tc.function);
+        // Key by index first — id only appears on the first delta in OpenAI streaming
+        let key: string;
+        if (Number.isInteger(tc.index)) key = `c${choiceIndex}:idx:${tc.index}`;
+        else if (tc.id != null && tc.id !== "") key = `c${choiceIndex}:id:${tc.id}`;
+        else key = `c${choiceIndex}:seq:${++passthroughToolCallSeq}`;
+        const deltaArgs = typeof fn.arguments === "string" ? fn.arguments : "";
+        if (!passthroughSeenToolCallKeys.has(key)) {
+          // A fragment that opens a new slot must carry an id — strict
+          // OpenAI-compatible clients (@ai-sdk/openai-compatible) throw
+          // "Expected 'id' to be a string." otherwise.
+          if (tc.id == null || tc.id === "") {
+            tc.id = `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+            coerced = true;
+            passthroughSynthesizedToolCallKeys.add(key);
+          }
+          passthroughSeenToolCallKeys.add(key);
+          if (choiceIndex !== 0) continue;
+          passthroughToolCalls.set(key, {
+            id: String(tc.id),
+            index: Number.isInteger(tc.index) ? (tc.index as number) : passthroughToolCalls.size,
+            type: typeof tc.type === "string" && tc.type ? tc.type : "function",
+            function: { name: typeof fn.name === "string" ? fn.name : "", arguments: deltaArgs },
+          });
+          continue;
+        }
+        const synthesized = passthroughSynthesizedToolCallKeys.has(key);
+        if (synthesized && "id" in tc) {
+          // A late upstream id would make concatenating clients see
+          // `<synthesized><upstream>`: keep only the opener's id.
+          delete tc.id;
+          coerced = true;
+        }
+        const existing = choiceIndex === 0 ? passthroughToolCalls.get(key) : undefined;
+        if (!existing) continue;
+        if (!synthesized && tc.id) existing.id = existing.id || String(tc.id);
+        if (typeof fn.name === "string" && fn.name && !existing.function.name)
+          existing.function.name = fn.name;
+        existing.function.arguments += deltaArgs;
+      }
+    }
+    return coerced;
+  };
+
+  // Per-choice `finish_reason` normalization shared by the same three emission sites, always
+  // run after normalizePassthroughOpenAIToolCalls: a choice that carried tool calls finishes
+  // with "tool_calls"; a choice's finish (even an EOF tail's) suppresses flush()'s synthetic
+  // finish for that choice only, so an n > 1 stream never leaves another choice unfinished.
+  const normalizePassthroughOpenAIFinishReason = (
+    parsed: JsonRecord
+  ): { changed: boolean; sawFinishReason: boolean; sawToolCallFinish: boolean } => {
+    if (!Array.isArray(parsed.choices)) {
+      return { changed: false, sawFinishReason: false, sawToolCallFinish: false };
+    }
+    let changed = false;
+    let sawFinishReason = false;
+    let sawToolCallFinish = false;
+    for (let i = 0; i < parsed.choices.length; i++) {
+      const choice = parsed.choices[i] as JsonRecord | undefined;
+      if (!choice || typeof choice !== "object" || Array.isArray(choice)) continue;
+      const choiceIndex = Number.isInteger(choice.index) ? (choice.index as number) : i;
+      passthroughSeenChoiceIndexes.add(choiceIndex);
+      if (!choice.finish_reason) continue;
+      sawFinishReason = true;
+      passthroughFinishedChoiceIndexes.add(choiceIndex);
+      const choiceSawToolCalls =
+        passthroughToolCallChoiceIndexes.has(choiceIndex) ||
+        (choiceIndex === 0 && passthroughHasToolCalls);
+      if (choiceSawToolCalls) {
+        sawToolCallFinish = true;
+        if (choice.finish_reason !== "tool_calls") {
+          choice.finish_reason = "tool_calls";
+          changed = true;
+        }
+      }
+    }
+    return { changed, sawFinishReason, sawToolCallFinish };
+  };
 
   // Cross-request tool latency: fingerprint the session from the request body
   // so Request 2 can pick up the tool-finish timestamp left by Request 1.
@@ -1005,15 +1160,18 @@ export function createSSEStream(options: StreamOptions = {}) {
   };
 
   let pendingRequestClearedByStream = false;
-  const clearPendingRequestFromStream = () => {
-    if (pendingRequestClearedByStream) return;
+  const clearPendingRequestFromStream = (
+    metadata: { status: number; error: string; skipArtifactEnrichment?: boolean } = {
+      status: 500,
+      error: "Stream ended without completion",
+      skipArtifactEnrichment: true,
+    }
+  ) => {
+    if (pendingRequestClearedByStream || pendingOwnershipHandedOff) return;
     pendingRequestClearedByStream = true;
     if (pendingRequestId) {
-      finalizePendingRequestById(pendingRequestId, {
-        status: 500,
-        error: "Stream ended without completion",
-      });
-    } else {
+      finalizePendingRequestById(pendingRequestId, metadata);
+    } else if (model || provider || connectionId) {
       trackPendingRequest(model, provider, connectionId, false);
     }
   };
@@ -1450,7 +1608,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                   // Responses SSE: only extract usage, forward payload as-is
                   const extracted = extractUsage(parsed);
                   if (extracted) {
-                    usage = extracted;
+                    usage = { ...extracted, ...mergeCacheCreationFields(usage, extracted) };
                   }
                   // Keep generic Responses deltas for fallback usage estimates,
                   // but only visible text deltas may become assistant content in
@@ -1716,6 +1874,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                     if (!usage) usage = {};
                     const u = usage;
                     const eu = extracted as UsageTokenRecord;
+                    Object.assign(u, mergeCacheCreationFields(u, extracted));
                     if (eu.prompt_tokens > 0) u.prompt_tokens = eu.prompt_tokens;
                     if (eu.completion_tokens > 0) u.completion_tokens = eu.completion_tokens;
                     if (eu.total_tokens > 0) u.total_tokens = eu.total_tokens;
@@ -1806,7 +1965,10 @@ export function createSSEStream(options: StreamOptions = {}) {
                           }
                         }
                       }
-                      usage = emptyChoicesUsage;
+                      usage = {
+                        ...emptyChoicesUsage,
+                        ...mergeCacheCreationFields(usage, emptyChoicesUsage),
+                      };
                       passthroughForwardedUsage = true;
                       output = `data: ${JSON.stringify(parsed)}\n\n`;
                       injectedUsage = true;
@@ -1843,6 +2005,9 @@ export function createSSEStream(options: StreamOptions = {}) {
                   const hadArrayContent = Array.isArray(rawDelta?.content);
                   const hadReasoningAlias = hasUnsupportedReasoningSignal(rawDelta);
 
+                  // Client sanitization may remove diagnostic status fields.
+                  // Capture provider evidence first without changing token totals.
+                  mergePassthroughCacheCreationUsage(extractUsage(parsed));
                   parsed = sanitizeStreamingChunk(parsed);
                   if (
                     parsed &&
@@ -1862,9 +2027,11 @@ export function createSSEStream(options: StreamOptions = {}) {
 
                   const delta = parsed.choices?.[0]?.delta;
                   let textualToolCallConverted = false;
-                  let toolCallIdCoerced = false;
                   let splitMixedReasoningContent = false;
                   const thinkParsed = applyThinkTag(thinkState, delta);
+                  // T18 / #4992: normalize tool_calls BEFORE the reasoning split so no
+                  // frame can carry an unsynthesized opener id or a late upstream id.
+                  const toolCallIdCoerced = normalizePassthroughOpenAIToolCalls(parsed, now);
 
                   // Split combined reasoning+content deltas into separate SSE events.
                   // Standard OpenAI streaming never mixes both fields in one delta;
@@ -1875,16 +2042,18 @@ export function createSSEStream(options: StreamOptions = {}) {
                     // structuredClone — the original `parsed` is a JSON-derived
                     // object so spreading preserves every field while skipping
                     // the deep-clone overhead (GC pressure, polyfill fallback).
+                    // tool_calls ride only on the content frame (no duplicated args), and
+                    // so do choices[1+]: the reasoning frame carries choice 0 alone.
+                    const {
+                      content: _splitContent,
+                      tool_calls: _splitToolCalls,
+                      ...reasoningDelta
+                    } = parsed.choices[0].delta;
                     const reasoningChunk = {
                       ...parsed,
                       usage: undefined,
                       choices: [
-                        {
-                          ...parsed.choices[0],
-                          delta: { ...parsed.choices[0].delta, content: undefined },
-                          finish_reason: null,
-                        },
-                        ...parsed.choices.slice(1),
+                        { ...parsed.choices[0], delta: reasoningDelta, finish_reason: null },
                       ],
                     };
                     const rOutput = `data: ${JSON.stringify(reasoningChunk)}\n\n`;
@@ -1908,49 +2077,6 @@ export function createSSEStream(options: StreamOptions = {}) {
                     thinkParsed ||
                     hadReasoningAlias ||
                     (delta?.content === "" && delta?.reasoning_content);
-
-                  // T18: Track if we saw tool calls & accumulate for call log
-                  if (delta?.tool_calls && delta.tool_calls.length > 0) {
-                    passthroughHasToolCalls = true;
-                    lastToolCallChunkTime = now;
-                    for (const tc of delta.tool_calls) {
-                      // Note: sanitizeStreamingChunk above already coerces non-string
-                      // tool_call IDs, but this defensive check catches edge cases
-                      // where sanitize didn't run (e.g. flush path shortcuts).
-                      if (tc?.id != null && typeof tc.id !== "string") {
-                        tc.id = String(tc.id);
-                        toolCallIdCoerced = true;
-                      }
-                      // Key by index first — id only appears on the first delta in OpenAI streaming
-                      let key: string;
-                      if (Number.isInteger(tc?.index)) {
-                        key = `idx:${tc.index}`;
-                      } else if (tc?.id != null) {
-                        key = `id:${tc.id}`;
-                      } else {
-                        key = `seq:${++passthroughToolCallSeq}`;
-                      }
-                      const existing = passthroughToolCalls.get(key);
-                      const deltaArgs =
-                        typeof tc?.function?.arguments === "string" ? tc.function.arguments : "";
-                      if (!existing) {
-                        passthroughToolCalls.set(key, {
-                          id: tc?.id != null ? String(tc.id) : null,
-                          index: Number.isInteger(tc?.index) ? tc.index : passthroughToolCalls.size,
-                          type: tc?.type || "function",
-                          function: {
-                            name: tc?.function?.name || "",
-                            arguments: deltaArgs,
-                          },
-                        });
-                      } else {
-                        if (tc?.id) existing.id = existing.id || String(tc.id);
-                        if (tc?.function?.name && !existing.function.name)
-                          existing.function.name = tc.function.name;
-                        existing.function.arguments += deltaArgs;
-                      }
-                    }
-                  }
 
                   const content = delta?.content;
                   if (typeof content === "string") {
@@ -1991,10 +2117,12 @@ export function createSSEStream(options: StreamOptions = {}) {
 
                   const extracted = extractUsage(parsed);
                   if (extracted) {
-                    usage = extracted;
+                    usage = { ...extracted, ...mergeCacheCreationFields(usage, extracted) };
                   }
 
-                  const isFinishChunk = parsed.choices?.[0]?.finish_reason;
+                  // T18: per-choice finish_reason -> 'tool_calls' when that choice used tools.
+                  const finishNormalized = normalizePassthroughOpenAIFinishReason(parsed);
+                  const isFinishChunk = finishNormalized.sawFinishReason;
 
                   // Remember the upstream chat-completion id so the flush-time
                   // usage-only chunk carries the stream's real id.
@@ -2004,24 +2132,14 @@ export function createSSEStream(options: StreamOptions = {}) {
                     passthroughLastChatId = String(parsed.id);
                   }
 
-                  if (isFinishChunk) {
-                    passthroughSawFinishReason = true;
-                  }
-
-                  if (isFinishChunk && passthroughHasToolCalls) {
+                  if (finishNormalized.sawToolCallFinish) {
                     toolFinishTime = now;
                     try {
                       markToolFinish(sessionId);
                     } catch {} // best-effort bookkeeping write — a miss just skips latency correlation
                   }
 
-                  // T18: Normalize finish_reason to 'tool_calls' if tool calls were used
-                  if (
-                    isFinishChunk &&
-                    passthroughHasToolCalls &&
-                    parsed.choices[0].finish_reason !== "tool_calls"
-                  ) {
-                    parsed.choices[0].finish_reason = "tool_calls";
+                  if (finishNormalized.changed) {
                     // If we modify it, we must output the modified object
                     // (injectedUsage doubles as the "output already rewritten" latch).
                     output = `data: ${JSON.stringify(parsed)}\n\n`;
@@ -2285,6 +2403,7 @@ export function createSSEStream(options: StreamOptions = {}) {
             } else {
               const su = state.usage as Record<string, number>;
               const eu = extracted as Record<string, number>;
+              Object.assign(su, mergeCacheCreationFields(su, extracted));
               if (eu.prompt_tokens > 0) su.prompt_tokens = eu.prompt_tokens;
               if (eu.completion_tokens > 0) su.completion_tokens = eu.completion_tokens;
               if (eu.total_tokens > 0) su.total_tokens = eu.total_tokens;
@@ -2371,8 +2490,12 @@ export function createSSEStream(options: StreamOptions = {}) {
                 passthroughResponsesId = value;
               },
               setUsage: (value: unknown) => {
-                usage = value as UsageTokenRecord;
+                usage = {
+                  ...(value as UsageTokenRecord),
+                  ...mergeCacheCreationFields(usage, value),
+                };
               },
+              mergeCacheCreationUsage: mergePassthroughCacheCreationUsage,
               addTotalContentLength: (value: number) => {
                 totalContentLength += value;
               },
@@ -2408,6 +2531,10 @@ export function createSSEStream(options: StreamOptions = {}) {
                 ]) as JsonRecord,
               restoreOpenAIToolNames: (parsed: JsonRecord) =>
                 restoreOpenAIToolNames(parsed, toolNameMap),
+              normalizeOpenAIToolCalls: (parsed: JsonRecord) =>
+                normalizePassthroughOpenAIToolCalls(parsed),
+              normalizeOpenAIFinishReason: (parsed: JsonRecord) =>
+                normalizePassthroughOpenAIFinishReason(parsed).changed,
             };
 
             for (const line of normalizedTailLines) {
@@ -2429,6 +2556,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                 providerPayloadCollector.push(bufferedPayload);
                 if (sanitizeUsagePayloadForRequest(bufferedPayload, body, clientResponseFormat))
                   output = `data: ${JSON.stringify(bufferedPayload)}\n\n`;
+                mergePassthroughCacheCreationUsage(extractUsage(bufferedPayload));
                 if (
                   shouldInjectClaudeEmptyResponseBeforeCurrentEvent(
                     claudeEmptyResponseLifecycle,
@@ -2441,7 +2569,6 @@ export function createSSEStream(options: StreamOptions = {}) {
                 if (isClaudeEventPayload(bufferedPayload)) {
                   updateClaudeEmptyResponseLifecycle(claudeEmptyResponseLifecycle, bufferedPayload);
                 }
-                clientPayloadCollector.push(bufferedPayload);
                 // Normalize numeric IDs for final buffered data: chunk (same as transform path)
                 if (typeof bufferedPayload === "object" && !Array.isArray(bufferedPayload)) {
                   const flushedParsed = bufferedPayload as JsonRecord;
@@ -2456,17 +2583,20 @@ export function createSSEStream(options: StreamOptions = {}) {
                       output = `data: ${JSON.stringify(flushedParsed)}\n\n`;
                     }
                   } else if (!isClaude) {
-                    const { changed: flushChanged, hasFinishReason } =
-                      normalizeFinalOpenAIStreamChunk(flushedParsed, toolNameMap);
-                    // #7800: track finish_reason in the flush path too, so a
-                    // final chunk without trailing newline still suppresses the
-                    // synthetic finish_reason synthesis.
-                    if (hasFinishReason) passthroughSawFinishReason = true;
-                    if (flushChanged) {
+                    const { changed: flushChanged } = normalizeFinalOpenAIStreamChunk(
+                      flushedParsed,
+                      toolNameMap
+                    );
+                    const toolCallsNormalized = normalizePassthroughOpenAIToolCalls(flushedParsed);
+                    // #7800: the shared finish normalizer also records the finish, so a final
+                    // chunk without trailing newline suppresses the synthetic finish_reason.
+                    const finishNormalized = normalizePassthroughOpenAIFinishReason(flushedParsed);
+                    if (flushChanged || toolCallsNormalized || finishNormalized.changed) {
                       output = `data: ${JSON.stringify(flushedParsed)}\n\n`;
                     }
                   }
                 }
+                clientPayloadCollector.push(bufferedPayload);
               }
               if (!bufferedLine) output = passthroughEventPrefix.flush() || output;
               output = passthroughEventPrefix.prefixData(output, buffer);
@@ -2519,6 +2649,7 @@ export function createSSEStream(options: StreamOptions = {}) {
               }
               reqLogger?.appendConvertedChunk?.(flushOutput);
               forward(controller, encoder.encode(flushOutput));
+              passthroughSeenChoiceIndexes.add(0);
               passthroughAccumulatedContent = appendBoundedText(
                 passthroughAccumulatedContent,
                 passthroughBufferedTextualToolCallContent
@@ -2536,6 +2667,7 @@ export function createSSEStream(options: StreamOptions = {}) {
               clientPayloadCollector.push(thinkFlush.syntheticChunk);
               reqLogger?.appendConvertedChunk?.(thinkFlush.flushOutput);
               forward(controller, encoder.encode(thinkFlush.flushOutput));
+              passthroughSeenChoiceIndexes.add(0);
             }
 
             // Estimate usage if provider didn't return valid usage
@@ -2559,13 +2691,27 @@ export function createSSEStream(options: StreamOptions = {}) {
               // chunk carrying a non-null finish_reason. OpenAI spec requires the
               // terminal chunk to include finish_reason (e.g. "stop"); strict clients
               // (pi CLI) reject the stream with "Stream ended without finish_reason".
-              // Synthesize a terminal chunk when the upstream omitted one.
-              if (shouldEmitDoneTerminator && !passthroughSawFinishReason) {
+              // Synthesize a terminal chunk for every choice the upstream left unfinished
+              // (n > 1: one choice's finish must not hide another's missing one).
+              const unfinishedChoiceIndexes = !shouldEmitDoneTerminator
+                ? []
+                : passthroughSeenChoiceIndexes.size > 0
+                  ? [...passthroughSeenChoiceIndexes]
+                      .filter((idx) => !passthroughFinishedChoiceIndexes.has(idx))
+                      .sort((a, b) => a - b)
+                  : passthroughFinishedChoiceIndexes.size === 0
+                    ? [0]
+                    : [];
+              for (const choiceIndex of unfinishedChoiceIndexes) {
+                const choiceSawToolCalls =
+                  passthroughToolCallChoiceIndexes.has(choiceIndex) ||
+                  (choiceIndex === 0 && passthroughHasToolCalls);
                 const syntheticFinishChunk = buildSyntheticChatChunk(
                   passthroughResponsesId,
                   model,
                   {},
-                  passthroughHasToolCalls ? "tool_calls" : "stop"
+                  choiceSawToolCalls ? "tool_calls" : "stop",
+                  choiceIndex
                 );
                 const finishOutput = `data: ${JSON.stringify(syntheticFinishChunk)}\n\n`;
                 reqLogger?.appendConvertedChunk?.(finishOutput);
@@ -2731,6 +2877,7 @@ export function createSSEStream(options: StreamOptions = {}) {
                 } else {
                   const su = state.usage as Record<string, number>;
                   const eu = extracted as Record<string, number>;
+                  Object.assign(su, mergeCacheCreationFields(su, extracted));
                   if (eu.prompt_tokens > 0) su.prompt_tokens = eu.prompt_tokens;
                   if (eu.completion_tokens > 0) su.completion_tokens = eu.completion_tokens;
                   if (eu.total_tokens > 0) su.total_tokens = eu.total_tokens;
@@ -3059,6 +3206,16 @@ export function createSSEStream(options: StreamOptions = {}) {
       },
       cancel(reason) {
         clearIdleTimer();
+        if (pendingRequestId && !rawOnComplete && !rawOnFailure) {
+          clearPendingRequestFromStream({
+            status: 499,
+            error:
+              typeof reason === "string" && reason.trim().length > 0
+                ? `Stream cancelled: ${reason}`
+                : "Stream cancelled",
+            skipArtifactEnrichment: true,
+          });
+        }
       },
     },
     { highWaterMark: 16384 },

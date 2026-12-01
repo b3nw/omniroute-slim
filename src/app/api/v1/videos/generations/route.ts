@@ -5,15 +5,13 @@ import {
   getProviderCredentialsWithQuotaPreflight,
   clearRecoveredProviderState,
 } from "@/sse/services/auth";
+import { dispatchMediaOnConnection } from "@/sse/services/mediaConnectionDispatch";
 import { getVideoProvider } from "@omniroute/open-sse/config/videoRegistry.ts";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
 import * as log from "@/sse/utils/logger";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
-import {
-  isAllRateLimitedCredentials,
-  rateLimitedProviderResponse,
-} from "@/app/api/v1/_shared/rateLimit";
+import { rateLimitedProviderResponse } from "@/app/api/v1/_shared/rateLimit";
 import {
   failedMediaGenerationResponse,
   isMediaGenerationFailure,
@@ -25,12 +23,25 @@ import {
 import type { MediaGenerationResultLike } from "@/app/api/v1/_shared/mediaGenerationRoute";
 import { getSpecialtyModelsResponse } from "@/app/api/v1/_shared/specialtyCatalog";
 import {
+  dispatchVideoWithConnectionProxy,
   isVideoPromptOptional,
   resolveLocalOverrideCredentials,
+  resolveScopedVideoCredentialScope,
   resolveVideoModelTarget,
+  validateVideoCredentialsResult,
 } from "@/app/api/v1/_shared/videoModelResolution";
+import type { VideoCredentialsCheck } from "@/app/api/v1/_shared/videoModelResolution";
 
 export const dynamic = "force-dynamic";
+
+function videoCredentialsErrorResponse(
+  provider: string,
+  check: Extract<VideoCredentialsCheck, { ok: false }>
+): Response {
+  return check.rateLimited
+    ? rateLimitedProviderResponse(provider, check.rateLimited)
+    : errorResponse(check.status, check.error);
+}
 
 /**
  * Handle CORS preflight
@@ -100,6 +111,12 @@ async function postHandler(request, context) {
   // Parse model to get provider — checks the built-in registry, then custom
   // OpenAI-compatible provider nodes tagged with the "videos" endpoint.
   const resolvedTarget = await resolveVideoModelTarget(body.model);
+  if (resolvedTarget.blockedByDisabledHost) {
+    return errorResponse(
+      HTTP_STATUS.BAD_REQUEST,
+      `No active connection for video provider: ${resolvedTarget.blockedProvider}`
+    );
+  }
   const { provider, model: requestedModel, isCustomModel } = resolvedTarget;
   if (!provider) {
     return errorResponse(
@@ -116,50 +133,69 @@ async function postHandler(request, context) {
   // Check provider config for auth bypass
   const providerConfig = getVideoProvider(provider);
 
+  // Every credential lookup stays inside the API key's allowedConnections ∩ the synced
+  // target's hosts; a disjoint scope is rejected before any lookup or dispatch.
+  const scope = resolveScopedVideoCredentialScope({
+    apiKeyAllowedConnections: policy.apiKeyInfo?.allowedConnections,
+    targetAllowedConnectionIds: resolvedTarget.allowedConnectionIds,
+  });
+  if (scope.denied) return errorResponse(HTTP_STATUS.BAD_REQUEST, scope.reason);
+
   // Get credentials — skip for local providers (authType: "none").
   // Google Flow has no standalone connection: it reuses the Antigravity Google
   // OAuth credential (resolveVideoCredentialProvider maps googleflow → antigravity).
   let credentials = null;
   if (providerConfig && providerConfig.authType !== "none") {
     credentials = await getProviderCredentialsWithQuotaPreflight(
-      resolveVideoCredentialProvider(provider)
+      resolveVideoCredentialProvider(provider),
+      null,
+      scope.allowedConnections
     );
-    if (!credentials) {
-      return errorResponse(
-        HTTP_STATUS.BAD_REQUEST,
-        `No credentials for video provider: ${provider}`
-      );
-    }
-    if (isAllRateLimitedCredentials(credentials)) {
-      return rateLimitedProviderResponse(provider, credentials);
-    }
+    const check = validateVideoCredentialsResult(provider, credentials);
+    if (!check.ok) return videoCredentialsErrorResponse(provider, check);
   } else if (isCustomModel) {
     credentials = await getProviderCredentialsWithQuotaPreflight(
       provider,
       null,
-      null,
-      requestedModel
+      scope.allowedConnections,
+      requestedModel,
+      { surface: "videos" }
     );
-    if (!credentials) {
-      return errorResponse(
-        HTTP_STATUS.BAD_REQUEST,
-        `No credentials for custom video provider: ${provider}`
-      );
-    }
-    if (isAllRateLimitedCredentials(credentials)) {
-      return rateLimitedProviderResponse(provider, credentials);
-    }
+    const check = validateVideoCredentialsResult(provider, credentials, { custom: true });
+    if (!check.ok) return videoCredentialsErrorResponse(provider, check);
   } else if (providerConfig?.authType === "none") {
-    credentials = await resolveLocalOverrideCredentials(provider);
+    credentials = await resolveLocalOverrideCredentials(provider, scope);
   }
 
-  const result: MediaGenerationResultLike = await withApiKeyContext(() =>
+  // A provider alias (`ollama/x` for ollama-local) must reach upstream as the bare id.
+  const dispatchBody =
+    isCustomModel && requestedModel ? { ...body, model: `${provider}/${requestedModel}` } : body;
+  const generateVideo = (attemptCredentials): Promise<MediaGenerationResultLike> =>
     handleVideoGeneration({
-      body,
-      credentials,
+      body: dispatchBody,
+      credentials: attemptCredentials,
       log,
       ...(isCustomModel && { resolvedProvider: provider }),
-    })
+      signal: request.signal,
+    });
+
+  // RenderHour runs a billed job on the connection: bind its proxy and refresh an expiring
+  // OAuth token before anything is submitted, as the images route does.
+  const result: MediaGenerationResultLike = await withApiKeyContext(() =>
+    providerConfig?.format === "renderhour-video"
+      ? dispatchMediaOnConnection({
+          provider,
+          credentials,
+          run: generateVideo,
+          fail: (status, error) => ({ success: false, status, error }),
+        })
+      : dispatchVideoWithConnectionProxy({
+          credentials,
+          provider,
+          apiKeyId: policy.apiKeyInfo?.id,
+          log,
+          run: () => generateVideo(credentials),
+        })
   );
 
   if (isMediaGenerationFailure(result)) {

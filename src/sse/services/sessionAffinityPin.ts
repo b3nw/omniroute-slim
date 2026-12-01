@@ -602,6 +602,8 @@ export interface AffinityPinPredicates {
   ) => boolean;
   /** Wraps auth.ts::evaluateQuotaLimitPolicy(...).blocked for one connection. */
   isQuotaPolicyBlocked: (connection: AffinityPinConnection) => boolean;
+  /** #11089: does the connection's synced inventory advertise the model for this surface? */
+  isModelAdvertised?: (connection: AffinityPinConnection) => boolean;
 }
 
 export interface ApplySessionAffinityPinParams extends AffinityPinPredicates {
@@ -629,7 +631,7 @@ function isConnectionEligibleForAffinityPin(
   if (params.excludedConnectionIds.has(connection.id)) return false;
   if (
     requestedModel &&
-    isModelExcludedByConnection(requestedModel, connection.providerSpecificData)
+    isModelExcludedByConnection(requestedModel, connection.providerSpecificData, provider)
   ) {
     return false;
   }
@@ -644,10 +646,12 @@ function isConnectionEligibleForAffinityPin(
   }
   if (
     requestedModel &&
-    !isModelAllowedByConnection(requestedModel, connection.providerSpecificData)
+    !isModelAllowedByConnection(requestedModel, connection.providerSpecificData, provider)
   ) {
     return false;
   }
+  // A pin to a host that never advertised the model must not override the forced host.
+  if (params.isModelAdvertised?.(connection) === false) return false;
   if (!allowSuppressed) {
     if (!allowRateLimited && isAccountUnavailable(connection.rateLimitedUntil)) return false;
     if (params.isTerminalConnectionStatus(connection)) return false;

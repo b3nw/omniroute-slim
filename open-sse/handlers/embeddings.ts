@@ -28,7 +28,7 @@ import { getCallLogPipelineCaptureStreamChunks } from "@/lib/logEnv";
 import { toJsonErrorPayload } from "@/shared/utils/upstreamError";
 import { stripStaleEncodingHeaders } from "../utils/upstreamResponseHeaders.ts";
 import { sanitizeErrorMessage } from "../utils/error.ts";
-import { stripTrailingSlashes } from "../utils/urlSanitize.ts";
+import { resolveEmbeddingsUpstreamUrl } from "../utils/urlSanitize.ts";
 import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
 import {
   hasStructuredEmbeddingInput,
@@ -46,6 +46,21 @@ import {
   isGeminiEmbedding2Family,
   isGeminiNativeEmbeddingInput,
 } from "@/shared/validation/geminiNativeEmbeddingInput";
+import {
+  classifyComboTimeoutAbort,
+  disarmComboTargetTimeout,
+} from "../services/combo/comboAbortReasons.ts";
+import { isLocalStreamLifecycleError } from "@/shared/utils/circuitBreaker";
+import { getGitHubCopilotChatHeaders } from "../config/providerHeaderProfiles.ts";
+import {
+  incrementTokenUsage,
+  releaseGeminiQuotaReservation,
+  reserveGeminiPreDispatchLimit,
+  type GeminiKeyTierSource,
+  type GeminiQuotaReservation,
+  type GeminiRateLimitOverrides,
+} from "../services/geminiRateLimitTracker.ts";
+import { observeGemini429Response } from "../services/geminiQuotaSelfHeal.ts";
 
 interface ClientRawRequest {
   endpoint: string;
@@ -125,6 +140,220 @@ export function summarizeEmbeddingsPayloadForLog(payload: unknown): unknown {
   return envelope;
 }
 
+/** Request identity + attribution shared by every call-log row of one embedding attempt. */
+interface EmbeddingCallLogContext {
+  body: Record<string, unknown>;
+  provider: string;
+  model: string | null;
+  clientRawRequest: ClientRawRequest | null;
+  requestedModel: string | null;
+  comboName: string | null;
+  comboStepId: string | null;
+  comboExecutionKey: string | null;
+  correlationId: string | null;
+  modelPinned: boolean;
+  sourceFormat: string | null;
+  logRequestBody: Record<string, unknown>;
+  apiKeyId: string | null;
+  apiKeyName: string | null;
+  connectionId: string | null;
+  startTime: number;
+}
+
+/**
+ * Shared call-log fields for the upstream-error, success, and exception rows, so combo
+ * attempts keep the client's requested model, combo step and correlation id in
+ * /dashboard/logs (the routed target model alone lost the combo attribution).
+ */
+export function buildEmbeddingCallLogEntry(
+  ctx: EmbeddingCallLogContext,
+  pipelinePayloads: unknown
+): Record<string, unknown> {
+  const bodyModel = typeof ctx.body.model === "string" ? ctx.body.model : null;
+  return {
+    method: "POST",
+    path: ctx.clientRawRequest?.endpoint || "/v1/embeddings",
+    requestType: "embeddings",
+    model: `${ctx.provider}/${ctx.model}`,
+    requestedModel: ctx.requestedModel ?? bodyModel,
+    provider: ctx.provider,
+    comboName: ctx.comboName || null,
+    comboStepId: ctx.comboStepId || null,
+    comboExecutionKey: ctx.comboExecutionKey || ctx.comboStepId || null,
+    correlationId: ctx.correlationId || null,
+    modelPinned: Boolean(ctx.modelPinned),
+    sourceFormat: ctx.sourceFormat || "openai",
+    targetFormat: "openai",
+    requestBody: ctx.logRequestBody,
+    pipelinePayloads,
+    apiKeyId: ctx.apiKeyId,
+    apiKeyName: ctx.apiKeyName,
+    connectionId: ctx.connectionId,
+    duration: Date.now() - ctx.startTime,
+  };
+}
+
+const UNKNOWN_ERROR = "Unknown error";
+
+/** abort(reason) can reject with a raw string or a message-less value; never read err.message blindly. */
+function safeErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name || UNKNOWN_ERROR;
+  const message =
+    typeof err === "string" ? err : (err as { message?: unknown } | null | undefined)?.message;
+  if (typeof message === "string") return message || UNKNOWN_ERROR;
+  return String(err ?? UNKNOWN_ERROR);
+}
+
+/**
+ * Metered request units of one embedding call: the item count. Google meters
+ * `:batchEmbedContents` per item for both RPM and RPD (Issue #53), so a batch of N
+ * `requests` (or N OpenAI `input` items on the shim) consumes N units; otherwise 1.
+ */
+export function countEmbeddingRequestUnits(
+  upstreamBody: Record<string, unknown>,
+  input: unknown
+): number {
+  if (Array.isArray(upstreamBody.requests) && upstreamBody.requests.length > 0) {
+    return upstreamBody.requests.length;
+  }
+  return Array.isArray(input) && input.length > 0 ? input.length : 1;
+}
+
+/** Skip quota enforcement and the upstream fetch once the request is already aborted. */
+function throwIfAborted(signal: AbortSignal | null | undefined): void {
+  if (signal?.aborted) throw signal.reason ?? new Error("Request aborted");
+}
+
+type EmbeddingCatchFailure = {
+  isRequestAborted: boolean;
+  logStatus: number;
+  logError: string;
+  returnStatus: number;
+  returnError: string;
+};
+
+const REQUEST_ABORTED = "Request aborted";
+
+/**
+ * Classify a thrown fetch/body-read failure (chatCore parity). Client aborts, hedge
+ * cancellations and non-Error abort reasons are 499; OmniRoute's own combo timeouts log
+ * 504 but still return 499, because targetTimeoutRunner already answered with the typed
+ * 504 and a 499 keeps combo.ts from striking a lockout/cooldown on a healthy target.
+ */
+function classifyEmbeddingCatchFailure(
+  err: unknown,
+  signal: AbortSignal | null | undefined
+): EmbeddingCatchFailure {
+  const comboTimeout = classifyComboTimeoutAbort(err, signal);
+  if (comboTimeout) {
+    return {
+      isRequestAborted: true,
+      logStatus: comboTimeout.status,
+      logError: comboTimeout.message,
+      returnStatus: 499,
+      returnError: REQUEST_ABORTED,
+    };
+  }
+  if (isLocalStreamLifecycleError(err) || Boolean(signal?.aborted)) {
+    return {
+      isRequestAborted: true,
+      logStatus: 499,
+      logError: REQUEST_ABORTED,
+      returnStatus: 499,
+      returnError: REQUEST_ABORTED,
+    };
+  }
+  const errorMessage = safeErrorMessage(err);
+  return {
+    isRequestAborted: false,
+    logStatus: 502,
+    logError: errorMessage,
+    returnStatus: 502,
+    returnError: `Embedding provider error: ${sanitizeErrorMessage(errorMessage)}`,
+  };
+}
+
+/** Log and persist a thrown embedding attempt, returning the handler's failure result. */
+function recordEmbeddingCatchFailure(params: {
+  err: unknown;
+  signal: AbortSignal | null | undefined;
+  provider: string;
+  log?: { info: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
+  reqLogger: Awaited<ReturnType<typeof createRequestLogger>>;
+  upstreamBody: Record<string, unknown>;
+  detailedLoggingEnabled: boolean;
+  callLogContext: EmbeddingCallLogContext;
+}) {
+  const { err, provider, log, reqLogger } = params;
+  const failure = classifyEmbeddingCatchFailure(err, params.signal);
+  if (failure.isRequestAborted) {
+    log?.info("EMBED", `${provider} request aborted (${failure.logStatus}): ${failure.logError}`);
+  } else {
+    log?.error("EMBED", `${provider} fetch error: ${failure.logError}`);
+  }
+  reqLogger.logError(err, params.upstreamBody);
+  const pipelinePayloads = params.detailedLoggingEnabled ? reqLogger.getPipelinePayloads() : null;
+  saveCallLog({
+    ...buildEmbeddingCallLogEntry(params.callLogContext, pipelinePayloads),
+    status: failure.logStatus,
+    error: failure.logError,
+  }).catch(() => {});
+  return { success: false, status: failure.returnStatus, error: failure.returnError };
+}
+
+type EmbeddingCredentials = {
+  apiKey?: string | null;
+  accessToken?: string | null;
+  copilotToken?: string | null;
+  connectionId?: string | null;
+  providerSpecificData?: Record<string, unknown> | null;
+  rateLimitOverrides?: GeminiRateLimitOverrides | null;
+  tier?: string | null;
+  billingTier?: string | null;
+  billingMode?: string | null;
+  freeTier?: boolean | null;
+  rateLimitOptOut?: boolean | null;
+  enforceRateLimits?: boolean | null;
+} | null;
+
+/** Token stored under the provider's `tokenField` (top level first, then providerSpecificData). */
+function providerFieldToken(
+  providerConfig: EmbeddingProvider,
+  credentials: EmbeddingCredentials
+): string | null {
+  const field = providerConfig.tokenField;
+  if (!field || !credentials) return null;
+  const top = credentials[field];
+  if (typeof top === "string" && top.trim()) return top.trim();
+  const nested = credentials.providerSpecificData?.[field];
+  return typeof nested === "string" && nested.trim() ? nested.trim() : null;
+}
+
+/**
+ * Bearer/API token for the upstream call. A provider with a `tokenField`
+ * (Copilot's exchanged copilotToken) authenticates with that field only: a
+ * missing token fails with 401 instead of leaking the raw OAuth accessToken.
+ */
+function resolveEmbeddingToken(
+  providerConfig: EmbeddingProvider,
+  credentials: EmbeddingCredentials
+): string | null {
+  if (providerConfig.tokenField) return providerFieldToken(providerConfig, credentials);
+  return credentials?.apiKey || credentials?.accessToken || null;
+}
+
+/** Base request headers; GitHub Copilot also needs the chat executor's identity headers. */
+function buildEmbeddingBaseHeaders(providerConfig: EmbeddingProvider): Record<string, string> {
+  return providerConfig.identityHeaders === "github-copilot"
+    ? getGitHubCopilotChatHeaders("application/json")
+    : { "Content-Type": "application/json" };
+}
+
+/** Copilot answers 400 on a bare string `input`, so wrap it when the provider requires arrays. */
+function normalizeEmbeddingInput(providerConfig: EmbeddingProvider, input: unknown): unknown {
+  return providerConfig.requiresArrayInput && typeof input === "string" ? [input] : input;
+}
+
 /**
  * Handle embedding request.
  * Supports both hardcoded cloud providers and dynamic local provider_nodes.
@@ -142,13 +371,17 @@ export async function handleEmbedding({
   apiKeyName = null,
   connectionId = null,
   signal = null,
+  requestedModel = null,
+  comboName = null,
+  comboStepId = null,
+  comboExecutionKey = null,
+  correlationId = null,
+  modelPinned = false,
+  sourceFormat = null,
+  isCombo = false,
 }: {
   body: Record<string, unknown>;
-  credentials: {
-    apiKey?: string | null;
-    accessToken?: string | null;
-    providerSpecificData?: Record<string, unknown> | null;
-  } | null;
+  credentials: EmbeddingCredentials;
   log?: { info: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
   resolvedProvider?: EmbeddingProvider | null;
   resolvedModel?: string | null;
@@ -157,6 +390,15 @@ export async function handleEmbedding({
   apiKeyName?: string | null;
   connectionId?: string | null;
   signal?: AbortSignal | null;
+  /** Model the client asked for (combo name / bare alias) before routing rewrote body.model. */
+  requestedModel?: string | null;
+  comboName?: string | null;
+  comboStepId?: string | null;
+  comboExecutionKey?: string | null;
+  correlationId?: string | null;
+  modelPinned?: boolean;
+  sourceFormat?: string | null;
+  isCombo?: boolean;
 }) {
   // Use pre-resolved provider/model from route handler if available (supports dynamic provider_nodes).
   let provider: string | null;
@@ -224,6 +466,25 @@ export async function handleEmbedding({
     };
   }
 
+  const callLogContext: EmbeddingCallLogContext = {
+    body,
+    provider,
+    model,
+    clientRawRequest,
+    requestedModel,
+    comboName,
+    comboStepId,
+    comboExecutionKey,
+    correlationId,
+    modelPinned,
+    sourceFormat,
+    logRequestBody,
+    apiKeyId,
+    apiKeyName,
+    connectionId,
+    startTime,
+  };
+
   const structuredItems = Array.isArray(body.input)
     ? body.input.filter(
         (item): item is { type: EmbeddingModality } =>
@@ -271,7 +532,7 @@ export async function handleEmbedding({
 
   let upstreamBody: Record<string, unknown> = {
     model: model,
-    input: body.input,
+    input: normalizeEmbeddingInput(providerConfig, body.input),
   };
 
   if (body.dimensions !== undefined) upstreamBody.dimensions = body.dimensions;
@@ -320,28 +581,21 @@ export async function handleEmbedding({
       typeof configuredBaseUrl === "string" && configuredBaseUrl.trim().length > 0
         ? configuredBaseUrl
         : providerConfig.baseUrl;
-    // Use the shared O(n) helper instead of `/\/+$/` — that regex is
-    // vulnerable to polynomial backtracking on adversarial input
-    // (CodeQL js/polynomial-redos) since baseUrl is operator-configured
-    // per-connection data. See open-sse/utils/urlSanitize.ts.
-    const normalizedBaseUrl = stripTrailingSlashes(rawBaseUrl.trim());
-    const localServerHost = normalizedBaseUrl
-      .replace(/\/v1\/(?:chat\/completions|embeddings)$/i, "")
-      .replace(/\/api\/chat$/i, "")
-      .replace(/\/v1$/i, "");
-    upstreamUrl = `${localServerHost}/v1/embeddings`;
+    // Shared O(n) helper: preserves custom proxy prefixes (e.g. /openai -> /openai/embeddings)
+    // while normalizing bare origins and /v1 or /api/chat suffixes to /v1/embeddings.
+    upstreamUrl = resolveEmbeddingsUpstreamUrl(rawBaseUrl);
   }
   let normalizeProviderResponse:
     ((data: Record<string, unknown>) => Record<string, unknown>) | null = null;
 
   // Build headers
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
+  const headers = buildEmbeddingBaseHeaders(providerConfig);
 
-  // Skip credential injection for local providers (authType: "none")
-  const token =
-    providerConfig.authType === "none" ? null : credentials?.apiKey || credentials?.accessToken;
+  // Local providers with authType "none" accept keyless connections while still
+  // forwarding configured credentials when authHeader is "bearer" / "x-api-key"
+  // (e.g. Docker Model Runner optional API keys); providers with authHeader "none"
+  // never emit an auth header.
+  const token = resolveEmbeddingToken(providerConfig, credentials);
   if (token) {
     if (providerConfig.authHeader === "bearer") {
       headers["Authorization"] = `Bearer ${token}`;
@@ -431,6 +685,7 @@ export async function handleEmbedding({
   }
 
   try {
+    throwIfAborted(signal);
     // Quota share enforcement (fail-open: errors allow the request through)
     if (apiKeyId && connectionId && provider) {
       try {
@@ -454,18 +709,89 @@ export async function handleEmbedding({
       }
     }
 
-    // Log provider request
+    // Log provider request and prepare serialized payload BEFORE reserving quota
+    // so pre-send aborts or serialization failures never leak an RPM/RPD slot.
     reqLogger.logTargetRequest(upstreamUrl, headers, upstreamBody);
+    const serializedUpstreamBody = JSON.stringify(upstreamBody);
+    throwIfAborted(signal);
 
-    const response = await fetch(upstreamUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(upstreamBody),
-      signal: signal ?? undefined,
-    });
+    // Atomic Gemini pre-dispatch RPM / TPM / RPD / TPD check + reservation (fail-open).
+    // A batch of N items reserves N RPM/RPD units, matching Google's per-item metering.
+    const effectiveGeminiConnectionId = connectionId || credentials?.connectionId || null;
+    const requestUnits = countEmbeddingRequestUnits(upstreamBody, body.input);
+    let geminiReservation: GeminiQuotaReservation | null = null;
+    if (provider === "gemini" && model) {
+      try {
+        const limitCheck = reserveGeminiPreDispatchLimit(
+          model,
+          {
+            connectionId: effectiveGeminiConnectionId,
+            rateLimitOverrides: credentials?.rateLimitOverrides ?? null,
+            credentials: credentials as GeminiKeyTierSource | null,
+          },
+          requestUnits
+        );
+        if (!limitCheck.allowed) {
+          const retryHeaders = new Headers();
+          if (limitCheck.retryAfterSeconds) {
+            retryHeaders.set("Retry-After", String(limitCheck.retryAfterSeconds));
+          }
+          return {
+            success: false,
+            status: 429,
+            error: limitCheck.message || `Gemini embedding rate limit reached for ${model}`,
+            headers: retryHeaders,
+            errorCode: limitCheck.errorCode,
+            exhaustedBucket: limitCheck.exhaustedBucket,
+            retryAfterMs: limitCheck.retryAfterMs,
+            isLocalGeminiPreDispatch: true,
+          };
+        }
+        geminiReservation = limitCheck.reservation ?? null;
+      } catch {
+        // fail-open
+      }
+    }
+
+    let response: Response;
+    let fetchStarted = false;
+    try {
+      throwIfAborted(signal);
+      fetchStarted = true;
+      response = await fetch(upstreamUrl, {
+        method: "POST",
+        headers,
+        body: serializedUpstreamBody,
+        signal: signal ?? undefined,
+      });
+    } catch (err) {
+      if (!fetchStarted && geminiReservation) {
+        releaseGeminiQuotaReservation(geminiReservation);
+      }
+      throw err;
+    }
+    // 2xx headers arrived: stop the combo startup timer so a slow body read is not cut off.
+    // Non-2xx (e.g. an upstream 429) must keep it armed: the service layer may rotate to a
+    // sibling key on the same signal, and that attempt still needs the startup deadline.
+    if (response.ok) disarmComboTargetTimeout(signal);
 
     if (!response.ok) {
       const errorText = await response.text();
+      let upstreamDetails: unknown;
+      if (errorText) {
+        try {
+          upstreamDetails = JSON.parse(errorText);
+        } catch {
+          // non-JSON upstream error body
+        }
+      }
+      if (provider === "gemini" && response.status === 429 && model) {
+        observeGemini429Response(
+          model,
+          upstreamDetails !== undefined ? upstreamDetails : errorText,
+          effectiveGeminiConnectionId
+        );
+      }
       if (log) {
         log.error("EMBED", `${provider} error ${response.status}: ${errorText.slice(0, 200)}`);
       }
@@ -484,18 +810,9 @@ export async function handleEmbedding({
 
       // Save error call log for Logger panel
       saveCallLog({
-        method: "POST",
-        path: "/v1/embeddings",
+        ...buildEmbeddingCallLogEntry(callLogContext, pipelinePayloads),
         status: response.status,
-        model: `${provider}/${model}`,
-        provider,
-        duration: Date.now() - startTime,
         error: errorText.slice(0, 500),
-        requestBody: logRequestBody,
-        pipelinePayloads,
-        apiKeyId,
-        apiKeyName,
-        connectionId,
       }).catch(() => {});
 
       // #10347 — persist a connection-level failure marker on a hard upstream failure so
@@ -508,7 +825,19 @@ export async function handleEmbedding({
       // best-effort.
       if (connectionId) {
         try {
-          await markAccountUnavailable(connectionId, response.status, errorText, provider, model);
+          await markAccountUnavailable(
+            connectionId,
+            response.status,
+            errorText,
+            provider,
+            model,
+            null,
+            {
+              headers: response.headers,
+              isCombo: Boolean(isCombo),
+              upstreamDetails,
+            }
+          );
         } catch {
           // swallow — the upstream error response takes priority
         }
@@ -519,6 +848,9 @@ export async function handleEmbedding({
         status: response.status,
         error: errorText,
         headers: stripStaleEncodingHeaders(response.headers),
+        // Marks a genuine upstream error response (vs. a local quota-share / pre-dispatch
+        // block) so the service layer only rotates sibling keys on real upstream 429s.
+        isUpstreamResponse: true,
       };
     }
 
@@ -535,6 +867,16 @@ export async function handleEmbedding({
       response.headers,
       summarizeEmbeddingsPayloadForLog(data)
     );
+
+    if (provider === "gemini" && model) {
+      const promptTokens = data.usage?.prompt_tokens || data.usage?.total_tokens || 0;
+      if (promptTokens > 0) {
+        incrementTokenUsage(model, promptTokens, effectiveGeminiConnectionId, Date.now(), {
+          rateLimitOverrides: credentials?.rateLimitOverrides ?? null,
+          credentials: credentials as GeminiKeyTierSource | null,
+        });
+      }
+    }
 
     // OpenAI-spec compliance (#9089): each item's `embedding` must be a flat number[].
     // Some OpenAI-compatible backends (e.g. a llama.cpp `llama-server --embedding`
@@ -565,26 +907,17 @@ export async function handleEmbedding({
     // Save success call log for Logger panel
     // Embeddings only have input tokens (prompt_tokens + total_tokens), no output/completion tokens
     saveCallLog({
-      method: "POST",
-      path: "/v1/embeddings",
+      ...buildEmbeddingCallLogEntry(callLogContext, pipelinePayloads),
       status: 200,
-      model: `${provider}/${model}`,
-      provider,
-      duration: Date.now() - startTime,
       tokens: {
         prompt_tokens: data.usage?.prompt_tokens || data.usage?.total_tokens || 0,
         completion_tokens: 0,
       },
-      requestBody: logRequestBody,
       responseBody: {
         usage: data.usage || null,
         object: "list",
         data_count: Array.isArray(data.data) ? data.data.length : 0,
       },
-      pipelinePayloads,
-      apiKeyId,
-      apiKeyName,
-      connectionId,
     }).catch(() => {});
 
     // Record quota consumption (fire-and-forget, never blocks)
@@ -611,37 +944,18 @@ export async function handleEmbedding({
       success: true,
       data: normalizedResponse,
       headers: stripStaleEncodingHeaders(response.headers),
+      requestUnits,
     };
   } catch (err) {
-    if (log) {
-      log.error("EMBED", `${provider} fetch error: ${err.message}`);
-    }
-
-    // Log error
-    reqLogger.logError(err, upstreamBody);
-
-    const pipelinePayloads = detailedLoggingEnabled ? reqLogger.getPipelinePayloads() : null;
-
-    // Save exception call log for Logger panel
-    saveCallLog({
-      method: "POST",
-      path: "/v1/embeddings",
-      status: 502,
-      model: `${provider}/${model}`,
+    return recordEmbeddingCatchFailure({
+      err,
+      signal,
       provider,
-      duration: Date.now() - startTime,
-      error: err.message,
-      requestBody: logRequestBody,
-      pipelinePayloads,
-      apiKeyId,
-      apiKeyName,
-      connectionId,
-    }).catch(() => {});
-
-    return {
-      success: false,
-      status: 502,
-      error: `Embedding provider error: ${sanitizeErrorMessage(err.message)}`,
-    };
+      log,
+      reqLogger,
+      upstreamBody,
+      detailedLoggingEnabled,
+      callLogContext,
+    });
   }
 }

@@ -1,6 +1,7 @@
 import {
   handleAdobeFireflyImageGeneration,
   handleCodexImageEdit,
+  handleImageGeneration,
   handleOpenAIImageEdit,
   handleOpenRouterImageEdit,
 } from "@omniroute/open-sse/handlers/imageGeneration.ts";
@@ -9,6 +10,7 @@ import {
   FAL_IMAGE_EDIT_MAX_REFERENCES,
   isFalImageEditModel,
 } from "@omniroute/open-sse/handlers/imageGeneration/providers/fal.ts";
+import { GEMINI_IMAGE_MAX_REFERENCES } from "@omniroute/open-sse/handlers/imageGeneration/providers/geminiInline.ts";
 import {
   getProviderCredentialsWithQuotaPreflight,
   clearRecoveredProviderState,
@@ -30,6 +32,7 @@ import {
 } from "@/lib/images/imageRouteModel";
 import { isMicrosoftDesignerWebProviderRetiredError } from "@/shared/constants/designerWebRetirement";
 import { resolveProxyForConnection } from "@/lib/db/settings";
+import { executeImageWithCredentialFallback } from "@/sse/services/imageCredentialRetry";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
 import { isCodexFreePlan } from "@omniroute/open-sse/executors/codex/tools.ts";
 import {
@@ -242,7 +245,8 @@ async function handleAdobeFireflyEditRequest(params: {
     parsed.provider,
     null,
     allowedConnections,
-    resolvedModel
+    resolvedModel,
+    { surface: "image-edits" }
   );
   if (!credentials) {
     return errorResponse(
@@ -359,7 +363,10 @@ async function postHandler(request: Request, _context?: unknown) {
 
   const parsed = parseImageModel(resolvedModel);
   const providerConfig = parsed.provider ? getImageProvider(parsed.provider) : null;
-  // Firefly nano/gpt-image accept multiple reference blobs; other non-Codex stay at 1.
+  // Firefly nano/gpt-image, fal edit models and Antigravity Gemini image accept multiple
+  // reference images; other non-Codex stay at 1.
+  const isGeminiImageEdit =
+    providerConfig?.format === "gemini-image" || parsed.provider === "antigravity";
   const maxRefsForProvider =
     providerConfig?.format === "adobe-firefly-image"
       ? 4
@@ -367,15 +374,87 @@ async function postHandler(request: Request, _context?: unknown) {
         ? Number.POSITIVE_INFINITY
         : providerConfig?.format === "fal-ai" && isFalImageEditModel(parsed.model)
           ? FAL_IMAGE_EDIT_MAX_REFERENCES
-          : MAX_NON_CODEX_IMAGE_EDIT_REFERENCES;
+          : isGeminiImageEdit
+            ? GEMINI_IMAGE_MAX_REFERENCES
+            : MAX_NON_CODEX_IMAGE_EDIT_REFERENCES;
   if (providerConfig?.format !== "codex-responses" && imageInputCount > maxRefsForProvider) {
     return errorResponse(
       HTTP_STATUS.BAD_REQUEST,
       providerConfig?.format === "adobe-firefly-image"
         ? "Adobe Firefly image edit supports at most 4 reference images"
-        : "This image edit provider currently supports only one reference image"
+        : isGeminiImageEdit
+          ? `Antigravity image edit supports at most ${GEMINI_IMAGE_MAX_REFERENCES} reference images`
+          : "This image edit provider currently supports only one reference image"
     );
   }
+  // Antigravity Gemini Image-to-Image editing support; Muse Image (muse-code) edits ride
+  // the same handleImageGeneration path, which posts imageBytes to the Antigravity
+  // v1internal:generateContent endpoint.
+  if (isGeminiImageEdit || providerConfig?.format === "muse-image") {
+    const credentials = await getProviderCredentialsWithQuotaPreflight(
+      parsed.provider,
+      null,
+      allowedConnections,
+      resolvedModel
+    );
+    if (!credentials) {
+      return errorResponse(
+        HTTP_STATUS.UNAUTHORIZED,
+        `No credentials for provider: ${parsed.provider}`
+      );
+    }
+    const creds = credentials as {
+      allRateLimited?: boolean;
+      retryAfter?: string;
+      retryAfterHuman?: string;
+      apiKey?: string | null;
+      accessToken?: string | null;
+      connectionId?: string | null;
+      providerSpecificData?: Record<string, unknown> | null;
+    };
+    if (creds.allRateLimited) {
+      return unavailableResponse(
+        HTTP_STATUS.RATE_LIMITED,
+        `[${parsed.provider}] All accounts rate limited`,
+        creds.retryAfter,
+        creds.retryAfterHuman
+      );
+    }
+
+    const { credentials: finalCreds, result } = await executeImageWithCredentialFallback({
+      provider: parsed.provider,
+      requestedModel: resolvedModel,
+      credentials,
+      // GHSA-3w2r: account fallback stays inside the key's connection scope.
+      allowedConnections,
+      execute: (creds) =>
+        handleImageGeneration({
+          body: {
+            model: resolvedModel,
+            prompt,
+            size: size ?? undefined,
+            response_format: responseFormat ?? undefined,
+            n: 1,
+            imageBytes,
+            imageMime,
+            referenceImages: images,
+          },
+          credentials: creds,
+          log,
+          signal: request.signal,
+        }),
+    });
+
+    if (result.success) {
+      if (finalCreds) await clearRecoveredProviderState(finalCreds);
+      return jsonResponse(result.data);
+    }
+    return jsonResponse(
+      toJsonErrorPayload(result.error, "Image edit provider error"),
+      result.status
+    );
+  }
+
   // Built-in Codex uses its native Responses hosted tool for stateless reference-image edits.
   if (providerConfig?.format === "codex-responses") {
     const modelEntry = getImageModelEntry(resolvedModel);
@@ -394,7 +473,8 @@ async function postHandler(request: Request, _context?: unknown) {
       parsed.provider,
       null,
       allowedConnections,
-      resolvedModel
+      resolvedModel,
+      { surface: "image-edits" }
     );
     if (!credentials) {
       return errorResponse(
@@ -471,7 +551,8 @@ async function postHandler(request: Request, _context?: unknown) {
       parsed.provider,
       null,
       allowedConnections,
-      resolvedModel
+      resolvedModel,
+      { surface: "image-edits" }
     );
     if (!credentials) {
       return errorResponse(
@@ -538,7 +619,8 @@ async function postHandler(request: Request, _context?: unknown) {
       parsed.provider,
       null,
       allowedConnections,
-      resolvedModel
+      resolvedModel,
+      { surface: "image-edits" }
     );
     if (!credentials) {
       return errorResponse(
@@ -603,7 +685,8 @@ async function postHandler(request: Request, _context?: unknown) {
     customProviderId,
     null,
     allowedConnections,
-    resolvedModel
+    resolvedModel,
+    { surface: "image-edits" }
   );
   if (!credentials) {
     return errorResponse(

@@ -675,7 +675,8 @@ async function handleWebFetch(args: {
     | "tinyfish"
     | "context7"
     | "nimble-search"
-    | "anysearch-search";
+    | "anysearch-search"
+    | "keenable-search";
   format?: "markdown" | "html" | "links" | "screenshot";
   include_metadata?: boolean;
   depth?: number;

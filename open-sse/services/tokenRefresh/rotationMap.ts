@@ -36,6 +36,7 @@ export function getRefreshCacheKey(provider, refreshToken) {
 type RotationEntry = {
   result: { accessToken: string; refreshToken: string; expiresIn?: number; expiresAt?: string };
   expiresAt: number;
+  connectionId?: string;
 };
 const tokenRotationMap = new Map<string, RotationEntry>();
 const ROTATION_MAP_TTL_MS = 60 * 1000; // 60 seconds — long enough to catch in-flight stale callers
@@ -62,7 +63,8 @@ export function lookupRotation(provider: string, refreshToken: string): Rotation
 export function recordRotation(
   provider: string,
   oldRefreshToken: string,
-  result: { accessToken: string; refreshToken: string; expiresIn?: number; expiresAt?: string }
+  result: { accessToken: string; refreshToken: string; expiresIn?: number; expiresAt?: string },
+  connectionId?: string
 ): void {
   if (!oldRefreshToken || !result.refreshToken || oldRefreshToken === result.refreshToken) {
     return;
@@ -71,7 +73,17 @@ export function recordRotation(
   tokenRotationMap.set(key, {
     result,
     expiresAt: Date.now() + ROTATION_MAP_TTL_MS,
+    ...(connectionId ? { connectionId } : {}),
   });
+}
+
+export function invalidateConnectionRotations(connectionId: string): void {
+  if (!connectionId || tokenRotationMap.size === 0) return;
+  for (const [key, entry] of tokenRotationMap.entries()) {
+    if (entry.connectionId === connectionId) {
+      tokenRotationMap.delete(key);
+    }
+  }
 }
 
 // Exported for tests + diagnostics; not part of the public API surface.

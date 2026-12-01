@@ -222,7 +222,7 @@
   },
   "open-sse/handlers/chatCore.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 22
+      "count": 21
     }
   },
   "open-sse/handlers/chatCore/clientUsageBuffer.ts": {
@@ -368,11 +368,6 @@
       "count": 1
     }
   },
-  "open-sse/services/accountFallback.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 3
-    }
-  },
   "open-sse/services/adobeFireflySession.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
@@ -463,7 +458,7 @@
   },
   "open-sse/services/combo.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 21
+      "count": 20
     }
   },
   "open-sse/services/combo/providerWildcard.ts": {
@@ -599,7 +594,7 @@
   },
   "open-sse/services/sessionPool/sessionPool.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 3
+      "count": 2
     }
   },
   "open-sse/services/taskAwareRouter.ts": {
@@ -667,11 +662,6 @@
   },
   "open-sse/services/v0QuotaFetcher.ts": {
     "no-restricted-syntax": {
-      "count": 1
-    }
-  },
-  "open-sse/services/videoCombo.ts": {
-    "@typescript-eslint/no-unused-vars": {
       "count": 1
     }
   },
@@ -767,7 +757,7 @@
   },
   "open-sse/utils/stream.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 2
+      "count": 1
     }
   },
   "open-sse/utils/streamHelpers.ts": {
@@ -1143,11 +1133,6 @@
       "count": 2
     }
   },
-  "src/app/api/usage/analytics/route.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "src/app/api/v1/audio/speech/route.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
@@ -1209,11 +1194,6 @@
   "src/app/api/v1/ocr/route.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
-    }
-  },
-  "src/app/api/v1/providers/[provider]/embeddings/route.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 2
     }
   },
   "src/app/api/v1/rerank/route.ts": {
@@ -1389,11 +1369,6 @@
       "count": 1
     }
   },
-  "src/lib/db/usageAnalytics/sources.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
   "src/lib/jobRegistry/index.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
@@ -1519,11 +1494,6 @@
   },
   "src/lib/sseTextTransform.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
-  "src/lib/usage/apiKeySelfService.ts": {
-    "no-restricted-syntax": {
       "count": 1
     }
   },
@@ -1752,11 +1722,6 @@
     }
   },
   "src/shared/validation/schemas/evals.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 11
-    }
-  },
-  "src/shared/validation/schemas/gemini.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 11
     }

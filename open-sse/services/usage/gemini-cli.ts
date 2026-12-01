@@ -5,6 +5,11 @@
  * to extract model quotas, remaining fractions, and calculate per-tier cost percentages.
  */
 
+import {
+  getGlobalSingleton,
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "../../utils/heapPressure.ts";
 import { parseResetTime, type UsageQuota } from "./quota.ts";
 import {
   getGeminiCliAuthHeaders,
@@ -52,9 +57,34 @@ const GEMINI_CLI_QUOTA_ENDPOINTS = [
   "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuota",
 ] as const;
 
-const _geminiCliQuotaCache = new Map<string, { data: UsageSnapshot; fetchedAt: number }>();
+// #51: keyed on accessToken.slice(0, 16), which rotates hourly — so rotated-out keys are
+// unreachable. Anchored on globalThis, capped, pruned on write, and evictable.
+const _geminiCliQuotaCache = getGlobalSingleton(
+  "omniroute.usage.geminiCliQuota",
+  () => new Map<string, { data: UsageSnapshot; fetchedAt: number }>()
+);
 const _geminiCliQuotaInflight = new Map<string, Promise<UsageSnapshot>>();
 const GEMINI_CLI_QUOTA_CACHE_TTL_MS = 60 * 1000; // 1 minute
+const GEMINI_CLI_QUOTA_CACHE_MAX_ENTRIES = 256;
+registerMemoryPressureEvictor("usage.geminiCliQuota", () => _geminiCliQuotaCache.clear());
+registerMemoryStoreInspector("usage.geminiCliQuota", () => ({
+  entries: _geminiCliQuotaCache.size,
+  cap: GEMINI_CLI_QUOTA_CACHE_MAX_ENTRIES,
+}));
+
+function setGeminiCliQuotaCacheEntry(cacheKey: string, data: UsageSnapshot): void {
+  const now = Date.now();
+  for (const [key, entry] of _geminiCliQuotaCache) {
+    if (now - entry.fetchedAt >= GEMINI_CLI_QUOTA_CACHE_TTL_MS) _geminiCliQuotaCache.delete(key);
+  }
+  _geminiCliQuotaCache.delete(cacheKey);
+  while (_geminiCliQuotaCache.size >= GEMINI_CLI_QUOTA_CACHE_MAX_ENTRIES) {
+    const oldest = _geminiCliQuotaCache.keys().next().value;
+    if (oldest === undefined) break;
+    _geminiCliQuotaCache.delete(oldest);
+  }
+  _geminiCliQuotaCache.set(cacheKey, { data, fetchedAt: now });
+}
 
 /**
  * Normalizes a :retrieveUserQuota API response into a structured UsageSnapshot.
@@ -257,7 +287,7 @@ export async function fetchGeminiCliUsage(
     snapshot.projectId = effectiveProjectId;
     snapshot.fetchedAt = Date.now();
 
-    _geminiCliQuotaCache.set(cacheKey, { data: snapshot, fetchedAt: Date.now() });
+    setGeminiCliQuotaCacheEntry(cacheKey, snapshot);
     return snapshot;
   })().finally(() => {
     _geminiCliQuotaInflight.delete(cacheKey);

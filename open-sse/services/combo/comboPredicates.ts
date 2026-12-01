@@ -27,6 +27,7 @@ import { isRequestScoped400 } from "../accountFallback/requestScoped400.ts";
 import { remainingPercentFromQuotaWindows } from "../antigravityQuotaFamily.ts";
 import { isResourceNotFoundResponse } from "../errorClassifier.ts";
 import { getTrustedLocalRateLimitResponse } from "../rateLimitManager/errors.ts";
+import { getTrustedGeminiPreDispatchResponse } from "../geminiQuotaSelfHeal.ts";
 import type { ResolvedComboTarget } from "./types.ts";
 import { classifyComboOutcome, type ComboOutcomeKind } from "./comboErrorAggregation.ts";
 import type { ResponseQualityResult } from "./validateQuality.ts";
@@ -249,6 +250,8 @@ const REQUEST_SCOPED_UPSTREAM_ERROR_CODES: Record<string, true> = {
   upstream_response_failed: true,
   // Local combo per-target timer (targetTimeoutRunner) — not a connection health signal.
   combo_target_timeout: true,
+  // Local combo global budget (loop safety timer) — likewise our own deadline.
+  combo_global_timeout: true,
   // gemini-cli first-byte deadline (our own timer, after fresh-socket retries) —
   // the upstream held the request; not a credential/connection health signal.
   gemini_cli_first_byte_timeout: true,
@@ -431,6 +434,7 @@ export function shouldSkipConnDisable(
     isLocalStreamLifecycleError(result.error) ||
     isLocalExecutionError(result.error) ||
     (result.response ? getTrustedLocalRateLimitResponse(result.response) !== null : false) ||
+    (result.response ? getTrustedGeminiPreDispatchResponse(result.response) !== null : false) ||
     result.errorCode === "plugin_block" ||
     result.errorType === "plugin_block" ||
     (is401 && hasExtraKeys) ||
@@ -442,6 +446,77 @@ export function shouldSkipConnDisable(
     }) ||
     isSelfInflictedUpstreamTimeout(result.status, result.errorType, provider) ||
     isReqScoped400
+  );
+}
+
+const LOCAL_RATE_LIMIT_TIMEOUT_CODES = [
+  "RATE_LIMIT_EXECUTION_TIMEOUT",
+  "RATE_LIMIT_QUEUE_TIMEOUT",
+  "RATE_LIMIT_QUEUE_WEDGED",
+];
+const UPSTREAM_PRE_OUTPUT_TIMEOUT_CODES = [
+  "gemini_cli_first_byte_timeout",
+  "antigravity_pre_response_timeout",
+];
+
+function resultMessageText(result: { error?: unknown; rawMessage?: string | null }): string {
+  if (typeof result.rawMessage === "string") return result.rawMessage;
+  if (typeof result.error === "string") return result.error;
+  if (result.error instanceof Error) return result.error.message;
+  if (result.error && typeof result.error === "object") {
+    const message = (result.error as Record<string, unknown>).message;
+    if (typeof message === "string") return message;
+  }
+  return "";
+}
+
+/**
+ * A provider-side timeout before any output (Gemini CLI first-byte / Antigravity
+ * pre-response deadline) that `shouldSkipConnDisable` exempts from cooldown. Client
+ * aborts and OmniRoute's own rate-limit queue/execution timeouts never qualify: those
+ * say nothing about the connection, so they must not strike or rotate it.
+ */
+export function isUpstreamPreOutputTimeoutResult(
+  result:
+    | {
+        status: number;
+        response?: Response;
+        errorCode?: string | null;
+        errorType?: string | null;
+        error?: unknown;
+        rawMessage?: string | null;
+      }
+    | null
+    | undefined,
+  provider: string
+): boolean {
+  if (!result) return false;
+  if (
+    result.status === 499 ||
+    result.errorCode === "client_disconnected" ||
+    result.errorType === "client_disconnected"
+  ) {
+    return false;
+  }
+  if (result.response && getTrustedLocalRateLimitResponse(result.response) !== null) return false;
+  if (result.response && getTrustedGeminiPreDispatchResponse(result.response) !== null) {
+    return false;
+  }
+  if (isLocalExecutionError(result.error)) return false;
+  const code = typeof result.errorCode === "string" ? result.errorCode.toUpperCase() : "";
+  const type = typeof result.errorType === "string" ? result.errorType.toUpperCase() : "";
+  const message = resultMessageText(result);
+  if (
+    LOCAL_RATE_LIMIT_TIMEOUT_CODES.some(
+      (local) => code === local || type === local || message.includes(local)
+    )
+  ) {
+    return false;
+  }
+  return (
+    isSelfInflictedUpstreamTimeout(result.status, result.errorType, provider) ||
+    (typeof result.errorCode === "string" &&
+      UPSTREAM_PRE_OUTPUT_TIMEOUT_CODES.includes(result.errorCode.toLowerCase()))
   );
 }
 

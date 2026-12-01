@@ -6,6 +6,13 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { normalizeClaudeToolInputSchema, sanitizeToolId } from "../helpers/schemaCoercion.ts";
 import { safeParseJSON } from "../helpers/jsonUtil.ts";
 import { applyKimiCodingThinking } from "../helpers/claudeHelper.ts";
+import {
+  applyGeminiV1betaHintsForNonGemini,
+  GEMINI_JSON_MODE_GUIDANCE,
+  isToolsDisabledByGeminiPolicy,
+  messagesContainGuidance,
+} from "../helpers/geminiV1betaHints.ts";
+import { flattenToolHistory } from "../../utils/flattenToolHistory.ts";
 import { DEFAULT_THINKING_CLAUDE_SIGNATURE } from "../../config/defaultThinkingSignature.ts";
 import {
   getDefaultThinkingBudget,
@@ -15,9 +22,15 @@ import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
 import { sanitizeToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
 import {
+  claudeNativeDocument,
+  filePartToClaudeBlock,
+  fileUrlPartToClaudeBlock,
   openAiImagePartToClaudeBlock,
   normalizeToolResultImages,
 } from "./openai-to-claude/imageBlocks.ts";
+import { describeMediaFallback } from "../helpers/internalContentMetadata.ts";
+
+const mediaTextBlock = (part: unknown) => ({ type: "text", text: describeMediaFallback(part) });
 
 // Reasoning-effort levels Anthropic accepts on `output_config.effort`. Used to steer
 // adaptive-only Claude models (Opus 4.7+/Fable 5) without ever emitting a manual budget.
@@ -129,7 +142,17 @@ export function normalizeContentToString(content: string | unknown[] | null | un
 }
 
 // Convert OpenAI request to Claude format
-export function openaiToClaudeRequest(model, body, stream, credentials = null) {
+export function openaiToClaudeRequest(model, rawBody, stream, credentials = null) {
+  // Native /v1beta hints: Claude has no allowlist, so only the allowed declarations are
+  // converted, and a non-portable response format arrives as a system message (shallow
+  // copy — the caller's body is never mutated). When the allowlist removed every tool,
+  // the tool history is flattened too: Anthropic rejects tool_use / tool_result blocks
+  // in a request without `tools`. Mode NONE keeps its tools and tool_choice none.
+  const hinted = applyGeminiV1betaHintsForNonGemini(rawBody);
+  const body =
+    isToolsDisabledByGeminiPolicy(hinted) && Array.isArray(hinted?.messages)
+      ? { ...hinted, messages: flattenToolHistory(hinted.messages) }
+      : hinted;
   // Check if tool prefix should be disabled (configured per-provider or global)
   const disableToolPrefix = body?._disableToolPrefix === true;
   const routedProvider = credentials?._provider;
@@ -466,6 +489,12 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // Tool choice
   if (body.tool_choice) {
     result.tool_choice = convertOpenAIToolChoice(body.tool_choice);
+    // A forced tool must name the (OAuth-prefixed) declaration it targets.
+    const forced = result.tool_choice as { type?: unknown; name?: unknown };
+    const prefixed = `${CLAUDE_OAUTH_TOOL_PREFIX}${String(forced.name)}`;
+    if (forced.type === "tool" && toolNameMap.get(prefixed) === forced.name) {
+      result.tool_choice = { ...forced, name: prefixed };
+    }
   }
 
   // response_format: inject JSON structured output instruction into system prompt.
@@ -478,7 +507,12 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
       systemParts.push(
         `You must respond with valid JSON that strictly follows this JSON schema:\n\`\`\`json\n${schemaJson}\n\`\`\`\nRespond ONLY with the JSON object, no other text.`
       );
-    } else if (fmt.type === "json_object") {
+    } else if (
+      fmt.type === "json_object" &&
+      // A /v1beta MIME-only application/json request already carries the JSON-mode
+      // guidance in a system message; don't add a second, contradictory instruction.
+      !messagesContainGuidance(body.messages, GEMINI_JSON_MODE_GUIDANCE)
+    ) {
       systemParts.push(
         "You must respond with valid JSON. Respond ONLY with a JSON object, no other text."
       );
@@ -584,31 +618,17 @@ function getContentBlocksFromMessage(
           // {type:"file", file:{filename, file_data:"data:<mime>;base64,..."}}.
           // Map PDFs to a Claude document block and image mimes to an image block so the
           // attachment reaches the model instead of being silently dropped. Claude has no
-          // native video input, so non-pdf/non-image files are skipped here.
-          const fileData = part.file.file_data || part.file.data;
-          const fmatch =
-            typeof fileData === "string" ? fileData.match(/^data:([^;]+);base64,(.+)$/) : null;
-          if (fmatch) {
-            const mediaType = fmatch[1];
-            if (mediaType === "application/pdf") {
-              blocks.push({
-                type: "document",
-                source: { type: "base64", media_type: mediaType, data: fmatch[2] },
-                ...(part.file.filename ? { title: part.file.filename } : {}),
-              });
-            } else if (mediaType.startsWith("image/")) {
-              blocks.push({
-                type: "image",
-                source: { type: "base64", media_type: mediaType, data: fmatch[2] },
-              });
-            }
-          } else if (typeof fileData === "string" && /^https?:\/\//i.test(fileData)) {
-            blocks.push({
-              type: "document",
-              source: { type: "url", url: fileData },
-              ...(part.file.filename ? { title: part.file.filename } : {}),
-            });
-          }
+          // native audio / video input, so any other file keeps a readable reference.
+          blocks.push(filePartToClaudeBlock(part) ?? mediaTextBlock(part));
+        } else if (part.type === "file_url") {
+          // Internal /v1beta file reference: document / image / text, never `file_url`.
+          blocks.push(fileUrlPartToClaudeBlock(part));
+        } else if (claudeNativeDocument(part)) {
+          blocks.push(claudeNativeDocument(part));
+        } else if (describeMediaFallback(part) !== null) {
+          // input_audio / audio_url / Gemini-style document / url-only file: Anthropic has
+          // no such block, so the turn keeps a readable reference instead (never base64).
+          blocks.push(mediaTextBlock(part));
         }
       }
     }
@@ -617,6 +637,10 @@ function getContentBlocksFromMessage(
       for (const part of msg.content) {
         if (part.type === "text" && part.text) {
           blocks.push({ type: "text", text: part.text });
+        } else if (describeMediaFallback(part) !== null) {
+          // Assistant turns cannot carry images, documents or audio: keep a readable
+          // reference (internal file_url included) instead of dropping the media.
+          blocks.push(mediaTextBlock(part));
         } else if (part.type === "thinking" || part.type === "redacted_thinking") {
           // #6953 — thinking blocks with signature:"" (empty string) come from non-Anthropic
           // providers (codex/gpt-5.x).  Anthropic rejects replayed `thinking` blocks that
@@ -802,6 +826,15 @@ function openaiToClaudeRequestForAntigravity(model, body, stream) {
       }
       return tool;
     });
+  }
+
+  const forced = result.tool_choice as { type?: unknown; name?: unknown } | undefined;
+  if (
+    forced?.type === "tool" &&
+    typeof forced.name === "string" &&
+    forced.name.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
+  ) {
+    result.tool_choice = { ...forced, name: forced.name.slice(CLAUDE_OAUTH_TOOL_PREFIX.length) };
   }
 
   // Strip prefix from tool_use in messages

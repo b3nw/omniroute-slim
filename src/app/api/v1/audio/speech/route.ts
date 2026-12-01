@@ -3,6 +3,7 @@ import {
   getProviderCredentialsWithQuotaPreflight,
   clearRecoveredProviderState,
 } from "@/sse/services/auth";
+import { dispatchMediaOnConnection } from "@/sse/services/mediaConnectionDispatch";
 import { parseSpeechModel, getSpeechProvider } from "@omniroute/open-sse/config/audioRegistry.ts";
 import { resolveDynamicAudioProviders } from "@/app/api/v1/_shared/audioProviderNodes";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
@@ -17,6 +18,7 @@ import {
 import { attachOmniRouteMetaToResponse } from "@/domain/omnirouteResponseMeta";
 import { calculateModalCost } from "@/lib/usage/costCalculator";
 import { generateRequestId } from "@/shared/utils/requestId";
+import { getTrustedGeminiPreDispatchResponse } from "@omniroute/open-sse/services/geminiQuotaSelfHeal.ts";
 
 /**
  * Handle CORS preflight
@@ -82,25 +84,93 @@ async function postHandler(request, context) {
   const providerConfig =
     getSpeechProvider(provider) || dynamicProviders.find((dp) => dp.id === provider) || null;
 
-  // Get credentials — skip for local providers (authType: "none")
+  // Get credentials — skip for local providers (authType: "none").
+  // For unpinned Gemini TTS requests, rotate past locally pre-dispatch-exhausted
+  // connections (trusted WeakMap provenance) without mutating persistent cooldown state.
+  const forcedConnectionId = request.headers?.get?.("x-omniroute-connection")?.trim() || null;
+  const requiresAuth = Boolean(providerConfig && providerConfig.authType !== "none");
+  const credentialKey = providerConfig?.credentialProviderId || provider;
+  const excludedConnectionIds = new Set<string>();
+  let lastGeminiPreDispatchResponse: Response | null = null;
   let credentials = null;
-  if (providerConfig && providerConfig.authType !== "none") {
-    const credentialKey = providerConfig.credentialProviderId || provider;
-    credentials = await getProviderCredentialsWithQuotaPreflight(credentialKey);
-    if (!credentials) {
-      return errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${provider}`);
+  let response: Response | null = null;
+
+  const MAX_GEMINI_PREDISPATCH_ROTATIONS = 32;
+  for (let attempt = 0; attempt < MAX_GEMINI_PREDISPATCH_ROTATIONS; attempt++) {
+    credentials = null;
+    if (requiresAuth) {
+      const selectionOptions = {
+        ...(forcedConnectionId ? { forcedConnectionId } : {}),
+        ...(excludedConnectionIds.size > 0
+          ? { excludeConnectionIds: Array.from(excludedConnectionIds) }
+          : {}),
+      };
+      credentials = await getProviderCredentialsWithQuotaPreflight(
+        credentialKey,
+        null,
+        null,
+        resolvedModel || null,
+        selectionOptions
+      );
+      if (!credentials) {
+        if (lastGeminiPreDispatchResponse) return lastGeminiPreDispatchResponse;
+        return errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${provider}`);
+      }
+      if (isAllRateLimitedCredentials(credentials)) {
+        if (lastGeminiPreDispatchResponse) return lastGeminiPreDispatchResponse;
+        return rateLimitedProviderResponse(provider, credentials);
+      }
     }
-    if (isAllRateLimitedCredentials(credentials)) {
-      return rateLimitedProviderResponse(provider, credentials);
+
+    const synthesize = (attemptCredentials): Promise<Response> =>
+      handleAudioSpeech({
+        body,
+        credentials: attemptCredentials,
+        resolvedProvider: providerConfig,
+        resolvedModel,
+        signal: request.signal,
+      });
+
+    // RenderHour runs a billed job on the connection: bind its proxy and refresh an expiring
+    // OAuth token before anything is submitted, as the images route does.
+    response =
+      providerConfig?.format === "renderhour-tts"
+        ? await dispatchMediaOnConnection({
+            provider: providerConfig.credentialProviderId || provider,
+            credentials,
+            run: synthesize,
+            fail: (status, message) => errorResponse(status, message),
+          })
+        : await synthesize(credentials);
+
+    const isLocalGeminiPreDispatch =
+      response?.status === 429 && getTrustedGeminiPreDispatchResponse(response) !== null;
+    const rejectedConnId =
+      typeof (credentials as { connectionId?: unknown } | null)?.connectionId === "string"
+        ? ((credentials as { connectionId: string }).connectionId as string)
+        : null;
+
+    if (
+      isLocalGeminiPreDispatch &&
+      requiresAuth &&
+      !forcedConnectionId &&
+      rejectedConnId &&
+      !excludedConnectionIds.has(rejectedConnId)
+    ) {
+      lastGeminiPreDispatchResponse = response;
+      excludedConnectionIds.add(rejectedConnId);
+      continue;
     }
+
+    break;
   }
 
-  let response = await handleAudioSpeech({
-    body,
-    credentials,
-    resolvedProvider: providerConfig,
-    resolvedModel,
-  });
+  if (!response) {
+    return (
+      lastGeminiPreDispatchResponse ??
+      errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${provider}`)
+    );
+  }
   if (response?.ok) {
     await clearRecoveredProviderState(credentials);
     // TTS is billed per input character; attach cost telemetry without

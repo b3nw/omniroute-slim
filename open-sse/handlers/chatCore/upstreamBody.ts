@@ -23,6 +23,11 @@ import {
 import { FORMATS } from "../../translator/formats.ts";
 import { stripInternalBodyFields } from "../../config/cliFingerprints.ts";
 import { sanitizeRequestForResolvedTarget } from "../../services/targetRequestSanitizer.ts";
+import { GEMINI_V1BETA_HINT_KEYS } from "../../translator/helpers/geminiV1betaHints.ts";
+
+// Registry format of the gemini-cli provider. It has no request translator: the
+// executor translates the OpenAI-shaped body itself (translateChatRequestToGeminiCli).
+const GEMINI_CLI_TARGET_FORMAT = "gemini-cli";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
 type Body = Record<string, unknown>;
@@ -181,6 +186,20 @@ async function injectPromptCacheKey(
   return bodyToSend;
 }
 
+// Remove OmniRoute-only markers. For the gemini-cli target (unless the body is an
+// already-wrapped Cloud Code envelope) the native /v1beta hints are kept, because the
+// executor translates after this boundary and strips them from the wire payload itself.
+function stripInternalFieldsForTarget(bodyToSend: Body, targetFormat: string): void {
+  const keepGeminiHints = targetFormat === GEMINI_CLI_TARGET_FORMAT && !("request" in bodyToSend);
+  const keptHints = keepGeminiHints
+    ? GEMINI_V1BETA_HINT_KEYS.filter((key) => bodyToSend[key] !== undefined).map(
+        (key) => [key, bodyToSend[key]] as const
+      )
+    : [];
+  stripInternalBodyFields(bodyToSend);
+  for (const [key, value] of keptHints) bodyToSend[key] = value;
+}
+
 export async function prepareUpstreamBody(opts: {
   translatedBody: Body;
   modelToCall: string;
@@ -243,6 +262,6 @@ export async function prepareUpstreamBody(opts: {
   // All models, including universal/context-handoff summary models, pass through
   // this shared pre-executor boundary. Remove OmniRoute-only routing markers here
   // so custom executors that serialize their own request bodies cannot leak them.
-  stripInternalBodyFields(bodyToSend);
+  stripInternalFieldsForTarget(bodyToSend, targetFormat);
   return bodyToSend;
 }

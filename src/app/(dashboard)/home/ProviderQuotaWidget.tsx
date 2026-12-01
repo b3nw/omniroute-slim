@@ -4,7 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import Card from "@/shared/components/Card";
 import ProviderIcon from "@/shared/components/ProviderIcon";
-import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
+import {
+  getQuotaProviderKey,
+  isQuotaDashboardConnection,
+} from "@/shared/utils/providerQuotaVisibility";
 import QuotaMiniBar from "../dashboard/usage/components/ProviderLimits/QuotaMiniBar";
 import { PROVIDER_LABEL } from "../dashboard/usage/components/ProviderLimits/constants";
 import { translateUsageOrFallback } from "../dashboard/usage/components/ProviderLimits/i18nFallback";
@@ -22,6 +25,7 @@ type Connection = {
   id: string;
   provider: string;
   authType?: string;
+  providerSpecificData?: unknown;
   name?: string;
   displayName?: string;
   email?: string;
@@ -175,9 +179,7 @@ export default function ProviderQuotaWidget({
       const connectionData = connectionsResponse.ok ? await connectionsResponse.json() : {};
       const quotaResponseData = quotasResponse.ok ? await quotasResponse.json() : {};
       const relevant = ((connectionData.connections || []) as Connection[]).filter(
-        (connection) =>
-          USAGE_SUPPORTED_PROVIDERS.includes(connection.provider) &&
-          (connection.authType === "oauth" || connection.authType === "apikey")
+        isQuotaDashboardConnection
       );
       setConnections(relevant);
       setQuotaData(quotaResponseData.caches || {});
@@ -243,9 +245,11 @@ export default function ProviderQuotaWidget({
   const providerGroups = useMemo(() => {
     const groups = new Map<string, Connection[]>();
     for (const connection of connections) {
-      const group = groups.get(connection.provider) || [];
+      // InferX compatible nodes group under the first-class `inferx` key.
+      const key = getQuotaProviderKey(connection);
+      const group = groups.get(key) || [];
       group.push(connection);
-      groups.set(connection.provider, group);
+      groups.set(key, group);
     }
     return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
   }, [connections]);
@@ -312,9 +316,9 @@ export default function ProviderQuotaWidget({
           {connections.map((connection) => (
             <div key={connection.id} className="border border-border rounded-lg p-3 bg-bg-subtle">
               <div className="flex items-center gap-2 mb-2">
-                <ProviderIcon providerId={connection.provider} size={16} />
+                <ProviderIcon providerId={getQuotaProviderKey(connection)} size={16} />
                 <span className="text-xs font-semibold text-text-main truncate">
-                  {PROVIDER_LABEL[connection.provider] || connection.provider}
+                  {PROVIDER_LABEL[getQuotaProviderKey(connection)] || connection.provider}
                 </span>
               </div>
               <ConnectionQuotas connection={connection} cache={quotaData[connection.id]} />

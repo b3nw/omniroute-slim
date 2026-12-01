@@ -45,6 +45,11 @@ export function parseNpmDistTags(payload: unknown): string | null {
   return normalizeVersion(tags.latest);
 }
 
+/** PyPI JSON API (`https://pypi.org/pypi/<pkg>/json`): the latest release is `info.version`. */
+export function parsePypiPackage(payload: unknown): string | null {
+  return normalizeVersion(toRecord(toRecord(payload)?.info)?.version);
+}
+
 export function parseGithubRelease(payload: unknown, stripPrefix?: RegExp): string | null {
   const record = toRecord(payload);
   if (!record) return null;
@@ -122,6 +127,16 @@ export const CLIENT_VERSION_SOURCES: Record<ClientVersionTarget, VersionSource[]
     },
     {
       url: "https://api.github.com/repos/google-gemini/gemini-cli/releases/latest",
+      parse: (payload) => parseGithubRelease(payload),
+    },
+  ],
+  "mistral-vibe": [
+    {
+      url: "https://pypi.org/pypi/mistral-vibe/json",
+      parse: parsePypiPackage,
+    },
+    {
+      url: "https://api.github.com/repos/mistralai/mistral-vibe/releases/latest",
       parse: (payload) => parseGithubRelease(payload),
     },
   ],

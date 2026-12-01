@@ -9,6 +9,7 @@ import {
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { normalizeRoutingTags } from "@/domain/tagRouter";
 import { splitClaudeEffortSuffix } from "@omniroute/open-sse/config/providerModels.ts";
+import { GEMINI_THINKING_HINT } from "@omniroute/open-sse/translator/helpers/geminiV1betaHints.ts";
 
 type JsonRecord = Record<string, unknown>;
 const EFFORTS = new Set<ReasoningEffort>([
@@ -431,6 +432,7 @@ export async function resolveReasoningRoutingRule(
 }
 
 function clearReasoning(body: JsonRecord): void {
+  delete body[GEMINI_THINKING_HINT];
   delete body.reasoning_effort;
   delete body.reasoningEffort;
   delete body.reasoning;
@@ -448,6 +450,8 @@ function clearReasoning(body: JsonRecord): void {
 }
 
 function clearDiscreteReasoning(body: JsonRecord): void {
+  // A forced effort must not lose to the client's exact /v1beta thinkingConfig.
+  delete body[GEMINI_THINKING_HINT];
   delete body.reasoning_effort;
   delete body.reasoningEffort;
   delete body.effort;
@@ -472,6 +476,7 @@ function clearDiscreteReasoning(body: JsonRecord): void {
 }
 
 function removeBudgets(body: JsonRecord): void {
+  delete body[GEMINI_THINKING_HINT];
   delete body.thinking_budget;
   delete body.thinkingBudget;
   const thinking = { ...asRecord(body.thinking) };

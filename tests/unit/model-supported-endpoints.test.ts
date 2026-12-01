@@ -56,3 +56,30 @@ test("classifies operation-specific media endpoints for the model catalog", () =
     type: "audio",
   });
 });
+
+// ─── decisions (System One / native Decisions, #13987 / #39) ───────────────────────────
+
+test("classifies decisions-only models as the decisions model kind", () => {
+  assert.deepEqual(classifyModelSupportedEndpoints(["decisions"]), { type: "decisions" });
+  // A row that also names a chat endpoint keeps its chat classification.
+  assert.deepEqual(classifyModelSupportedEndpoints(["chat", "decisions"]), {});
+});
+
+test("accepts decisions in model metadata and maps its dialects to the canonical value", async () => {
+  assert.ok(MODEL_SUPPORTED_ENDPOINT_VALUES.includes("decisions"));
+  assert.deepEqual(normalizeModelSupportedEndpoints(["decisions"]), ["decisions"]);
+  const { toCanonicalProviderModelEndpoints } =
+    await import("../../src/shared/constants/modelSupportedEndpoints.ts");
+  assert.deepEqual(toCanonicalProviderModelEndpoints(["/v1/decisions"]), ["decisions"]);
+  assert.deepEqual(toCanonicalProviderModelEndpoints(["systemone"]), ["decisions"]);
+
+  const { providerModelMutationSchema } =
+    await import("../../src/shared/validation/schemas/provider.ts");
+  const parsed = providerModelMutationSchema.safeParse({
+    provider: "typesafe",
+    modelId: "jev-latest",
+    supportedEndpoints: ["decisions"],
+  });
+  assert.equal(parsed.success, true);
+  assert.deepEqual(parsed.success && parsed.data.supportedEndpoints, ["decisions"]);
+});

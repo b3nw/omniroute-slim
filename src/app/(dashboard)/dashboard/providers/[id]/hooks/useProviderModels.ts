@@ -21,9 +21,16 @@ import { buildQualifiedAliasTarget } from "@/shared/utils/providerModelAliases";
 
 // ──── types ─────────────────────────────────────────────────────────────────
 
+export interface ModelContextOverrideEntry {
+  modelId: string;
+  contextWindowOverride: number;
+  contextWindowOverrideSource?: string;
+}
+
 export interface ModelMeta {
   customModels: CompatModelRow[];
   modelCompatOverrides: Array<CompatModelRow & { id: string }>;
+  modelContextOverrides?: ModelContextOverrideEntry[];
 }
 
 export interface UseProviderModelsReturn {
@@ -122,6 +129,9 @@ export function useProviderModels(
       setModelMeta({
         customModels: data.models || [],
         modelCompatOverrides: data.modelCompatOverrides || [],
+        modelContextOverrides: Array.isArray(data.modelContextOverrides)
+          ? data.modelContextOverrides
+          : undefined,
       });
       try {
         const syncRes = await fetch(

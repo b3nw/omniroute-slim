@@ -111,7 +111,9 @@ test("warmModelCatalogCache warms the OpenRouter catalog once, and a real reques
     });
 
     await warmModelCatalogCache();
-    assert.equal(fetchCallCount, 1, "warmup should fetch the OpenRouter catalog exactly once");
+    // One refresh = the default listing + the `output_modalities=decisions` listing (#21302),
+    // fetched together.
+    assert.equal(fetchCallCount, 2, "warmup should refresh the OpenRouter catalog exactly once");
 
     // A real client authenticating with a DIFFERENT apiKey than the warmup's
     // anonymous request must NOT re-trigger the network fetch — this is the
@@ -123,7 +125,7 @@ test("warmModelCatalogCache warms the OpenRouter catalog once, and a real reques
     await (await getUnifiedModelsResponse(realReq)).text();
     assert.equal(
       fetchCallCount,
-      1,
+      2,
       "a real request with a different apiKey should reuse the warmed OpenRouter cache, not re-fetch"
     );
   } finally {

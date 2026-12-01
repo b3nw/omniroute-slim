@@ -171,3 +171,27 @@ export function resolveComboTerminalStatus(
 
   return entries.some((e) => e.kind === "timeout") ? 504 : 502;
 }
+
+/**
+ * Message for the G1 loop-safety 504 (comboTimeoutMs / COMBO_LOOP_SAFETY_TIMEOUT_MS fired
+ * before any target produced a terminal response). Lists at most five tried targets.
+ */
+export function buildLoopSafetyTimeoutMessage(
+  loopSafetyMs: number,
+  recordedAttempts: number,
+  totalTargets: number,
+  entries: ReadonlyArray<ComboErrorEntry>
+): string {
+  const summary = entries
+    .slice(0, 5)
+    .map((e) => `${e.model} (${e.status})`)
+    .join(", ");
+  const tried =
+    entries.length > 0
+      ? ` | tried: ${summary}${entries.length > 5 ? `... (+${entries.length - 5})` : ""}`
+      : "";
+  return (
+    `Combo global timeout (${loopSafetyMs}ms) after ${recordedAttempts}/${totalTargets} targets` +
+    `${tried} without a terminal response`
+  );
+}

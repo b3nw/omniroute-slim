@@ -1,4 +1,6 @@
 import { getCodexRequestDefaults } from "@/lib/providers/requestDefaults";
+import { getApiKeyCodexServiceTier } from "@/lib/providers/codexApiKeyServiceMode";
+import { scopeCodexServiceTierDefault } from "@/lib/providers/codexServiceTierModels";
 import {
   getCodexModelScope,
   getCodexRateLimitKey,
@@ -1199,11 +1201,18 @@ export class CodexExecutor extends BaseExecutor {
     }
     delete body._nativeCodexPassthrough;
 
-    const requestServiceTier = normalizeServiceTierValue(body.service_tier);
+    const requestServiceTier =
+      getApiKeyCodexServiceTier(credentials) ?? normalizeServiceTierValue(body.service_tier);
     if (requestServiceTier) {
       body.service_tier = requestServiceTier;
-    } else if (requestDefaults.serviceTier) {
-      body.service_tier = requestDefaults.serviceTier;
+    } else {
+      const connectionServiceTier = scopeCodexServiceTierDefault(
+        requestDefaults.serviceTier,
+        model
+      );
+      if (connectionServiceTier) {
+        body.service_tier = connectionServiceTier;
+      }
     }
 
     // Issue #1832 & #1853: Map messages to input for clients like Cursor 5.5 that use responses/compact but send messages instead of input.

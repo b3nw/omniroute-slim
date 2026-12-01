@@ -1,4 +1,5 @@
 import { register } from "../registry.ts";
+import { mergeCacheCreationFields } from "../../utils/cacheWriteUsage.ts";
 import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
 import { hasToolCallShim, applyToolCallShimToBuffer } from "../helpers/toolCallShim.ts";
@@ -322,8 +323,13 @@ function readUsageCounters(usage) {
 // usage-only chunks that carry `choices: []` (#11817).
 function trackUsageFromChunk(chunk, state) {
   if (!chunk.usage || typeof chunk.usage !== "object") return;
-  const { promptTokens, outputTokens, cacheReadTokens, cacheCreateTokens } = readUsageCounters(
-    chunk.usage
+  const counters = readUsageCounters(chunk.usage);
+  const { promptTokens, outputTokens, cacheReadTokens } = counters;
+  // Subtract the same reported aggregate the tier fields emit; tier-only receipts have none.
+  const cacheFields = mergeCacheCreationFields(state.usage, chunk.usage);
+  const cacheCreateTokens = firstNumber(
+    cacheFields.cache_creation_input_tokens,
+    counters.cacheCreateTokens
   );
 
   // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
@@ -331,6 +337,7 @@ function trackUsageFromChunk(chunk, state) {
   const inputTokens = promptTokens - cacheReadTokens - cacheCreateTokens;
 
   state.usage = {
+    ...cacheFields,
     input_tokens: inputTokens,
     output_tokens: outputTokens,
   };
@@ -379,7 +386,13 @@ export function openaiToClaudeResponse(chunk, state) {
   const choice = chunkChoice || state.pendingClaudeFinishChoice;
   if (!choice) return null;
   if (flushingPendingFinish) state.pendingClaudeFinishChoice = null;
-  const delta = choice.delta;
+  // The deferred choice was already processed on the pass that received it: its
+  // text / reasoning / tool-arg fragments were emitted then, and only the
+  // terminal blocks were held back for the real usage. Re-reading the delta
+  // here replays the trailing fragment a second time, so an OpenAI→Claude
+  // client that concatenates input_json_delta into one JSON string receives the
+  // final fragment twice and fails to parse the tool input.
+  const delta = flushingPendingFinish ? undefined : choice.delta;
   // First chunk - ALWAYS send message_start first
   if (!state.messageStartSent) {
     state.messageStartSent = true;

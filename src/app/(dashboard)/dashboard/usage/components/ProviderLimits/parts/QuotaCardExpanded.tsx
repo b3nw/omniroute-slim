@@ -10,7 +10,9 @@ import {
   type ProviderBillingStatus,
 } from "@/shared/utils/providerBilling";
 import {
+  CURRENCY_SYMBOLS,
   formatCountdown,
+  formatQuotaAmountPair,
   formatQuotaLabel,
   getBarColor,
   getQuotaRemainingPercentage,
@@ -20,16 +22,6 @@ import {
 import QuotaMiniBar from "../QuotaMiniBar";
 import { translateUsageOrFallback, type UsageTranslationValues } from "../i18nFallback";
 import { hasFixedQuotaOrder, hasCanonicalWindowOrder, sortQuotasByWindow } from "../quotaParsing";
-
-const CURRENCY_SYMBOLS: Record<string, string> = {
-  USD: "$",
-  CNY: "¥",
-  EUR: "€",
-  GBP: "£",
-  JPY: "¥",
-  KRW: "₩",
-  INR: "₹",
-};
 
 const DEFAULT_VISIBLE_ROWS = 3;
 
@@ -130,6 +122,7 @@ export function shouldShowLoadingPlaceholder(
 interface Props {
   quotas: any[];
   providerId?: string;
+  model?: string | null;
   loading: boolean;
   error: string | null;
   message?: string | null;
@@ -239,7 +232,7 @@ function QuotaDetailRow({
   }
 
   const pctRaw = getQuotaRemainingPercentage(q);
-  const pct = Math.round(pctRaw);
+  const pct = Math.round(pctRaw); // getQuotaRemainingPercentage already clamps
   const colors = getBarColor(pct);
   const cd = formatCountdown(q.resetAt);
   const label = q.displayName || formatQuotaLabel(q.name);
@@ -247,8 +240,10 @@ function QuotaDetailRow({
   const totalNum = Number(q.total || 0);
   const showUsage = shouldShowQuotaUsageCount(q);
 
+  const rowTitle = q.model ? `${label} (${q.model})` : q.modelKey || q.name;
+
   return (
-    <div className="flex flex-col gap-1 py-1" title={q.modelKey || q.name}>
+    <div className="flex flex-col gap-1 py-1" title={rowTitle}>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[12px] font-medium text-text-main truncate">{label}</span>
         <span
@@ -277,11 +272,7 @@ function QuotaDetailRow({
       {!q.unlimited && <QuotaMiniBar percent={pct} size="sm" />}
       <div className="flex items-center justify-between gap-2 text-[10px] text-text-muted tabular-nums">
         <span>
-          {showUsage && (
-            <>
-              {usedNum.toLocaleString()} / {totalNum.toLocaleString()}
-            </>
-          )}
+          {showUsage && formatQuotaAmountPair(usedNum, totalNum, q.currency, q.quotaSource)}
         </span>
         {q.staleAfterReset ? (
           <span title={t("refreshing")}>⟳</span>
@@ -298,6 +289,7 @@ function QuotaDetailRow({
 export default function QuotaCardExpanded({
   quotas,
   providerId,
+  model,
   loading,
   error,
   message,
@@ -330,6 +322,13 @@ export default function QuotaCardExpanded({
     () => getVisibleQuotas(sortedQuotas, expanded),
     [sortedQuotas, expanded]
   );
+  const resolvedModel = useMemo(() => {
+    if (typeof model === "string" && model.trim()) return model.trim();
+    const firstModel = sortedQuotas.find(
+      (q) => typeof q?.model === "string" && q.model.trim().length > 0
+    )?.model;
+    return typeof firstModel === "string" ? firstModel.trim() : null;
+  }, [model, sortedQuotas]);
   const hiddenCount = sortedQuotas.length - visibleQuotas.length;
 
   const refreshedLabel = refreshedAt
@@ -362,16 +361,26 @@ export default function QuotaCardExpanded({
       ) : quotas.length === 0 ? (
         <div className="text-[11px] text-text-muted italic">{t("noQuotaData")}</div>
       ) : (
-        <div className="flex flex-col divide-y divide-border/40">
-          {visibleQuotas.map((q, i) => (
-            <QuotaDetailRow
-              key={`${q.name}-${q.modelKey ?? ""}-${i}`}
-              q={q}
-              onHideQuota={onHideQuota}
-              onOpenResetCredits={q.isResetCredits ? onOpenResetCredits : undefined}
-              loadingResetCredits={loadingResetCredits}
-            />
-          ))}
+        <div className="flex flex-col">
+          {resolvedModel && (
+            <div
+              className="flex items-center justify-between gap-2 pb-1 text-[10px] text-text-muted"
+              title={resolvedModel}
+            >
+              <span className="truncate font-mono">{resolvedModel}</span>
+            </div>
+          )}
+          <div className="flex flex-col divide-y divide-border/40">
+            {visibleQuotas.map((q, i) => (
+              <QuotaDetailRow
+                key={`${q.name}-${q.modelKey ?? ""}-${i}`}
+                q={q}
+                onHideQuota={onHideQuota}
+                onOpenResetCredits={q.isResetCredits ? onOpenResetCredits : undefined}
+                loadingResetCredits={loadingResetCredits}
+              />
+            ))}
+          </div>
         </div>
       )}
 

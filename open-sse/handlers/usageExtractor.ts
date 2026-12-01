@@ -2,6 +2,8 @@
  * Extract usage from non-streaming response body
  * Handles different provider response formats
  */
+import { cacheCreationFields } from "../utils/cacheWriteUsage.ts";
+
 export function extractUsageFromResponse(responseBody, provider) {
   if (!responseBody || typeof responseBody !== "object") return null;
   const providerId = typeof provider === "string" ? provider.toLowerCase() : "";
@@ -17,6 +19,7 @@ export function extractUsageFromResponse(responseBody, provider) {
     responseBody.usage.prompt_tokens !== undefined
   ) {
     return {
+      ...cacheCreationFields(responseBody.usage),
       prompt_tokens: responseBody.usage.prompt_tokens || 0,
       completion_tokens: responseBody.usage.completion_tokens || 0,
       // DeepSeek native API uses flat prompt_cache_hit_tokens (NOT
@@ -55,15 +58,21 @@ export function extractUsageFromResponse(responseBody, provider) {
     const inputTokens = responseBody.usage.input_tokens || 0;
     const cacheRead = responseBody.usage.cache_read_input_tokens || 0;
     const cacheCreation = responseBody.usage.cache_creation_input_tokens || 0;
+    const cacheFields = cacheCreationFields(responseBody.usage);
 
     // Total prompt tokens = input + cache_read + cache_creation (per Claude API docs)
     const promptTokens = inputTokens + cacheRead + cacheCreation;
 
     return {
+      ...cacheFields,
       prompt_tokens: promptTokens,
       completion_tokens: responseBody.usage.output_tokens || 0,
       cache_read_input_tokens: cacheRead,
-      cache_creation_input_tokens: cacheCreation,
+      // Tier buckets without an aggregate leave it absent: a 0 would contradict them.
+      ...(responseBody.usage.cache_creation_input_tokens == null &&
+      cacheFields.cache_creation !== undefined
+        ? {}
+        : { cache_creation_input_tokens: cacheCreation }),
       ...(typeof responseBody.usage.output_tokens_details?.thinking_tokens === "number"
         ? { reasoning_tokens: responseBody.usage.output_tokens_details.thinking_tokens }
         : {}),
@@ -90,6 +99,8 @@ export function extractUsageFromResponse(responseBody, provider) {
         responsesUsage.output_tokens_details?.reasoning_tokens ??
         responsesUsage.completion_tokens_details?.reasoning_tokens ??
         responsesUsage.reasoning_tokens,
+      // Last, so a reported nested aggregate is not reset by the absent top-level key.
+      ...cacheCreationFields(responsesUsage),
     };
   }
 

@@ -7,10 +7,13 @@
  * describe which commit, tier and upstream alignment it was built from without being a
  * git checkout. Surfaced as `build` on `GET /api/system/version`.
  *
+ * `OMNIROUTE_EXT_SHA` is an optional build-time extension revision. It is only
+ * included (as `extSha`) when set, so builds without it keep the default shape.
+ *
  * Pure and dependency-free so it is unit-testable with an injected env.
  */
 
-export const DEFAULT_UPSTREAM_BASE = "3.8.52";
+export const DEFAULT_UPSTREAM_BASE = "3.8.55";
 
 export interface BuildInfo {
   sha: string;
@@ -19,6 +22,7 @@ export interface BuildInfo {
   upstreamBase: string;
   seq: number;
   builtAt: string;
+  extSha?: string;
 }
 
 function envString(value: string | undefined, fallback: string): string {
@@ -32,6 +36,7 @@ function envSeq(value: string | undefined): number {
 }
 
 export function getBuildInfo(env: NodeJS.ProcessEnv = process.env): BuildInfo {
+  const extSha = envString(env.OMNIROUTE_EXT_SHA, "");
   return {
     sha: envString(env.OMNIROUTE_BUILD_SHA, "unknown"),
     ref: envString(env.OMNIROUTE_BUILD_REF, "unknown"),
@@ -39,5 +44,6 @@ export function getBuildInfo(env: NodeJS.ProcessEnv = process.env): BuildInfo {
     upstreamBase: envString(env.OMNIROUTE_UPSTREAM_BASE, DEFAULT_UPSTREAM_BASE),
     seq: envSeq(env.OMNIROUTE_BUILD_SEQ),
     builtAt: envString(env.OMNIROUTE_BUILD_DATE, "unknown"),
+    ...(extSha ? { extSha } : {}),
   };
 }

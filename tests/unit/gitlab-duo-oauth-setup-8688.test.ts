@@ -56,7 +56,7 @@ test("#8688 OAuthModal skips auto-start and renders GitlabDuoSetupStep (#8688)",
 
   // Auto-start must be skipped when the setup step is active.
   const openEffect = modal.match(
-    /\/\/ Reset state and start OAuth when modal opens[\s\S]*?}, \[isOpen, provider, startOAuthFlow\]\);/
+    /\/\/ Reset state and start OAuth when modal opens[\s\S]*?}, \[\s*isOpen,\s*provider,\s*startOAuthFlow\b[^\]]*\]\);/
   );
   assert.ok(openEffect, "expected the modal-open useEffect");
   assert.match(openEffect![0], /startsInGitlabDuoSetup/);

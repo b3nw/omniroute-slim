@@ -8,7 +8,7 @@ import {
   resolveWebProviderHost,
 } from "@/shared/constants/providers";
 import { parseBulkApiKeys } from "@/shared/utils/bulkApiKeyParser";
-import { providerHasFreeModels } from "@/shared/utils/freeModels";
+import { freeOnlyImportHintKey, providerSupportsFreeOnlyImport } from "@/shared/utils/freeModels";
 import {
   isBaseUrlConfigurableProvider,
   getProviderBaseUrlDefault,
@@ -46,6 +46,8 @@ export interface AddApiKeyModalProps {
   providerName?: string;
   providerWebsite?: string;
   initialBaseUrl?: string;
+  /** Base URL of the compatible node backing this provider (detection only; never persisted). */
+  nodeBaseUrl?: string;
   existingConnectionCount?: number;
   isCompatible?: boolean;
   isAnthropic?: boolean;
@@ -70,6 +72,7 @@ export default function AddApiKeyModal({
   providerName,
   providerWebsite,
   initialBaseUrl,
+  nodeBaseUrl,
   existingConnectionCount = 0,
   isCompatible,
   isAnthropic,
@@ -81,7 +84,7 @@ export default function AddApiKeyModal({
   onClose,
 }: AddApiKeyModalProps) {
   const t = useTranslations("providers");
-  const showFreeModelsToggle = providerHasFreeModels(provider);
+  const showFreeModelsToggle = providerSupportsFreeOnlyImport(provider);
   const usesBaseUrl = isBaseUrlConfigurableProvider(provider);
   const defaultBaseUrl = getProviderBaseUrlDefault(provider);
   const isVertex = provider === "vertex" || provider === "vertex-partner";
@@ -116,7 +119,7 @@ export default function AddApiKeyModal({
     tokenSecret: "", // #5446 — Modal Token Secret (joined with apiKey as id:secret)
     defaultModel: "",
     priority: 1,
-    baseUrl: initialBaseUrl || defaultBaseUrl,
+    baseUrl: initialBaseUrl || defaultBaseUrl || nodeBaseUrl || "",
     cx: "",
     region: showsRegion ? defaultRegion : "",
     awsAccessKeyId: "",
@@ -164,11 +167,11 @@ export default function AddApiKeyModal({
     setFormData((current) => ({
       ...current,
       name: computeConnectionDefaultName(existingConnectionCount),
-      baseUrl: initialBaseUrl || defaultBaseUrl,
+      baseUrl: initialBaseUrl || defaultBaseUrl || nodeBaseUrl || "",
     }));
     setValidationResult(null);
     setSaveError(null);
-  }, [defaultBaseUrl, initialBaseUrl, isOpen, existingConnectionCount]);
+  }, [defaultBaseUrl, initialBaseUrl, nodeBaseUrl, isOpen, existingConnectionCount]);
   const bulkSupported = supportsBulkApiKey(provider);
   const [mode, setMode] = useState<"single" | "bulk">("single");
   const [bulkText, setBulkText] = useState("");
@@ -510,7 +513,7 @@ export default function AddApiKeyModal({
       checked={formData.importFreeModelsOnly}
       onChange={(checked) => setFormData({ ...formData, importFreeModelsOnly: checked })}
       label={t("importFreeModelsOnlyLabel")}
-      description={t("importFreeModelsOnlyHint")}
+      description={t(freeOnlyImportHintKey(provider))}
     />
   ) : null;
 
@@ -998,6 +1001,7 @@ export default function AddApiKeyModal({
               values={formData}
               onChange={(patch) => setFormData({ ...formData, ...patch })}
               t={t}
+              baseUrl={formData.baseUrl || nodeBaseUrl || initialBaseUrl}
             />
             {isCompatible && (
               <Input

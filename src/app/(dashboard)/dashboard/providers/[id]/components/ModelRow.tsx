@@ -17,6 +17,11 @@ import {
 } from "@/shared/utils/modelCatalogSearch";
 import { providerText } from "../providerPageHelpers";
 import ModelCompatPopover from "./ModelCompatPopover";
+import {
+  ContextWindowOverrideEditButton,
+  ContextWindowOverrideField,
+  useContextWindowOverrideEditor,
+} from "./ContextWindowOverrideEditor";
 
 // ---------------------------------------------------------------------------
 // Shared prop types
@@ -284,6 +289,12 @@ export interface ModelRowProps {
   onTestModel?: (modelId: string, fullModel: string) => Promise<void>;
   testStatus?: "ok" | "error" | "quota" | null;
   testingModel?: boolean;
+  // Manual context-window override for catalog models. Opt-in: without the
+  // callback the row renders exactly as before (no badge, no editor).
+  contextWindowOverride?: number | null;
+  onSaveContextWindowOverride?: (modelId: string, value: number | null) => Promise<boolean | void>;
+  savingContextOverride?: boolean;
+  contextOverrideDisabled?: boolean;
 }
 
 export default function ModelRow({
@@ -307,8 +318,19 @@ export default function ModelRow({
   onTestModel,
   testStatus,
   testingModel,
+  contextWindowOverride,
+  onSaveContextWindowOverride,
+  savingContextOverride,
+  contextOverrideDisabled = false,
 }: ModelRowProps) {
   const isHidden = Boolean(model.isHidden);
+  const contextEditor = useContextWindowOverrideEditor({
+    modelId: model.id,
+    override: contextWindowOverride,
+    onSave: onSaveContextWindowOverride,
+    disabled: contextOverrideDisabled,
+    saving: savingContextOverride,
+  });
   const [editing, setEditing] = useState(false);
   const [aliasValue, setAliasValue] = useState(alias || "");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -363,6 +385,15 @@ export default function ModelRow({
           {fullModel}
         </code>
         <ModelSourceBadge source={model.source} />
+        {onSaveContextWindowOverride && (
+          <ContextWindowOverrideField
+            editor={contextEditor}
+            override={contextWindowOverride}
+            disabled={contextOverrideDisabled}
+            saving={savingContextOverride}
+            t={t}
+          />
+        )}
         {onSetAlias && (
           <span className="flex min-w-0 items-center text-[9px] gap-1">
             {editing ? (
@@ -404,6 +435,13 @@ export default function ModelRow({
         </button>
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        {onSaveContextWindowOverride && (
+          <ContextWindowOverrideEditButton
+            editor={contextEditor}
+            disabled={contextOverrideDisabled}
+            t={t}
+          />
+        )}
         {onTestModel && (
           <button
             onClick={() => onTestModel(model.id, fullModel)}

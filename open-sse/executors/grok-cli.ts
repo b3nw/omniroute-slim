@@ -15,6 +15,7 @@ import {
   GROK_BUILD_SUPPORTED_REASONING_EFFORTS,
   GROK_BUILD_TOKEN_URL,
 } from "../config/grokBuild.ts";
+import { getRegistryModelThinkingEfforts } from "../config/providerRegistry.ts";
 import { resolvePublicCred } from "../utils/publicCreds.ts";
 import {
   BaseExecutor,
@@ -137,13 +138,27 @@ function ensureReasoningInclude(value: unknown): unknown[] {
   return include;
 }
 
+// A model that declares its own efforts (e.g. grok-4.7-build-fast's xhigh) widens the
+// baseline; undeclared models (grok-4.5, grok-code-fast-1) keep low/medium/high only.
+function getGrokBuildReasoningEffortSet(model: string): ReadonlySet<string> {
+  const declared = getRegistryModelThinkingEfforts("grok-cli", model);
+  if (!declared?.length) return GROK_BUILD_REASONING_EFFORT_SET;
+  return new Set([...GROK_BUILD_REASONING_EFFORT_SET, ...declared]);
+}
+
 function normalizeGrokBuildReasoning(
   value: unknown,
   model: string
 ): Record<string, unknown> | null {
   const reasoning = asRequestRecord(value);
   const hasExplicitEffort = Object.prototype.hasOwnProperty.call(reasoning, "effort");
-  if (!GROK_BUILD_REASONING_EFFORT_SET.has(String(reasoning.effort))) {
+  const allowedEfforts = getGrokBuildReasoningEffortSet(model);
+  // BaseExecutor's max → xhigh clamp runs after transformRequest, so apply it here
+  // before the unsupported "max" would be stripped.
+  if (reasoning.effort === "max" && allowedEfforts.has("xhigh")) {
+    reasoning.effort = "xhigh";
+  }
+  if (!allowedEfforts.has(String(reasoning.effort))) {
     delete reasoning.effort;
   }
   if (model === "grok-composer-2.5-fast") {
@@ -329,7 +344,7 @@ export class GrokCliExecutor extends BaseExecutor {
     const base = super.transformRequest(model, body, stream, _credentials);
     const transformed = asRequestRecord(base);
     if (!transformed.model) {
-      transformed.model = model || "grok-composer-2.5-fast";
+      transformed.model = model || "grok-4.7";
     }
     transformed.stream = !!stream;
 

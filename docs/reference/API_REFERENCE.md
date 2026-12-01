@@ -535,7 +535,13 @@ Web/search provider abstraction (Tavily, Brave, Exa, Serper, etc.).
 ## Web Fetch API
 
 Extract content from a URL via a configured web-fetch provider (Firecrawl, Jina
-Reader, Tavily Extract, TinyFish Fetch, Nimble Extract).
+Reader, Tavily Extract, TinyFish Fetch, Nimble Extract, Keenable Fetch).
+
+Keenable Fetch (`keenable-search`) returns Markdown only (any other `format` is a
+`400`) and caps content at 100,000 characters. It works without a key: an explicit
+`provider: "keenable-search"` request with no connection uses Keenable's keyless endpoint
+(per-IP rate limits). A configured key only lifts those limits; auto-select uses Keenable
+only when a key is configured.
 
 | Method | Path            | Description                                               |
 | ------ | --------------- | --------------------------------------------------------- |
@@ -544,7 +550,8 @@ Reader, Tavily Extract, TinyFish Fetch, Nimble Extract).
 **Auth:** Bearer API key (`extractApiKey` + `isValidApiKey`). Policy enforced via `enforceApiKeyPolicy`.
 
 **Quota-aware fallback (#8297):** when no explicit `provider` is given, the pool
-(`firecrawl` → `jina-reader` → `tavily-search` → `tinyfish` → `nimble-search`) is
+(`firecrawl` → `jina-reader` → `tavily-search` → `tinyfish` → `nimble-search` →
+`keenable-search`) is
 walked in fixed
 priority order (fill-first) — a rate-limited-but-configured provider is skipped
 instead of short-circuiting the request, and a retryable/quota upstream failure
@@ -667,7 +674,7 @@ refusal. On success:
 ```jsonc
 {
   "allowed": true,
-  // present only when the key opted into per-key usage limits (daily/weekly USD):
+  // present only when the key opted into per-key usage limits (daily/weekly/5-hour USD):
   "personal": {
     "dailySpentUsd": 1.25,
     "dailyLimitUsd": 5,

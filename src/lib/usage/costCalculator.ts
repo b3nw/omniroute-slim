@@ -55,14 +55,32 @@ const USD_TICKS_PER_DOLLAR = 10_000_000_000;
  * is present, so callers can trust it over the token × pricing estimate. Currently
  * only xAI's `cost_in_usd_ticks` field is handled — see comment above.
  */
-function extractExactCostUsd(
-  tokens: Record<string, number | undefined> | null | undefined
-): number | null {
-  const ticks = tokens?.cost_in_usd_ticks;
+export function extractExactCostUsd(tokens: unknown): number | null {
+  if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) return null;
+  const ticks = (tokens as Record<string, unknown>).cost_in_usd_ticks;
   if (typeof ticks === "number" && Number.isFinite(ticks) && ticks >= 0) {
     return ticks / USD_TICKS_PER_DOLLAR;
   }
   return null;
+}
+
+/**
+ * Overlay a pricing row's `long_context` tier rates when the request prompt size
+ * (`inputTokens`) crosses its positive `threshold` (inclusive when `inclusive === true`,
+ * exclusive otherwise), matching cacheWriteEstimate.ts.
+ */
+function resolvePricingForPrompt(
+  pricing: Record<string, unknown>,
+  inputTokens: number
+): Record<string, unknown> {
+  const tier = pricing.long_context;
+  if (!tier || typeof tier !== "object" || Array.isArray(tier)) return pricing;
+  const tierRecord = tier as Record<string, unknown>;
+  const threshold = typeof tierRecord.threshold === "number" ? tierRecord.threshold : Number.NaN;
+  if (!Number.isFinite(threshold) || threshold <= 0) return pricing;
+  const crossed =
+    tierRecord.inclusive === true ? inputTokens >= threshold : inputTokens > threshold;
+  return crossed ? { ...pricing, ...tierRecord } : pricing;
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -139,14 +157,15 @@ export function computeCostFromPricing(
   // per-token pricing rows exist only for estimation, so display surfaces opt in
   // to show $0 instead of an inflated estimate (#5552).
   if (options.flatRateAsZero && isFlatRateProvider(options.provider)) return 0;
-  const inputPrice = toNumber(pricing.input, 0);
-  const cachedPrice = toNumber(pricing.cached, inputPrice);
-  const outputPrice = toNumber(pricing.output, 0);
-  const reasoningPrice = toNumber(pricing.reasoning, outputPrice);
-  const cacheCreationPrice = toNumber(pricing.cache_creation, inputPrice);
+  const inputTokens = tokens.input ?? tokens.prompt_tokens ?? tokens.input_tokens ?? 0;
+  const effectivePricing = resolvePricingForPrompt(pricing, inputTokens);
+  const inputPrice = toNumber(effectivePricing.input, 0);
+  const cachedPrice = toNumber(effectivePricing.cached, inputPrice);
+  const outputPrice = toNumber(effectivePricing.output, 0);
+  const reasoningPrice = toNumber(effectivePricing.reasoning, outputPrice);
+  const cacheCreationPrice = toNumber(effectivePricing.cache_creation, inputPrice);
 
   let cost = 0;
-  const inputTokens = tokens.input ?? tokens.prompt_tokens ?? tokens.input_tokens ?? 0;
   const cachedTokens =
     tokens.cacheRead ?? tokens.cached_tokens ?? tokens.cache_read_input_tokens ?? 0;
   const cacheCreationTokens = tokens.cacheCreation ?? tokens.cache_creation_input_tokens ?? 0;
@@ -164,7 +183,11 @@ export function computeCostFromPricing(
   // completion_tokens is reasoning-inclusive. Reasoning is already billed at
   // the output rate above, so a dedicated price contributes only its premium.
   const reasoningTokens = tokens.reasoning ?? tokens.reasoning_tokens ?? 0;
-  if (reasoningTokens > 0 && pricing.reasoning !== undefined && pricing.reasoning !== null) {
+  if (
+    reasoningTokens > 0 &&
+    effectivePricing.reasoning !== undefined &&
+    effectivePricing.reasoning !== null
+  ) {
     cost += reasoningTokens * ((reasoningPrice - outputPrice) / 1_000_000);
   }
 
@@ -173,18 +196,14 @@ export function computeCostFromPricing(
   return cost * getCodexFastCostMultiplier(options.provider, options.model, options.serviceTier);
 }
 
-export async function calculateCost(
-  provider: string,
-  model: string,
-  tokens: Record<string, number | undefined> | null | undefined,
-  options: CostCalculationOptions = {}
-): Promise<number> {
-  if (!tokens || !provider || !model) return 0;
+/** A token cost plus whether a price (pricing row or exact provider cost) was found. */
+export type CostCalculationResult = { costUsd: number; priced: boolean };
 
-  // Short-circuit before any pricing DB lookup when an exact, provider-reported
-  // cost is present (currently xAI's `cost_in_usd_ticks` — see extractExactCostUsd).
-  const exactCostUsd = extractExactCostUsd(tokens);
-  if (exactCostUsd !== null) return exactCostUsd;
+export async function resolveCostPricing(
+  provider: string,
+  model: string
+): Promise<Record<string, unknown> | null> {
+  if (!provider || !model) return null;
 
   try {
     const { getPricingForModel } = await import("@/lib/db/settings");
@@ -204,21 +223,42 @@ export async function calculateCost(
         }
       }
     }
-    if (!pricing) return 0;
-
-    const pricingRecord =
-      pricing && typeof pricing === "object" && !Array.isArray(pricing)
-        ? (pricing as Record<string, unknown>)
-        : {};
-    return computeCostFromPricing(pricingRecord, tokens, {
-      provider,
-      model,
-      ...options,
-    });
+    if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) return null;
+    return pricing as Record<string, unknown>;
   } catch (error) {
     console.error("Error calculating cost:", error);
-    return 0;
+    return null;
   }
+}
+
+export async function calculateCost(
+  provider: string,
+  model: string,
+  tokens: Record<string, number | undefined> | null | undefined,
+  options: CostCalculationOptions = {}
+): Promise<number> {
+  return (await calculateCostDetailed(provider, model, tokens, options)).costUsd;
+}
+
+/**
+ * Like `calculateCost`, but also reports whether the model had a price, so a
+ * $0 result for an unknown model can be told apart from a free request.
+ */
+export async function calculateCostDetailed(
+  provider: string,
+  model: string,
+  tokens: Record<string, number | undefined> | null | undefined,
+  options: CostCalculationOptions = {}
+): Promise<CostCalculationResult> {
+  if (!tokens || !provider || !model) return { costUsd: 0, priced: false };
+  const exactCostUsd = extractExactCostUsd(tokens);
+  if (exactCostUsd !== null) return { costUsd: exactCostUsd, priced: true };
+  const pricingRecord = await resolveCostPricing(provider, model);
+  if (!pricingRecord) return { costUsd: 0, priced: false };
+  return {
+    costUsd: computeCostFromPricing(pricingRecord, tokens, { provider, model, ...options }),
+    priced: true,
+  };
 }
 
 type ModalPricing = Record<string, unknown>;

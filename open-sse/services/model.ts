@@ -142,6 +142,14 @@ const PROVIDER_MODEL_ALIASES: ProviderModelAliasMap = {
   },
 };
 
+/**
+ * Provider-scoped aliases: the static table above, falling back to aliases a
+ * registry entry declares via `modelAliases`.
+ */
+function getProviderModelAliases(providerId: string): Record<string, string> | undefined {
+  return PROVIDER_MODEL_ALIASES[providerId] ?? REGISTRY[providerId]?.modelAliases;
+}
+
 const CROSS_PROXY_MODEL_ALIASES: Record<string, string> = {
   "gpt-oss:120b": "gpt-oss-120b",
   "deepseek-v3.2-chat": "deepseek-v3.2",
@@ -353,7 +361,7 @@ export function resolveProviderModelAlias(
   if (!modelId || typeof modelId !== "string") return modelId;
   const providerId = resolveProviderAlias(providerOrAlias);
   if (typeof providerId !== "string") return modelId;
-  const aliases = PROVIDER_MODEL_ALIASES[providerId];
+  const aliases = getProviderModelAliases(providerId);
   return aliases?.[modelId] || modelId;
 }
 
@@ -376,7 +384,7 @@ export function hasKnownProviderModel(
 
   if (models.some((entry) => entry?.id === modelId)) return true;
 
-  const aliases = PROVIDER_MODEL_ALIASES[providerId];
+  const aliases = getProviderModelAliases(providerId);
   if (aliases && Object.prototype.hasOwnProperty.call(aliases, modelId)) return true;
 
   const canonicalModel = resolveProviderModelAlias(providerId, modelId);
@@ -387,6 +395,12 @@ export function hasKnownProviderModel(
 
 function resolveInferredProviderModel(provider: string, modelId: string) {
   return resolveProviderModelAlias(provider, modelId);
+}
+
+function normalizeProviderScopedModelId(provider: string | null, modelId: string | null) {
+  // Compatibility dialects must not rewrite an ID this provider already serves.
+  if (hasKnownProviderModel(provider, modelId)) return modelId;
+  return normalizeCrossProxyModelId(modelId).modelId;
 }
 
 function getInferredProvidersForModel(modelId: string, dynamicProviders: string[] = []) {
@@ -424,58 +438,66 @@ async function getActiveProviderSet() {
   }
 }
 
-async function getActiveSyncedProvidersForModel(modelId: string) {
+async function getActiveSyncedSurfaceSummary(modelId: string) {
   try {
-    const { getActiveProvidersWithSyncedModel } = await import("@/lib/db/models");
-    const providers = await getActiveProvidersWithSyncedModel(modelId);
-    return providers
-      .map(resolveProviderAlias)
-      .filter((provider): provider is string => typeof provider === "string");
+    const catalog = await import("@/lib/db/models/activeSyncedCatalog");
+    const summary = catalog.getActiveSyncedModelSurfaceProviders(modelId);
+    const chat = summary.chatProviders.map(resolveProviderAlias);
+    return { ...summary, chatProviders: chat.filter((p): p is string => typeof p === "string") };
   } catch {
-    return [];
+    return { chatProviders: [] as string[], nonChatProviders: [] as string[] };
   }
 }
 
-async function reconcileInferredProvidersWithActiveCatalog(providerIds: string[], modelId: string) {
+/** `nonChatProviders`: active hosts that sync the id only for embeddings/images. */
+async function reconcileInferredProvidersWithActiveCatalog(
+  providerIds: string[],
+  modelId: string,
+  nonChatProviders: string[] = []
+): Promise<{ providers: string[]; excludedProviders: string[]; nonChatProviders: string[] }> {
   const uniqueProviders = Array.from(new Set(providerIds));
-
+  if (!uniqueProviders.length) return { providers: [], excludedProviders: [], nonChatProviders };
   try {
     const { reconcileProvidersWithActiveSyncedCatalog } =
       await import("@/lib/db/models/activeSyncedCatalog");
-
     const reconciliations = await Promise.all(
       uniqueProviders.map(async (provider) => {
-        const effortBaseModelId = getRegisteredProviderEffortBaseModelId(provider, modelId);
-
-        const catalogModelId = effortBaseModelId ?? modelId;
-
-        const reconciliation = await reconcileProvidersWithActiveSyncedCatalog(
-          [provider],
-          catalogModelId
-        );
-
-        return {
-          provider,
-          allowed: reconciliation.providers.includes(provider),
-          excluded: reconciliation.excludedProviders.includes(provider),
-        };
+        const catalogModelId = getRegisteredProviderEffortBaseModelId(provider, modelId) ?? modelId;
+        const result = await reconcileProvidersWithActiveSyncedCatalog([provider], catalogModelId);
+        return { provider, allowed: result.providers, excluded: result.excludedProviders };
       })
     );
-
-    return {
-      providers: reconciliations
-        .filter((result) => result.allowed)
-        .map((result) => result.provider),
-      excludedProviders: reconciliations
-        .filter((result) => result.excluded)
-        .map((result) => result.provider),
-    };
+    const ids = (key: "allowed" | "excluded") =>
+      reconciliations.filter((entry) => entry[key].includes(entry.provider)).map((e) => e.provider);
+    return { providers: ids("allowed"), excludedProviders: ids("excluded"), nonChatProviders: [] };
   } catch {
-    return {
-      providers: uniqueProviders,
-      excludedProviders: [],
-    };
+    return { providers: uniqueProviders, excludedProviders: [], nonChatProviders: [] };
   }
+}
+
+/** Fail a bare id the active catalogs reject before any gpt-/claude-/gemini- prefix guess. */
+function buildUnavailableCatalogModelResult(
+  modelId: string,
+  extendedContext: boolean,
+  reconciled: Awaited<ReturnType<typeof reconcileInferredProvidersWithActiveCatalog>>
+) {
+  const { providers, excludedProviders, nonChatProviders } = reconciled;
+  if (providers.length > 0) return null;
+  let reason = "";
+  if (excludedProviders.length > 0) {
+    reason = `is not available in the active live catalog for provider(s): ${excludedProviders.join(", ")}.`;
+  } else if (nonChatProviders.length > 0) {
+    reason = `is not available for chat completions (available on other endpoints for provider(s): ${nonChatProviders.join(", ")}).`;
+  }
+  if (!reason) return null;
+  const errorMessage = `Model '${modelId}' ${reason}`;
+  return {
+    provider: null,
+    model: modelId,
+    extendedContext,
+    errorType: "model_not_found",
+    errorMessage,
+  };
 }
 
 function isTruthyEnv(value: string | undefined) {
@@ -691,7 +713,7 @@ function resolveModelAliasTarget(
 
     return {
       provider: resolveProviderAlias(resolved.provider),
-      model: normalizeCrossProxyModelId(resolved.model).modelId || resolved.model,
+      model: normalizeProviderScopedModelId(resolved.provider, resolved.model) || resolved.model,
     };
   }
 
@@ -718,10 +740,10 @@ function parseAliasTarget(target: string): ResolvedModelTarget | null {
 }
 
 async function resolveModelByProviderInference(modelId: string, extendedContext: boolean) {
-  const [activeProviders, activeSyncedProviders, preferClaudeCodeForUnprefixedClaudeModels] =
+  const [activeProviders, syncedSummary, preferClaudeCodeForUnprefixedClaudeModels] =
     await Promise.all([
       getActiveProviderSet(),
-      getActiveSyncedProvidersForModel(modelId),
+      getActiveSyncedSurfaceSummary(modelId),
       getPreferClaudeCodeForUnprefixedClaudeModels(),
     ]);
 
@@ -770,21 +792,14 @@ async function resolveModelByProviderInference(modelId: string, extendedContext:
     }
   }
 
-  const candidateProviders = getInferredProvidersForModel(modelId, activeSyncedProviders);
-  const { providers, excludedProviders } = await reconcileInferredProvidersWithActiveCatalog(
-    candidateProviders,
-    modelId
+  const reconciled = await reconcileInferredProvidersWithActiveCatalog(
+    getInferredProvidersForModel(modelId, syncedSummary.chatProviders),
+    modelId,
+    syncedSummary.nonChatProviders
   );
-
-  if (providers.length === 0 && excludedProviders.length > 0) {
-    return {
-      provider: null,
-      model: modelId,
-      extendedContext,
-      errorType: "model_not_found",
-      errorMessage: `Model '${modelId}' is not available in the active live catalog for provider(s): ${excludedProviders.join(", ")}.`,
-    };
-  }
+  const unavailable = buildUnavailableCatalogModelResult(modelId, extendedContext, reconciled);
+  if (unavailable) return unavailable;
+  const { providers, excludedProviders } = reconciled;
   const nonOpenAIProviders = providers.filter((p) => p !== "openai");
 
   // Bare model IDs from Codex CLI do not preserve OmniRoute's `cx/` prefix.
@@ -871,13 +886,10 @@ async function resolveModelByProviderInference(modelId: string, extendedContext:
     activeCandidates.length === 0 &&
     excludedProviders.length > 0
   ) {
-    return {
-      provider: null,
-      model: modelId,
-      extendedContext,
-      errorType: "model_not_found",
-      errorMessage: `Model '${modelId}' is not available in the active live catalog for provider(s): ${excludedProviders.join(", ")}.`,
-    };
+    return buildUnavailableCatalogModelResult(modelId, extendedContext, {
+      ...reconciled,
+      providers: [],
+    });
   }
 
   // Auto-pick:
@@ -960,7 +972,7 @@ export async function getModelInfoCore(
   const { extendedContext } = parsed;
 
   if (!parsed.isAlias) {
-    const normalizedModel = normalizeCrossProxyModelId(parsed.model).modelId;
+    const normalizedModel = normalizeProviderScopedModelId(parsed.provider, parsed.model);
     const canonicalModel = resolveProviderModelAlias(parsed.provider, normalizedModel);
     return {
       provider: parsed.provider,

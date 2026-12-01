@@ -100,6 +100,15 @@ test("rotationGroupFor maps the OpenAI Auth0 family together", () => {
   assert.equal(rotationGroupFor("antigravity"), null);
 });
 
+test("renderhour gets its own rotation lane", () => {
+  // RenderHour rotates one-time-use refresh tokens (rhrt_*), so sibling refreshes
+  // must be serialized in a lane of their own.
+  const lane = rotationGroupFor("renderhour");
+  assert.notEqual(lane, null, "renderhour must be a rotating provider with a lane");
+  assert.notEqual(lane, rotationGroupFor("kiro"));
+  assert.notEqual(lane, rotationGroupFor("codex"));
+});
+
 // Front 3 — reuse-race tolerance: only keep a connection active after an
 // unrecoverable refresh failure when the DB token actually changed under us.
 test("wasRefreshTokenRotated: true only when the DB token changed to a non-empty value", () => {

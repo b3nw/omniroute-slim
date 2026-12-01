@@ -18,28 +18,55 @@ import {
 import {
   finishSyncedAvailableModelsWrite,
   persistCanonicalSyncedAvailableModels,
+  scheduleReconcileAfterSyncWrite,
+  writeCanonicalSyncedAvailableModelsSync,
 } from "./models/syncedAvailableModelPersistence";
 import { finishModelCatalogWriteWithBackup } from "./models/modelCatalogWriteSignals";
-import { buildHiddenModelSet } from "@/shared/utils/hiddenModelMatch";
+import { getActiveSyncedProvidersForSurface } from "./models/syncedModelSurface";
+import type { ModelSurface } from "@omniroute/open-sse/services/modelEndpointPolicy.ts";
 import {
+  buildHiddenModelSet,
+  hasCustomLowerEntries,
+  hasExplicitVisibleEntries,
+  isHiddenModelMatch,
+  resolveProviderHiddenSet,
+} from "@/shared/utils/hiddenModelMatch";
+import { getProviderStorageKeysRequestedFirst } from "@/shared/utils/providerStorageKeys";
+import {
+  applyDefaultHiddenCompatOverridesInTx,
+  collectKnownCustomLowerIdsSync,
+  collectKnownModelIdsSync,
+  getHiddenModelIdSetAcrossKeysSync,
   readCompatList,
+  recordSeenModelIdsInTx,
+  resolveModelCompatFlagAcrossKeys,
+  resolveModelUpstreamExtraHeadersAcrossKeys,
   writeCompatList,
   deepMergeCompatByProtocol,
   compatByProtocolHasEntries,
-  isCompatProtocolKey,
   sanitizeUpstreamHeadersMap,
   removeModelCompatOverride,
   type CompatByProtocolMap,
-  type ModelCompatProtocolKey,
+  type CompatByProtocolPatchMap,
   type ModelCompatOverride,
-  type ModelCompatPerProtocol,
 } from "./models/compat";
+import {
+  addCustomModelSync,
+  deleteImportedCustomModelsSync,
+  persistManagedModelImportSync as persistManagedModelImportTx,
+  pruneImportedCustomModelsInTx,
+  type ManagedImportAliasSyncConfig,
+} from "./models/importTx";
 
 export {
   sanitizeUpstreamHeadersMap,
   getModelCompatOverrides,
   mergeModelCompatOverride,
   removeModelCompatOverride,
+  clearSeenModelIdsAcrossKeysInTx,
+  getCaseInsensitiveCustomIsHiddenAcrossKeys,
+  getHiddenModelIdSetAcrossKeysSync,
+  getOwnedCompatibleNodePrefixesSync,
   MODEL_COMPAT_PROTOCOL_KEYS,
   type ModelCompatProtocolKey,
   type ModelCompatPerProtocol,
@@ -47,10 +74,16 @@ export {
   type ModelCompatPatch,
 } from "./models/compat";
 export {
+  addCustomModelWithDefaultHiddenSync,
+  clearAllProviderModelsAcrossKeysSync,
+  setModelIsHiddenAcrossKeysSync,
+} from "./models/importTx";
+export {
   getModelAliases,
   setModelAlias,
   deleteModelAlias,
   deleteModelAliasesForProvider,
+  syncManagedModelAliasesSync,
 } from "./models/aliases";
 export { getMitmAlias, setMitmAliasAll } from "./models/mitmAlias";
 export type { SyncedAvailableModel } from "./models/synced";
@@ -210,16 +243,6 @@ export async function addCustomModel(
   generationConfig?: { preset: string },
   isFree?: boolean
 ) {
-  const db = getDbInstance();
-  const row = db
-    .prepare("SELECT value FROM key_value WHERE namespace = 'customModels' AND key = ?")
-    .get(providerId);
-  const value = getKeyValue(row).value;
-  const models = value ? JSON.parse(value) : [];
-
-  const exists = models.find((m: JsonRecord) => m.id === modelId);
-  if (exists) return exists;
-
   const model = {
     id: modelId,
     name: modelName || modelId,
@@ -237,12 +260,7 @@ export async function addCustomModel(
     ...(typeof isFree === "boolean" ? { isFree } : {}),
     ...(generationConfig && generationConfig.preset ? { generationConfig } : {}),
   };
-  models.push(model);
-  db.prepare(
-    "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('customModels', ?, ?)"
-  ).run(providerId, JSON.stringify(models));
-  finishModelCatalogWriteWithBackup();
-  return model;
+  return addCustomModelSync(providerId, model);
 }
 
 /**
@@ -367,48 +385,82 @@ export async function replaceCustomModels(
 
 /**
  * Remove provider-level models created by discovery/import while preserving
- * models the user added manually. Returns the removed model IDs.
+ * models the user added manually and any persisted visibility/compat overrides.
+ * Returns the removed model IDs.
  */
 export async function deleteImportedCustomModels(providerId: string): Promise<string[]> {
-  const db = getDbInstance();
-  const row = db
-    .prepare("SELECT value FROM key_value WHERE namespace = 'customModels' AND key = ?")
-    .get(providerId);
-  const value = getKeyValue(row).value;
-  if (!value) return [];
-
-  const parsed = JSON.parse(value);
-  if (!Array.isArray(parsed)) return [];
-
-  const removed: JsonRecord[] = [];
-  const retained = parsed.filter((model: JsonRecord) => {
-    const source = typeof model?.source === "string" ? model.source.trim().toLowerCase() : "manual";
-    const imported = source === "imported" || source === "api-sync" || source === "auto-sync";
-    if (imported) removed.push(model);
-    return !imported;
-  });
-  if (removed.length === 0) return [];
-
-  if (retained.length === 0) {
-    db.prepare("DELETE FROM key_value WHERE namespace = 'customModels' AND key = ?").run(
-      providerId
-    );
-  } else {
-    db.prepare("UPDATE key_value SET value = ? WHERE namespace = 'customModels' AND key = ?").run(
-      JSON.stringify(retained),
-      providerId
-    );
-  }
-
-  const removedIds = removed.flatMap((model) =>
-    typeof model.id === "string" && model.id ? [model.id] : []
-  );
-  for (const modelId of removedIds) removeModelCompatOverride(providerId, modelId);
-  finishModelCatalogWriteWithBackup();
-  return removedIds;
+  return deleteImportedCustomModelsSync(providerId);
 }
 
-export async function removeCustomModel(providerId: string, modelId: string) {
+/**
+ * Atomically prune imported custom rows (`source` in imported / api-sync / auto-sync)
+ * in one synchronous SQLite transaction while preserving every manual row currently
+ * in the database (including any manual `addCustomModel` committed right before this
+ * call) and migrating removed rows' non-default compat flags.
+ */
+export function pruneImportedCustomModelsSync(providerId: string): {
+  previousModels: JsonRecord[];
+  persistedModels: JsonRecord[];
+  removedModels: JsonRecord[];
+} {
+  const db = getDbInstance();
+  let result = {
+    previousModels: [] as JsonRecord[],
+    persistedModels: [] as JsonRecord[],
+    removedModels: [] as JsonRecord[],
+    compatChanged: false,
+  };
+
+  db.transaction(() => {
+    result = pruneImportedCustomModelsInTx(providerId);
+  })();
+
+  if (result.removedModels.length > 0 || result.compatChanged) {
+    finishModelCatalogWriteWithBackup();
+  }
+  return {
+    previousModels: result.previousModels,
+    persistedModels: result.persistedModels,
+    removedModels: result.removedModels,
+  };
+}
+
+export async function getCustomModelsAcrossKeys(
+  keys: readonly string[]
+): Promise<Array<JsonRecord & { id: string; supportedEndpoints?: string[] }>> {
+  const byId = new Map<string, JsonRecord & { id: string; supportedEndpoints?: string[] }>();
+  for (const key of keys) {
+    const rows = await getCustomModels(key);
+    for (const row of (Array.isArray(rows) ? rows : []) as JsonRecord[]) {
+      const id = typeof row?.id === "string" ? row.id : null;
+      if (id && !byId.has(id)) {
+        byId.set(id, row as JsonRecord & { id: string; supportedEndpoints?: string[] });
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
+export async function updateCustomModelAcrossKeys(
+  keys: readonly string[],
+  modelId: string,
+  updates: Parameters<typeof updateCustomModel>[2]
+): Promise<JsonRecord | null> {
+  let firstUpdated: JsonRecord | null = null;
+  for (const key of keys) {
+    const updated = await updateCustomModel(key, modelId, updates);
+    if (updated && firstUpdated === null) {
+      firstUpdated = updated as JsonRecord;
+    }
+  }
+  return firstUpdated;
+}
+
+export async function removeCustomModel(
+  providerId: string,
+  modelId: string,
+  options?: { preserveCompatVisibility?: boolean; preserveRemovedRowVisibility?: boolean }
+) {
   const db = getDbInstance();
   const row = db
     .prepare("SELECT value FROM key_value WHERE namespace = 'customModels' AND key = ?")
@@ -419,6 +471,7 @@ export async function removeCustomModel(providerId: string, modelId: string) {
   if (!value) return false;
   const models = JSON.parse(value);
   const before = models.length;
+  const removedRow = models.find((m: JsonRecord) => m.id === modelId) as JsonRecord | undefined;
   const filtered = models.filter((m: JsonRecord) => m.id !== modelId);
 
   if (filtered.length === before) return false;
@@ -434,9 +487,74 @@ export async function removeCustomModel(providerId: string, modelId: string) {
     );
   }
 
-  removeModelCompatOverride(providerId, modelId);
+  if (options?.preserveCompatVisibility || options?.preserveRemovedRowVisibility) {
+    const compatList = readCompatList(providerId);
+    const existing = compatList.find((e) => e.id === modelId);
+    if (options?.preserveCompatVisibility && existing && typeof existing.isHidden === "boolean") {
+      const preserved: ModelCompatOverride = {
+        id: modelId,
+        isHidden: existing.isHidden,
+        ...(existing.defaultHidden === true ? { defaultHidden: true } : {}),
+      };
+      writeCompatList(
+        providerId,
+        compatList.map((e) => (e.id === modelId ? preserved : e))
+      );
+    } else if (
+      options?.preserveRemovedRowVisibility &&
+      removedRow &&
+      typeof removedRow.isHidden === "boolean"
+    ) {
+      const preserved: ModelCompatOverride = {
+        id: modelId,
+        isHidden: Boolean(removedRow.isHidden),
+        ...(removedRow.defaultHidden === true && removedRow.isHidden
+          ? { defaultHidden: true }
+          : {}),
+      };
+      writeCompatList(
+        providerId,
+        existing
+          ? compatList.map((e) => (e.id === modelId ? preserved : e))
+          : [...compatList, preserved]
+      );
+    } else {
+      removeModelCompatOverride(providerId, modelId);
+    }
+  } else {
+    removeModelCompatOverride(providerId, modelId);
+  }
   finishModelCatalogWriteWithBackup();
   return true;
+}
+
+/**
+ * Synchronously check whether `modelId` exists in `syncedAvailableModels` under
+ * any storage key in `keys`.
+ */
+export function hasSyncedAvailableModelAcrossKeysSync(
+  keys: readonly string[],
+  modelId: string
+): boolean {
+  const db = getDbInstance();
+  const stmt = db.prepare(
+    "SELECT key, value FROM key_value WHERE namespace = 'syncedAvailableModels' AND key LIKE ?"
+  );
+  for (const k of keys) {
+    const prefix = `${k}:`;
+    for (const row of stmt.all(`${prefix}%`)) {
+      const { key, value } = getKeyValue(row);
+      if (!key || value === null || !key.startsWith(prefix)) continue;
+      try {
+        if (normalizeSyncedAvailableModels(JSON.parse(value), k).some((m) => m.id === modelId)) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed synced rows
+      }
+    }
+  }
+  return false;
 }
 
 // ──────────────── Synced Available Models ────────────────
@@ -466,12 +584,7 @@ export async function getSyncedAvailableModelsForConnection(
   }
 }
 
-/**
- * Get all synced available models for a provider, unioned across all connections.
- */
-export async function getSyncedAvailableModels(
-  providerId: string
-): Promise<SyncedAvailableModel[]> {
+function readSyncedAvailableModelsSync(providerId: string): SyncedAvailableModel[] {
   const db = getDbInstance();
   const rows = db
     .prepare(
@@ -488,6 +601,15 @@ export async function getSyncedAvailableModels(
     }
   }
   return Array.from(map.values());
+}
+
+/**
+ * Get all synced available models for a provider, unioned across all connections.
+ */
+export async function getSyncedAvailableModels(
+  providerId: string
+): Promise<SyncedAvailableModel[]> {
+  return readSyncedAvailableModelsSync(providerId);
 }
 
 export const SYNCED_AVAILABLE_MODELS_MALFORMED = Symbol("syncedAvailableModelsMalformed");
@@ -528,6 +650,40 @@ export async function getSyncedAvailableModelsByConnection(
 }
 
 /**
+ * Union synced available models grouped by connection id across all storage keys
+ * for a provider (requested alias + canonical id).
+ */
+export async function getSyncedAvailableModelsByConnectionAcrossKeys(
+  keys: readonly string[]
+): Promise<SyncedAvailableModelsByConnection> {
+  const merged: SyncedAvailableModelsByConnection = {};
+  for (const key of new Set(keys.filter(Boolean))) {
+    const byConn = await getSyncedAvailableModelsByConnection(key);
+    if (byConn[SYNCED_AVAILABLE_MODELS_MALFORMED]) {
+      Object.defineProperty(merged, SYNCED_AVAILABLE_MODELS_MALFORMED, {
+        value: true,
+        enumerable: false,
+      });
+    }
+    for (const [connId, models] of Object.entries(byConn)) {
+      const existing = merged[connId];
+      if (!existing) {
+        merged[connId] = [...models];
+      } else {
+        const seen = new Set(existing.map((m) => m.id));
+        for (const m of models) {
+          if (!seen.has(m.id)) {
+            existing.push(m);
+            seen.add(m.id);
+          }
+        }
+      }
+    }
+  }
+  return merged;
+}
+
+/**
  * Get all synced available models across all providers.
  */
 export async function getAllSyncedAvailableModels(): Promise<
@@ -558,37 +714,17 @@ export async function getAllSyncedAvailableModels(): Promise<
 }
 
 /**
- * Find active providers whose synchronized catalog contains an exact model ID.
- *
- * This keeps request-time inference aligned with the same connection-scoped
- * syncedAvailableModels data used by /v1/models without loading every model list
- * into application memory for each request.
+ * Find active providers whose synchronized catalog contains the model ID (or an
+ * Ollama host's `:latest` alias) for the request surface (default chat; untagged
+ * rows always match), from the same connection-scoped rows /v1/models reads.
  */
-export async function getActiveProvidersWithSyncedModel(modelId: string): Promise<string[]> {
-  if (!modelId) return [];
-
-  const db = getDbInstance();
-  const rows = db
-    .prepare(
-      `SELECT DISTINCT pc.provider AS provider
-       FROM provider_connections pc
-       JOIN key_value kv
-         ON kv.namespace = 'syncedAvailableModels'
-        AND kv.key = pc.provider || ':' || pc.id
-       JOIN json_each(CASE WHEN json_valid(kv.value) THEN kv.value ELSE '[]' END) synced_model
-       WHERE pc.is_active = 1
-         AND COALESCE(
-           json_extract(synced_model.value, '$.id'),
-           json_extract(synced_model.value, '$.name'),
-           json_extract(synced_model.value, '$.model')
-         ) = ?`
-    )
-    .all(modelId) as Array<{ provider?: unknown }>;
-
-  return rows
-    .map((row) => row.provider)
-    .filter((provider): provider is string => typeof provider === "string" && provider.length > 0)
-    .filter((provider) => !isRetiredGitHubCopilotModelId(provider, modelId));
+export async function getActiveProvidersWithSyncedModel(
+  modelId: string,
+  options: { surface?: ModelSurface } = {}
+): Promise<string[]> {
+  return getActiveSyncedProvidersForSurface(modelId, options.surface ?? "chat").filter(
+    (provider) => !isRetiredGitHubCopilotModelId(provider, modelId)
+  );
 }
 
 /**
@@ -605,6 +741,118 @@ export async function replaceSyncedAvailableModelsForConnection(
   persistCanonicalSyncedAvailableModels(key, normalizedModels, normalizeSyncedAvailableModels);
   // Return the full unioned list for the provider
   return getSyncedAvailableModels(providerId);
+}
+
+/**
+ * Atomically persist connection-scoped synced models AND apply default-hidden
+ * compat overrides for genuinely new ids in ONE synchronous SQLite transaction.
+ * If either write fails, SQLite rolls back both namespaces cleanly.
+ */
+export function persistSyncedModelsWithDefaultHiddenSync({
+  providerId,
+  connectionId,
+  canonicalId,
+  providerKeys,
+  models,
+  shouldDefaultHide,
+  builtInIds,
+  previousKnownIdsOverride,
+}: {
+  providerId: string;
+  connectionId: string;
+  canonicalId: string;
+  providerKeys: readonly string[];
+  models: SyncedAvailableModelInput[];
+  shouldDefaultHide: boolean;
+  builtInIds?: ReadonlySet<string>;
+  previousKnownIdsOverride?: ReadonlySet<string>;
+}): {
+  syncedAvailableModels: SyncedAvailableModel[];
+  hiddenIds: Set<string>;
+  syncedChanged: boolean;
+} {
+  const db = getDbInstance();
+  const key = `${providerId}:${connectionId}`;
+  const normalized = normalizeSyncedAvailableModels(models, providerId);
+  let syncedChanged = false;
+  let hiddenIds = new Set<string>();
+  let syncedAvailableModels: SyncedAvailableModel[] = [];
+
+  db.transaction(() => {
+    const knownIds =
+      shouldDefaultHide && normalized.length > 0
+        ? (previousKnownIdsOverride ?? collectKnownModelIdsSync({ providerKeys, builtInIds }))
+        : null;
+    const knownCustomLower =
+      shouldDefaultHide && normalized.length > 0
+        ? collectKnownCustomLowerIdsSync(providerKeys)
+        : null;
+
+    recordSeenModelIdsInTx(
+      canonicalId,
+      providerKeys,
+      normalized.map((model) => model.id)
+    );
+
+    syncedChanged = writeCanonicalSyncedAvailableModelsSync(key, normalized, (raw) =>
+      normalizeSyncedAvailableModels(raw, providerId)
+    );
+
+    if (shouldDefaultHide && normalized.length > 0 && knownIds) {
+      const newIds = new Set<string>();
+      for (const model of normalized) {
+        if (
+          model.id &&
+          !knownIds.has(model.id) &&
+          !knownCustomLower?.has(model.id.toLowerCase()) &&
+          !builtInIds?.has(model.id)
+        ) {
+          newIds.add(model.id);
+        }
+      }
+      if (newIds.size > 0) {
+        hiddenIds = applyDefaultHiddenCompatOverridesInTx({ canonicalId, providerKeys, newIds });
+      }
+    }
+
+    syncedAvailableModels = readSyncedAvailableModelsSync(providerId);
+  })();
+
+  if (syncedChanged) {
+    finishSyncedAvailableModelsWrite();
+    scheduleReconcileAfterSyncWrite();
+  } else if (hiddenIds.size > 0) {
+    finishModelCatalogWriteWithBackup();
+  }
+
+  return { syncedAvailableModels, hiddenIds, syncedChanged };
+}
+
+/**
+ * Single atomic transaction for managed model import: captures known ids BEFORE
+ * pruning legacy imported custom rows, persists connection synced models, prunes
+ * stale connection rows, applies defaultHidden overrides, and returns post-prune union.
+ */
+export function persistManagedModelImportSync(params: {
+  providerId: string;
+  connectionId: string;
+  canonicalId: string;
+  providerKeys: readonly string[];
+  models: SyncedAvailableModelInput[];
+  shouldPersistSynced: boolean;
+  shouldDefaultHide: boolean;
+  builtInIds?: ReadonlySet<string>;
+  allowedConnectionIds: readonly string[];
+  previousKnownIdsOverride?: ReadonlySet<string>;
+  managedAliasSync?: ManagedImportAliasSyncConfig;
+}) {
+  const normalizedModels = normalizeSyncedAvailableModels(params.models, params.providerId);
+  return persistManagedModelImportTx({
+    ...params,
+    normalizedModels,
+    normalizeModels: (raw) => normalizeSyncedAvailableModels(raw, params.providerId),
+    readSyncedModelsSync: readSyncedAvailableModelsSync,
+  });
 }
 
 /**
@@ -781,17 +1029,16 @@ export async function updateCustomModel(
   const current = models[index];
   const currentCompat = (current as JsonRecord).compatByProtocol as CompatByProtocolMap | undefined;
   let mergedCompat: CompatByProtocolMap | undefined = currentCompat;
-  if (
+  if (updates.compatByProtocol === null) {
+    mergedCompat = undefined;
+  } else if (
     updates.compatByProtocol !== undefined &&
     typeof updates.compatByProtocol === "object" &&
-    updates.compatByProtocol !== null &&
     !Array.isArray(updates.compatByProtocol)
   ) {
     mergedCompat = deepMergeCompatByProtocol(
       currentCompat,
-      updates.compatByProtocol as Partial<
-        Record<ModelCompatProtocolKey, Partial<ModelCompatPerProtocol>>
-      >
+      updates.compatByProtocol as CompatByProtocolPatchMap
     );
     if (!compatByProtocolHasEntries(mergedCompat)) mergedCompat = undefined;
   }
@@ -809,6 +1056,11 @@ export async function updateCustomModel(
       : {}),
     ...(updates.isHidden !== undefined ? { isHidden: Boolean(updates.isHidden) } : {}),
   };
+  // An explicit visibility write ends a discovery default, except the default itself.
+  if (updates.isHidden !== undefined) {
+    if (updates.defaultHidden === true && Boolean(updates.isHidden)) next.defaultHidden = true;
+    else delete next.defaultHidden;
+  }
   applyTriStateBooleanOverride(next, updates, "preserveOpenAIDeveloperRole");
   // #1904: manual vision-capability override — `null` clears back to the
   // id-based heuristic in getCustomVisionCapabilityFields().
@@ -900,26 +1152,9 @@ export function getModelNormalizeToolCallId(
   modelId: string,
   sourceFormat?: string | null
 ): boolean {
-  const m = getCustomModelRow(providerId, modelId);
-  const protocol = sourceFormat && isCompatProtocolKey(sourceFormat) ? sourceFormat : null;
-
-  if (m) {
-    if (protocol) {
-      const pc = (m.compatByProtocol as CompatByProtocolMap | undefined)?.[protocol];
-      if (pc && Object.prototype.hasOwnProperty.call(pc, "normalizeToolCallId")) {
-        return Boolean(pc.normalizeToolCallId);
-      }
-    }
-    return Boolean(m.normalizeToolCallId);
-  }
-  const co = readCompatList(providerId).find((e) => e.id === modelId);
-  if (protocol && co?.compatByProtocol?.[protocol]) {
-    const pc = co.compatByProtocol[protocol]!;
-    if (Object.prototype.hasOwnProperty.call(pc, "normalizeToolCallId")) {
-      return Boolean(pc.normalizeToolCallId);
-    }
-  }
-  return Boolean(co?.normalizeToolCallId);
+  return Boolean(
+    resolveModelCompatFlagAcrossKeys(providerId, modelId, sourceFormat, "normalizeToolCallId")
+  );
 }
 
 /**
@@ -933,44 +1168,38 @@ export function getModelPreserveOpenAIDeveloperRole(
   modelId: string,
   sourceFormat?: string | null
 ): boolean | undefined {
-  const m = getCustomModelRow(providerId, modelId);
-  const protocol = sourceFormat && isCompatProtocolKey(sourceFormat) ? sourceFormat : null;
-
-  if (m) {
-    if (protocol) {
-      const pc = (m.compatByProtocol as CompatByProtocolMap | undefined)?.[protocol];
-      if (pc && Object.prototype.hasOwnProperty.call(pc, "preserveOpenAIDeveloperRole")) {
-        return Boolean(pc.preserveOpenAIDeveloperRole);
-      }
-    }
-    if (Object.prototype.hasOwnProperty.call(m, "preserveOpenAIDeveloperRole")) {
-      return Boolean(m.preserveOpenAIDeveloperRole);
-    }
-    return undefined;
-  }
-  const co = readCompatList(providerId).find((e) => e.id === modelId);
-  if (protocol && co?.compatByProtocol?.[protocol]) {
-    const pc = co.compatByProtocol[protocol]!;
-    if (Object.prototype.hasOwnProperty.call(pc, "preserveOpenAIDeveloperRole")) {
-      return Boolean(pc.preserveOpenAIDeveloperRole);
-    }
-  }
-  if (co && Object.prototype.hasOwnProperty.call(co, "preserveOpenAIDeveloperRole")) {
-    return Boolean(co.preserveOpenAIDeveloperRole);
-  }
-  return undefined;
+  return resolveModelCompatFlagAcrossKeys(
+    providerId,
+    modelId,
+    sourceFormat,
+    "preserveOpenAIDeveloperRole"
+  );
 }
 
 /**
  * Check if the model is flagged as hidden from the public catalog.
  */
 export function getModelIsHidden(providerId: string, modelId: string): boolean {
-  const m = getCustomModelRow(providerId, modelId);
-  if (m && Object.prototype.hasOwnProperty.call(m, "isHidden")) {
-    return Boolean(m.isHidden);
-  }
-  const co = readCompatList(providerId).find((e) => e.id === modelId);
-  return Boolean(co?.isHidden);
+  return getHiddenModelIdSetAcrossKeysSync(getProviderStorageKeysRequestedFirst(providerId), [
+    modelId,
+  ]).has(modelId);
+}
+
+/**
+ * {@link getModelIsHidden} across several storage keys (canonical / alias / raw):
+ * a custom-row flag under any key wins, then compat flags, where an explicit
+ * operator choice beats a discovery default (`defaultHidden`).
+ */
+export function getModelIsHiddenAcrossKeys(keys: readonly string[], modelId: string): boolean {
+  return getHiddenModelIdSetAcrossKeysSync(keys, [modelId]).has(modelId);
+}
+
+function readAllVisibilityRows() {
+  return getDbInstance()
+    .prepare(
+      "SELECT namespace, key, value FROM key_value WHERE namespace IN ('modelCompatOverrides', 'customModels')"
+    )
+    .all() as Array<{ namespace: string; key: string; value: string | null }>;
 }
 
 /**
@@ -979,13 +1208,27 @@ export function getModelIsHidden(providerId: string, modelId: string): boolean {
  * Single bulk DB query — not N+1 per model.
  */
 export function getHiddenModelsByProvider(): Map<string, Set<string>> {
+  return buildHiddenModelsMap(readAllVisibilityRows());
+}
+
+/**
+ * {@link getHiddenModelsByProvider} without discovery defaults (`defaultHidden`):
+ * only operator choices. Cross-provider checks (e.g. an OpenAI hide suppressing a
+ * Codex-native listing, #11300) must not inherit another provider's default.
+ */
+export function getExplicitHiddenModelsByProvider(): Map<string, Set<string>> {
+  return buildHiddenModelsMap(readAllVisibilityRows(), { excludeDefaultHidden: true });
+}
+
+function readVisibilityRowsForKeys(keys: readonly string[]) {
+  if (keys.length === 0) return [];
   const db = getDbInstance();
-  const rows = db
+  const placeholders = keys.map(() => "?").join(", ");
+  return db
     .prepare(
-      "SELECT namespace, key, value FROM key_value WHERE namespace IN ('modelCompatOverrides', 'customModels')"
+      `SELECT namespace, key, value FROM key_value WHERE namespace IN ('modelCompatOverrides', 'customModels') AND key IN (${placeholders})`
     )
-    .all() as Array<{ namespace: string; key: string; value: string | null }>;
-  return buildHiddenModelsMap(rows);
+    .all(...keys) as Array<{ namespace: string; key: string; value: string | null }>;
 }
 
 /**
@@ -995,38 +1238,96 @@ export function getHiddenModelsByProvider(): Map<string, Set<string>> {
  */
 export function getHiddenModelSetForProvider(providerId: string): Set<string> {
   if (!providerId) return new Set();
-  const db = getDbInstance();
-  const rows = db
-    .prepare(
-      "SELECT namespace, key, value FROM key_value WHERE namespace IN ('modelCompatOverrides', 'customModels') AND key = ?"
-    )
-    .all(providerId) as Array<{ namespace: string; key: string; value: string | null }>;
-  return buildHiddenModelsMap(rows).get(providerId) ?? new Set();
+  const keys = getProviderStorageKeysRequestedFirst(providerId);
+  if (keys.length === 0) return new Set();
+  return resolveProviderHiddenSet(
+    buildHiddenModelsMap(readVisibilityRowsForKeys(keys)),
+    providerId
+  );
+}
+
+/**
+ * Build a reusable O(1) hidden-model checker for a single provider from ONE
+ * SQLite query across all of its storage keys. Shares exact semantics with
+ * {@link isTargetProviderModelHidden} so batch callers (e.g. combo builder)
+ * avoid O(M) repeated DB scans.
+ */
+export function createProviderHiddenModelChecker(providerId: string): (modelId: string) => boolean {
+  if (!providerId) return () => false;
+  const keys = getProviderStorageKeysRequestedFirst(providerId);
+  if (keys.length === 0) return () => false;
+  const rows = readVisibilityRowsForKeys(keys);
+  const hiddenSet = resolveProviderHiddenSet(buildHiddenModelsMap(rows), providerId);
+  return (modelId: string) => isHiddenModelMatch(hiddenSet, modelId);
+}
+
+/**
+ * Unified cross-key visibility check shared by `modelAliasResolver` and
+ * `apiKeys.isModelAllowedForKey`: delegates directly to the unified 5-step
+ * `isHiddenModelMatch` precedence (exact explicit, vendor-slug bridging,
+ * `#7364` case-insensitive custom-row fallback, exact-only discovery defaults).
+ */
+export function isTargetProviderModelHidden(providerId: string, modelId: string): boolean {
+  return createProviderHiddenModelChecker(providerId)(modelId);
+}
+
+/** One provider key's visibility (model id → isHidden), discovery defaults, and explicit custom ids. */
+type ProviderVisibility = {
+  visibility: Map<string, boolean>;
+  defaultHiddenIds: Set<string>;
+  customIds: Set<string>;
+};
+
+function recordVisibilityEntry(
+  state: ProviderVisibility,
+  entry: unknown,
+  isCustomNamespace: boolean
+) {
+  if (!entry || typeof entry !== "object") return;
+  const { id, isHidden, defaultHidden } = entry as {
+    id?: unknown;
+    isHidden?: unknown;
+    defaultHidden?: unknown;
+  };
+  if (typeof id !== "string" || id.length === 0) return;
+  if (isCustomNamespace) {
+    if (!Object.prototype.hasOwnProperty.call(entry, "isHidden")) return;
+  } else if (typeof isHidden !== "boolean") {
+    return;
+  }
+  const hidden = Boolean(isHidden);
+  const isDefaultHidden = hidden && defaultHidden === true;
+  state.visibility.set(id, hidden);
+  // The winning entry decides provenance: an explicit flag clears a default.
+  if (isDefaultHidden) {
+    state.defaultHiddenIds.add(id);
+    if (isCustomNamespace) state.customIds.delete(id);
+  } else {
+    state.defaultHiddenIds.delete(id);
+    if (isCustomNamespace) state.customIds.add(id);
+  }
 }
 
 function buildHiddenModelsMap(
-  rows: Array<{ namespace: string; key: string; value: string | null }>
+  rows: Array<{ namespace: string; key: string; value: string | null }>,
+  options?: { excludeDefaultHidden?: boolean }
 ): Map<string, Set<string>> {
-  const visibilityByProvider = new Map<string, Map<string, boolean>>();
+  const stateByProvider = new Map<string, ProviderVisibility>();
 
+  // customModels is walked last, so its row wins over a compat entry for the same id.
   for (const namespace of ["modelCompatOverrides", "customModels"]) {
+    const isCustomNamespace = namespace === "customModels";
     for (const row of rows) {
       if (row.namespace !== namespace || !row.value) continue;
       try {
         const parsed = JSON.parse(row.value);
         if (!Array.isArray(parsed)) continue;
-        for (const entry of parsed) {
-          if (!entry || typeof entry !== "object") continue;
-          const modelId = (entry as { id?: unknown }).id;
-          if (typeof modelId !== "string" || modelId.length === 0) continue;
-          if (!Object.prototype.hasOwnProperty.call(entry, "isHidden")) continue;
-          let visibility = visibilityByProvider.get(row.key);
-          if (!visibility) {
-            visibility = new Map<string, boolean>();
-            visibilityByProvider.set(row.key, visibility);
-          }
-          visibility.set(modelId, Boolean((entry as { isHidden?: unknown }).isHidden));
+        let state = stateByProvider.get(row.key);
+        if (!state) {
+          state = { visibility: new Map(), defaultHiddenIds: new Set(), customIds: new Set() };
+          stateByProvider.set(row.key, state);
         }
+        for (const entry of parsed) recordVisibilityEntry(state, entry, isCustomNamespace);
       } catch {
         // Skip malformed entries
       }
@@ -1035,11 +1336,31 @@ function buildHiddenModelsMap(
 
   // Vendor-qualified ids (`anthropic/claude-fable-5`, as passthrough aggregators like
   // Kilo Code list them) also index their bare tail, so alias-backed rows keyed on the
-  // stripped slug (`kc/claude-fable-5`) honor the same hidden flag.
+  // stripped slug (`kc/claude-fable-5`) honor the same hidden flag. Discovery
+  // defaults match exactly only (or are dropped with `excludeDefaultHidden`).
   return new Map(
-    [...visibilityByProvider].flatMap(([providerId, visibility]) => {
-      const hiddenModels = buildHiddenModelSet(visibility);
-      return hiddenModels.size > 0 ? [[providerId, hiddenModels] as const] : [];
+    [...stateByProvider].flatMap(([providerId, { visibility, defaultHiddenIds, customIds }]) => {
+      if (options?.excludeDefaultHidden) {
+        for (const modelId of defaultHiddenIds) visibility.delete(modelId);
+        defaultHiddenIds.clear();
+      }
+      const customLower = new Map<string, boolean>();
+      for (const id of customIds) {
+        const val = visibility.get(id);
+        if (val === undefined || defaultHiddenIds.has(id)) continue;
+        const lower = id.toLowerCase();
+        if (!val || customLower.get(lower) !== false) customLower.set(lower, val);
+      }
+      const hiddenModels = buildHiddenModelSet(visibility, {
+        ...(defaultHiddenIds.size > 0 ? { exactOnlyIds: defaultHiddenIds } : {}),
+        ...(customLower.size > 0 ? { customLower } : {}),
+        ...(customIds.size > 0 ? { customIds } : {}),
+      });
+      return hiddenModels.size > 0 ||
+        hasExplicitVisibleEntries(hiddenModels) ||
+        hasCustomLowerEntries(hiddenModels)
+        ? [[providerId, hiddenModels] as const]
+        : [];
     })
   );
 }
@@ -1063,65 +1384,16 @@ export function setModelIsHidden(providerId: string, modelId: string, hidden: bo
   const idx = list.findIndex((e) => e.id === modelId);
   const prev = idx >= 0 ? list[idx] : { id: modelId };
   const next: ModelCompatOverride = { ...prev, id: modelId, isHidden: hidden };
+  delete next.defaultHidden;
   if (idx >= 0) list[idx] = next;
   else list.push(next);
   writeCompatList(providerId, list);
 }
 
-function readUpstreamFromJsonRecord(
-  row: JsonRecord | null | undefined,
-  key: "upstreamHeaders"
-): Record<string, string> | undefined {
-  if (!row) return undefined;
-  const raw = row[key];
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const s = sanitizeUpstreamHeadersMap(raw as Record<string, unknown>);
-  return Object.keys(s).length > 0 ? s : undefined;
-}
-
-/**
- * Extra HTTP headers to send to the upstream provider for this model (after executor auth headers).
- * Order: top-level `upstreamHeaders` on the custom model row (override list merged under custom),
- * then per-protocol `compatByProtocol[sourceFormat].upstreamHeaders` (wins on key conflict).
- * Use for gateways that expect `Authentication`, `X-API-Key`, etc. alongside Bearer.
- *
- * `modelId` should be the **canonical** model id when known. Callers that accept client aliases
- * (e.g. chat proxy) should merge results for both alias and `resolveModelAlias(alias)` so UI
- * config on the resolved id still applies — see `chatCore` merge.
- */
 export function getModelUpstreamExtraHeaders(
   providerId: string,
   modelId: string,
   sourceFormat?: string | null
 ): Record<string, string> {
-  const protocol = sourceFormat && isCompatProtocolKey(sourceFormat) ? sourceFormat : null;
-  const m = getCustomModelRow(providerId, modelId);
-
-  const base: Record<string, string> = {};
-  if (m) {
-    const fromModel = readUpstreamFromJsonRecord(m, "upstreamHeaders");
-    if (fromModel) Object.assign(base, fromModel);
-    if (protocol) {
-      const pc = (m.compatByProtocol as CompatByProtocolMap | undefined)?.[protocol];
-      const fromProto = pc?.upstreamHeaders;
-      if (fromProto && typeof fromProto === "object") {
-        Object.assign(base, sanitizeUpstreamHeadersMap(fromProto as Record<string, unknown>));
-      }
-    }
-    return base;
-  }
-
-  const co = readCompatList(providerId).find((e) => e.id === modelId);
-  if (co?.upstreamHeaders) {
-    Object.assign(base, sanitizeUpstreamHeadersMap(co.upstreamHeaders as Record<string, unknown>));
-  }
-  if (protocol && co?.compatByProtocol?.[protocol]?.upstreamHeaders) {
-    Object.assign(
-      base,
-      sanitizeUpstreamHeadersMap(
-        co.compatByProtocol[protocol]!.upstreamHeaders as Record<string, unknown>
-      )
-    );
-  }
-  return base;
+  return resolveModelUpstreamExtraHeadersAcrossKeys(providerId, modelId, sourceFormat);
 }

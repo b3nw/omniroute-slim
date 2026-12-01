@@ -5,7 +5,7 @@ import { getCachedProviderConnections } from "@/lib/db/readCache";
 import { getSettings } from "@/lib/db/settings";
 import { getProviderRegistry } from "./providerRegistryAccessor";
 import type { ConnectionFields } from "@/lib/db/encryption";
-import { NOAUTH_PROVIDERS } from "@/shared/constants/providers";
+import { NOAUTH_PROVIDERS, resolveProviderId } from "@/shared/constants/providers";
 import { isMicrosoftDesignerWebRetiredProviderId } from "@/shared/constants/designerWebRetirement";
 import { isRuntimeRetiredProviderId } from "@/shared/constants/providerRetirement";
 import { isCommonChatGptWebRetiredProviderId } from "@/shared/constants/chatgptWebRetirement";
@@ -29,7 +29,10 @@ import { classifyTier } from "../tierResolver";
 import type { AutoVariant } from "./autoPrefix";
 import { buildFamilyCandidateFilter, type ModelFamily } from "./modelFamily";
 import { getHiddenModelsByProvider } from "@/models";
-import { getSyncedAvailableModelsByConnection, getCustomModels } from "@/lib/db/models";
+import { getSyncedAvailableModelsByConnection, getCustomModelsAcrossKeys } from "@/lib/db/models";
+import { isHiddenModelMatch, resolveProviderHiddenSet } from "@/shared/utils/hiddenModelMatch";
+import { getProviderStorageKeysRequestedFirst } from "@/shared/utils/providerStorageKeys";
+import { isConnectionEligibleForChatModel, resolveChatPoolModels } from "./chatPoolModelFilter";
 import { filterPaidOnlyCandidates } from "./paidModelFilter";
 import { filterModelExposureCandidates } from "./modelExposureFilter";
 import {
@@ -401,25 +404,19 @@ function getNoAuthCandidates(
     // modelCompatOverrides/customModels key_value namespaces) the same way the
     // credentialed-connection loop below does, so a hidden no-auth model never
     // enters the auto-combo/fusion candidate pool either.
-    const hiddenLookupIds = [
-      providerId,
+    const hiddenModels = resolveProviderHiddenSet(hiddenModelsMap, providerId, [
       typeof providerDef.alias === "string" ? providerDef.alias : null,
       registryAlias,
       routingPrefix,
       resolveProviderAlias(providerId),
       resolveProviderAlias(routingPrefix),
-    ];
-    const hiddenModels = new Set<string>();
-    for (const id of hiddenLookupIds) {
-      if (!id) continue;
-      for (const modelId of hiddenModelsMap.get(id) ?? []) hiddenModels.add(modelId);
-    }
+    ]);
 
     for (const model of registryModels) {
       const modelId = typeof model?.id === "string" && model.id.trim().length > 0 ? model.id : null;
       if (!modelId) continue;
-      if (!isModelAllowedByConnection(modelId, providerSpecificData)) continue;
-      if (hiddenModels?.has(modelId)) continue;
+      if (!isModelAllowedByConnection(modelId, providerSpecificData, providerId)) continue;
+      if (isHiddenModelMatch(hiddenModels, modelId)) continue;
       candidates.push({
         provider: providerId,
         connectionId: SYNTHETIC_NOAUTH_CONNECTION_ID,
@@ -640,7 +637,7 @@ export async function prepareVirtualAutoComboInputs(
   // connection" blind spot and a connections × models Cartesian candidate pool.
   let candidateModelsSinceYield = 0;
   for (const [providerId, providerConnections] of connectionsByProvider) {
-    const providerInfo = registry[providerId];
+    const providerInfo = registry[providerId] ?? registry[resolveProviderId(providerId)];
     const registryModelIds = Array.isArray(providerInfo?.models)
       ? providerInfo.models
           .map((model) => (typeof model?.id === "string" ? model.id.trim() : ""))
@@ -650,26 +647,24 @@ export async function prepareVirtualAutoComboInputs(
     const defaultModelIds = providerConnections
       .map((conn) => (typeof conn.defaultModel === "string" ? conn.defaultModel.trim() : ""))
       .filter(Boolean);
-    const hiddenModels = hiddenModelsMap.get(providerId);
+    const hiddenModels = resolveProviderHiddenSet(hiddenModelsMap, providerId);
 
-    // #auto-pool-visible-only: build the credentialed pool from the models the user
-    // actually has available (synced + custom non-hidden) when any exist, falling
-    // back to the static catalog only when the user has none. This keeps catalog-only
-    // models (e.g. openrouter/auto) out of every auto/* pool when the operator only
-    // synced a subset (e.g. OpenRouter with importFreeModelsOnly).
+    // #auto-pool-visible-only: pool = the user's chat-selectable, non-hidden synced + custom
+    // models when any exist (keeps catalog-only ids like openrouter/auto out when only a
+    // subset was synced); the static catalog is the fallback only when the user has none.
     const [syncedByConnection, customModels] = await Promise.all([
       getSyncedAvailableModelsByConnection(providerId),
-      getCustomModels(providerId),
+      getCustomModelsAcrossKeys(getProviderStorageKeysRequestedFirst(providerId)),
     ]);
-    const userVisibleIds = new Set<string>();
-    for (const models of Object.values(syncedByConnection)) {
-      for (const m of models) if (m.id && !hiddenModels?.has(m.id)) userVisibleIds.add(m.id);
-    }
-    for (const m of customModels) if (m.id && !hiddenModels?.has(m.id)) userVisibleIds.add(m.id);
-    const hasUserModels = userVisibleIds.size > 0;
-    const modelIds = hasUserModels
-      ? Array.from(userVisibleIds)
-      : Array.from(new Set([...registryModelIds, ...defaultModelIds]));
+    const { hasUserModels, modelIds } = resolveChatPoolModels(
+      providerId,
+      syncedByConnection,
+      customModels,
+      hiddenModels,
+      registryModelIds,
+      defaultModelIds,
+      providerConnections.map((conn) => conn.id)
+    );
 
     for (const modelId of modelIds) {
       candidateModelsSinceYield++;
@@ -677,22 +672,21 @@ export async function prepareVirtualAutoComboInputs(
         candidateModelsSinceYield = 0;
         await yieldVirtualAutoPreparationTurn();
       }
-      if (hiddenModels?.has(modelId)) continue;
+      if (isHiddenModelMatch(hiddenModels, modelId)) continue;
 
+      // A connection that synced the id serves chat only if its own entry is chat.
       const allowedConnectionIds = providerConnections
-        .filter((conn) => {
-          if (!isModelAllowedByConnection(modelId, conn.providerSpecificData)) return false;
-          if (hasUserModels) {
-            // User-synced models are scoped to the connections that carry them;
-            // custom models are provider-wide like registry models.
-            const connSynced = syncedByConnection[conn.id] ?? [];
-            const isSyncedForConn = connSynced.some((m) => m.id === modelId);
-            const isCustomForProvider = customModels.some((m) => m.id === modelId);
-            return isSyncedForConn || isCustomForProvider || conn.defaultModel?.trim() === modelId;
-          }
-          // Registry models are provider-wide. A non-registry default (for a custom
-          // or passthrough model) is scoped only to connections that selected it.
-          return registryModelIdSet.has(modelId) || conn.defaultModel?.trim() === modelId;
+        .filter(({ id, defaultModel, providerSpecificData }) => {
+          if (!isModelAllowedByConnection(modelId, providerSpecificData, providerId)) return false;
+          return isConnectionEligibleForChatModel({
+            providerId,
+            modelId,
+            hasUserModels,
+            connSynced: syncedByConnection[id] ?? [],
+            customModels,
+            defaultModel,
+            registryModelIdSet,
+          });
         })
         .map((conn) => conn.id);
       if (allowedConnectionIds.length === 0) continue;

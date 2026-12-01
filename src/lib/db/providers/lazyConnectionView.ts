@@ -56,12 +56,14 @@ export interface ProviderConnectionView {
   consecutiveUseCount: number;
   priority: number;
   lastError: string | null;
+  lastErrorAt: string | null;
   lastErrorType: string | null;
   lastErrorSource: string | null;
   errorCode: string | number | null;
   backoffLevel: number;
   maxConcurrent: number | null;
   quotaWindowThresholds: Record<string, number> | null;
+  rateLimitOverrides: Record<string, number> | null;
 }
 
 /**
@@ -74,6 +76,13 @@ export function toProviderConnection(value: unknown): ProviderConnectionView {
   const quotaWindowThresholds: Record<string, number> | null =
     rawThresholds && typeof rawThresholds === "object" && !Array.isArray(rawThresholds)
       ? (rawThresholds as Record<string, number>)
+      : null;
+  const rawRateLimitOverrides = row.rateLimitOverrides;
+  const rateLimitOverrides: Record<string, number> | null =
+    rawRateLimitOverrides &&
+    typeof rawRateLimitOverrides === "object" &&
+    !Array.isArray(rawRateLimitOverrides)
+      ? (rawRateLimitOverrides as Record<string, number>)
       : null;
   return {
     id: toStringOrNull(row.id) || "",
@@ -95,6 +104,7 @@ export function toProviderConnection(value: unknown): ProviderConnectionView {
     consecutiveUseCount: toNumber(row.consecutiveUseCount, 0),
     priority: toNumber(row.priority, 999),
     lastError: toStringOrNull(row.lastError),
+    lastErrorAt: toStringOrNull(row.lastErrorAt),
     lastErrorType: toStringOrNull(row.lastErrorType),
     lastErrorSource: toStringOrNull(row.lastErrorSource),
     errorCode:
@@ -102,6 +112,7 @@ export function toProviderConnection(value: unknown): ProviderConnectionView {
     backoffLevel: toNumber(row.backoffLevel, 0),
     maxConcurrent: toNullableNumber(row.maxConcurrent),
     quotaWindowThresholds,
+    rateLimitOverrides,
   };
 }
 
@@ -167,7 +178,11 @@ export function createLazyRowProxy(row: Record<string, unknown>): Record<string,
       decrypted = {
         apiKey: lazyDecrypt(row.apiKey, { connectionId, provider, field: "apiKey" }),
         accessToken: lazyDecrypt(row.accessToken, { connectionId, provider, field: "accessToken" }),
-        refreshToken: lazyDecrypt(row.refreshToken, { connectionId, provider, field: "refreshToken" }),
+        refreshToken: lazyDecrypt(row.refreshToken, {
+          connectionId,
+          provider,
+          field: "refreshToken",
+        }),
         idToken: lazyDecrypt(row.idToken, { connectionId, provider, field: "idToken" }),
       };
     }

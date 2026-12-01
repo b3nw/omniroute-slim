@@ -8,6 +8,7 @@ import { parseModel } from "../model.ts";
 import type { ResolvedComboTarget } from "./types.ts";
 import { getStrategyTraits } from "./strategyRegistry.ts";
 import { getOAuthSessionAvailability } from "../oauthSessionOccupancy.ts";
+import { isConnectionTimeoutDemoted } from "./connectionTimeoutHealth.ts";
 
 interface PromptCacheAffinityTarget {
   executionKey: string;
@@ -314,7 +315,25 @@ function getBaseModelIdentity(target: ResolvedComboTarget): string {
 }
 
 /**
+ * Stable partition: connections with consecutive recent first-byte timeouts move
+ * behind healthy ones, keeping score order inside each tier. Healthy targets sort
+ * ahead of demoted ones, so a `maxPerTarget > 0` cap fills from healthy targets first
+ * and only keeps demoted ones when too few healthy remain. When every target is
+ * demoted the full score order is preserved unchanged (fail-open).
+ */
+function demoteTimedOutConnections<T extends { target: ResolvedComboTarget }>(entries: T[]): T[] {
+  const healthy: T[] = [];
+  const demoted: T[] = [];
+  for (const entry of entries) {
+    (isConnectionTimeoutDemoted(entry.target.connectionId) ? demoted : healthy).push(entry);
+  }
+  return demoted.length === 0 ? entries : [...healthy, ...demoted];
+}
+
+/**
  * Order eligible targets using rendezvous hashing.
+ * @param maxPerTarget - when > 0, keep at most this many top-ranked entries per base
+ *               model step (connection-bound affinity clones); 0 = unbounded.
  * @param scope - "model": sort only within same-model groups, preserving inter-model order;
  *               "global": sort across all targets (original behavior).
  *               Defaults to "global" for backward compatibility.
@@ -324,7 +343,8 @@ export function applyPromptCacheAffinity(
   body: Record<string, unknown> | null | undefined,
   enabled: boolean = true,
   scope: "model" | "global" = "global",
-  sessionKey?: string | null
+  sessionKey?: string | null,
+  maxPerTarget: number = 0
 ): PromptCacheAffinityResult {
   const resolution = enabled ? resolvePromptCacheAffinityKey(body) : null;
   if (!resolution || targets.length <= 1) {
@@ -362,23 +382,29 @@ export function applyPromptCacheAffinity(
     // Sort within each group by score, then identity, then original index
     const sortedGroups = groupOrder.map((baseModel) => {
       const group = groups.get(baseModel)!;
-      return group.sort((a, b) => {
+      const sorted = group.sort((a, b) => {
         if (a.score > b.score) return -1;
         if (a.score < b.score) return 1;
         const identityOrder = a.identity.localeCompare(b.identity);
         return identityOrder !== 0 ? identityOrder : a.index - b.index;
       });
+      const ordered = demoteTimedOutConnections(sorted);
+      return maxPerTarget > 0 ? ordered.slice(0, maxPerTarget) : ordered;
     });
 
     // Flatten groups in original order
     const sortedTargets = sortedGroups.flatMap((group) => group.map((entry) => entry.target));
 
-    // Check if the order actually changed (for applied flag)
-    const orderChanged = !targets.every((target, i) => target === sortedTargets[i]);
+    // Applied when the cap dropped clones OR the order changed. A capped list whose
+    // winners already sat at each group's head must still count as applied, or the
+    // caller falls back to the uncapped, unbound targets.
+    const changed =
+      sortedTargets.length !== targets.length ||
+      !targets.every((target, i) => target === sortedTargets[i]);
 
     return {
       targets: sortedTargets,
-      applied: orderChanged, // Only true if the order actually changed
+      applied: changed,
       source: resolution.source,
       fingerprint: resolution.fingerprint,
     };
@@ -390,9 +416,22 @@ export function applyPromptCacheAffinity(
       const identityOrder = a.identity.localeCompare(b.identity);
       return identityOrder !== 0 ? identityOrder : a.index - b.index;
     });
+    const ordered = demoteTimedOutConnections(ranked);
+    const perModelCount = new Map<string, number>();
+    const kept =
+      maxPerTarget > 0
+        ? ordered.filter((entry) => {
+            const baseModel = getBaseModelIdentity(entry.target);
+            const count = perModelCount.get(baseModel) ?? 0;
+            perModelCount.set(baseModel, count + 1);
+            return count < maxPerTarget;
+          })
+        : ordered;
 
+    // Global scope always reports applied: affinity owns the whole ordering (round-robin
+    // resets its start index on it), and a capped list is a superset of "changed".
     return {
-      targets: ranked.map((entry) => entry.target),
+      targets: kept.map((entry) => entry.target),
       applied: true,
       source: resolution.source,
       fingerprint: resolution.fingerprint,

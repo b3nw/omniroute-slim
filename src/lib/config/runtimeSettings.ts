@@ -1,7 +1,9 @@
 import { clearHealthCheckLogCache } from "@/lib/tokenHealthCheck";
 import { setCustomBannedSignals } from "@omniroute/open-sse/services/accountFallback.ts";
 import {
+  setOperatorProviderErrorDefaults,
   setOperatorProviderErrorRules,
+  type OperatorProviderErrorDefault,
   type OperatorProviderErrorRule,
 } from "@omniroute/open-sse/config/providerErrorRules.ts";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
@@ -63,6 +65,7 @@ interface RuntimeSettingsSnapshot {
   authzBypass: AuthzBypassSnapshot;
   customBannedSignals: string[];
   providerErrorRules: Record<string, OperatorProviderErrorRule[]> | null;
+  providerErrorDefaults: Record<string, OperatorProviderErrorDefault> | null;
   clientVersionModes: ClientVersionModesSettings;
 }
 
@@ -93,6 +96,7 @@ const DEFAULT_RUNTIME_SETTINGS_SNAPSHOT: RuntimeSettingsSnapshot = {
   authzBypass: DEFAULT_AUTHZ_BYPASS_SNAPSHOT,
   customBannedSignals: [],
   providerErrorRules: null,
+  providerErrorDefaults: null,
   clientVersionModes: normalizeClientVersionModes(null),
 };
 
@@ -178,15 +182,29 @@ function normalizeOperatorProviderErrorRules(
   const result: Record<string, OperatorProviderErrorRule[]> = {};
   for (const [provider, list] of Object.entries(record)) {
     if (!Array.isArray(list) || list.length === 0) continue;
-    const rules = list.filter(
-      (entry): entry is OperatorProviderErrorRule =>
-        !!entry &&
-        typeof entry === "object" &&
-        typeof (entry as OperatorProviderErrorRule).status === "number" &&
-        typeof (entry as OperatorProviderErrorRule).match === "string" &&
-        typeof (entry as OperatorProviderErrorRule).scope === "string"
-    );
+    const rules = list.filter((entry): entry is OperatorProviderErrorRule => {
+      if (!entry || typeof entry !== "object") return false;
+      const rule = entry as OperatorProviderErrorRule;
+      const hasStatus = typeof rule.status === "number";
+      const hasMatch = typeof rule.match === "string" && rule.match.length > 0;
+      return (hasStatus || hasMatch) && typeof rule.scope === "string";
+    });
     if (rules.length > 0) result[provider.toLowerCase()] = rules;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/** Same defensive shape-check for the operator catch-all defaults. */
+function normalizeOperatorProviderErrorDefaults(
+  value: unknown
+): Record<string, OperatorProviderErrorDefault> | null {
+  if (value === null || typeof value !== "object") return null;
+  const result: Record<string, OperatorProviderErrorDefault> = {};
+  for (const [provider, entry] of Object.entries(value as Record<string, unknown>)) {
+    const cooldownMs = (entry as OperatorProviderErrorDefault | null)?.cooldownMs;
+    if (typeof cooldownMs === "number" && cooldownMs > 0) {
+      result[provider.toLowerCase()] = entry as OperatorProviderErrorDefault;
+    }
   }
   return Object.keys(result).length > 0 ? result : null;
 }
@@ -304,6 +322,7 @@ export function buildRuntimeSettingsSnapshot(
     authzBypass: normalizeAuthzBypass(settings),
     customBannedSignals: normalizeStringArray(settings.customBannedSignals),
     providerErrorRules: normalizeOperatorProviderErrorRules(settings.providerErrorRules),
+    providerErrorDefaults: normalizeOperatorProviderErrorDefaults(settings.providerErrorDefaults),
     clientVersionModes: normalizeClientVersionModes(settings.clientVersionModes),
   };
 }
@@ -656,6 +675,13 @@ export async function applyRuntimeSettings(
     hasChanged(currentSnapshot.providerErrorRules, previousSnapshot.providerErrorRules)
   ) {
     setOperatorProviderErrorRules(currentSnapshot.providerErrorRules ?? undefined);
+  }
+
+  if (
+    force ||
+    hasChanged(currentSnapshot.providerErrorDefaults, previousSnapshot.providerErrorDefaults)
+  ) {
+    setOperatorProviderErrorDefaults(currentSnapshot.providerErrorDefaults ?? undefined);
   }
 
   if (

@@ -1,9 +1,22 @@
-import { NOAUTH_PROVIDERS, getProviderById } from "@/shared/constants/providers";
+import { NOAUTH_PROVIDERS, getProviderByAlias, getProviderById } from "@/shared/constants/providers";
 
-type ProviderWithAlias = { alias?: string };
+type ProviderWithAlias = { id?: string; alias?: string };
 type NoAuthProviderEntry = { id: string; alias?: string };
 
 const noAuthProviderEntries = Object.values(NOAUTH_PROVIDERS) as NoAuthProviderEntry[];
+
+function addEquivalentProviderIdentifiers(target: Set<string>, identifier: string): void {
+  if (!identifier) return;
+  target.add(identifier);
+
+  const byId = getProviderById(identifier) as ProviderWithAlias | undefined;
+  if (typeof byId?.id === "string" && byId.id.length > 0) target.add(byId.id);
+  if (typeof byId?.alias === "string" && byId.alias.length > 0) target.add(byId.alias);
+
+  const byAlias = getProviderByAlias(identifier) as ProviderWithAlias | null | undefined;
+  if (typeof byAlias?.id === "string" && byAlias.id.length > 0) target.add(byAlias.id);
+  if (typeof byAlias?.alias === "string" && byAlias.alias.length > 0) target.add(byAlias.alias);
+}
 
 export function normalizeBlockedProviderSet(blockedProviders: unknown): Set<string> {
   const entries = blockedProviders instanceof Set ? Array.from(blockedProviders) : blockedProviders;
@@ -21,13 +34,24 @@ export function isProviderBlockedByIdOrAlias(
   blockedProviders: unknown
 ): boolean {
   const blockedProviderSet = normalizeBlockedProviderSet(blockedProviders);
-  const provider = getProviderById(providerId) as ProviderWithAlias | undefined;
-  const baseId = providerId.replace(/-search$/, "");
-  return (
-    blockedProviderSet.has(providerId) ||
-    blockedProviderSet.has(baseId) ||
-    (typeof provider?.alias === "string" && blockedProviderSet.has(provider.alias))
-  );
+  if (blockedProviderSet.size === 0 || !providerId) return false;
+
+  const equivalentIds = new Set<string>();
+  addEquivalentProviderIdentifiers(equivalentIds, providerId);
+
+  for (const id of Array.from(equivalentIds)) {
+    if (id.endsWith("-search")) {
+      const baseId = id.slice(0, -"-search".length);
+      if (baseId.length > 0) {
+        addEquivalentProviderIdentifiers(equivalentIds, baseId);
+      }
+    }
+  }
+
+  for (const id of equivalentIds) {
+    if (blockedProviderSet.has(id)) return true;
+  }
+  return false;
 }
 
 export function isNoAuthProviderKey(...keys: Array<string | null | undefined>): boolean {

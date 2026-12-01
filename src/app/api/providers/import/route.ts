@@ -21,7 +21,7 @@ import {
 } from "@/lib/providers/requestDefaults";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
-import { validateProviderApiKey } from "@/lib/providers/validation";
+import { allowLocalSpawnForRequest, validateProviderApiKey } from "@/lib/providers/validation";
 import { getProxyForLevel } from "@/lib/db/settings";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
@@ -76,7 +76,8 @@ function isKnownImportProvider(provider: string): boolean {
 
 async function importOneEntry(
   entry: ImportEntry,
-  validateKeys: boolean
+  validateKeys: boolean,
+  allowLocalSpawn: boolean
 ): Promise<{ created: Record<string, unknown> } | { error: string }> {
   // Reject unknown providers per-row, preserving the partial-failure contract of /bulk.
   if (!isKnownImportProvider(entry.provider)) {
@@ -105,9 +106,16 @@ async function importOneEntry(
         provider: entry.provider,
         apiKey: entry.apiKey,
         providerSpecificData: providerSpecificData || undefined,
+        allowLocalSpawn,
       })
     );
-    testStatus = probe?.valid ? "active" : "failed";
+    // A skipped/unsupported probe (e.g. a local-CLI check refused for a remote caller)
+    // says nothing about the key, so leave its health unknown instead of failed.
+    testStatus = probe?.valid
+      ? "active"
+      : probe?.unsupported || probe?.skipped
+        ? "unknown"
+        : "failed";
   }
 
   const newConnection = await createProviderConnection({
@@ -214,11 +222,12 @@ export async function POST(request: Request) {
 
   const created: Array<Record<string, unknown>> = [];
   const errors: Array<{ index: number; name: string; provider: string; message: string }> = [];
+  const allowLocalSpawn = allowLocalSpawnForRequest(request);
 
   for (let i = 0; i < resolvedEntries.length; i++) {
     const entry = resolvedEntries[i];
     try {
-      const result = await importOneEntry(entry, !!validateKeys);
+      const result = await importOneEntry(entry, !!validateKeys, allowLocalSpawn);
       if ("error" in result) {
         errors.push({
           index: i,

@@ -85,6 +85,130 @@ export async function assertHostnameSupportsFamily(
   }
 }
 
+export type ProxyFamilyBoundError = Error & {
+  code: "PROXY_FAMILY_ABORTED" | "PROXY_FAMILY_TIMEOUT";
+  cause?: unknown;
+};
+
+function familyBoundError(host: string, aborted: boolean, reason?: unknown): ProxyFamilyBoundError {
+  const error = new Error(
+    aborted
+      ? `[ProxyFamily] Family check for ${host} was aborted`
+      : `[ProxyFamily] Family check for ${host} timed out`
+  ) as ProxyFamilyBoundError;
+  error.code = aborted ? "PROXY_FAMILY_ABORTED" : "PROXY_FAMILY_TIMEOUT";
+  if (aborted) {
+    error.name = "AbortError";
+    error.cause = reason;
+  }
+  return error;
+}
+
+export type FamilyCheckBounds = { timeoutMs?: number; signal?: AbortSignal | null };
+
+/** Throw PROXY_FAMILY_ABORTED / PROXY_FAMILY_TIMEOUT when the caller already aborted or ran out. */
+export function assertFamilyCheckBudgetLeft(host: string, bounds: FamilyCheckBounds = {}): void {
+  if (bounds.signal?.aborted) throw familyBoundError(host, true, bounds.signal.reason);
+  if (bounds.timeoutMs !== undefined && bounds.timeoutMs <= 0) {
+    throw familyBoundError(host, false);
+  }
+}
+
+/**
+ * Fix one absolute deadline for a multi-step proxy decision (probe, family check, dispatch).
+ * Throws at once on an aborted signal or a spent budget; the returned closure yields the
+ * caller's signal plus whatever budget is left, so later steps never get a fresh window.
+ */
+export function createProxyDeadlineBounds(opts?: FamilyCheckBounds): () => FamilyCheckBounds {
+  assertFamilyCheckBudgetLeft("proxy", opts);
+  const deadline =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+      ? Date.now() + opts.timeoutMs
+      : undefined;
+  return () => ({
+    signal: opts?.signal,
+    timeoutMs: deadline !== undefined ? Math.max(0, deadline - Date.now()) : undefined,
+  });
+}
+
+/**
+ * Run `start` bounded by `bounds`: on timeout or caller abort the signal handed to `start` is
+ * aborted and the call rejects with PROXY_FAMILY_TIMEOUT / PROXY_FAMILY_ABORTED. A late result
+ * or rejection of the abandoned work is absorbed, never unhandled. `host` must carry no
+ * credentials — it goes into the error message.
+ */
+export function runWithProxyCheckBounds<T>(
+  host: string,
+  bounds: FamilyCheckBounds,
+  start: (signal: AbortSignal | undefined) => Promise<T>
+): Promise<T> {
+  assertFamilyCheckBudgetLeft(host, bounds);
+  const { timeoutMs, signal } = bounds;
+  if (timeoutMs === undefined && !signal) return start(undefined);
+  const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+  return new Promise<T>((resolve, reject) => {
+    const probeAc = new AbortController();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (run: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      run();
+    };
+    const onAbort = () => {
+      probeAc.abort(signal?.reason);
+      finish(() => reject(familyBoundError(host, true, signal?.reason)));
+    };
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        probeAc.abort();
+        finish(() => reject(familyBoundError(host, false)));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve()
+      .then(() => {
+        // A caller abort or a spent budget between this call and the microtask: never start.
+        // Every early return leaves `settled` true, so the resolve below is a no-op.
+        if (settled || probeAc.signal.aborted || signal?.aborted) {
+          if (!settled) onAbort();
+          return;
+        }
+        if (deadline !== undefined && deadline - Date.now() <= 0) {
+          probeAc.abort();
+          finish(() => reject(familyBoundError(host, false)));
+          return;
+        }
+        return start(probeAc.signal);
+      })
+      .then(
+        (value) => finish(() => resolve(value as T)),
+        (error) => finish(() => reject(error))
+      );
+  });
+}
+
+/**
+ * {@link assertHostnameSupportsFamily} bounded by a deadline and an abort signal. An already
+ * aborted signal or a spent budget throws (PROXY_FAMILY_ABORTED / PROXY_FAMILY_TIMEOUT) before
+ * any lookup starts; a late result of an abandoned lookup is absorbed, never unhandled.
+ */
+export async function assertHostnameSupportsFamilyBounded(
+  host: string,
+  family: 4 | 6,
+  options: FamilyCheckBounds & { lookupFn?: FamilyLookupFn } = {}
+): Promise<void> {
+  const { timeoutMs, signal, lookupFn } = options;
+  assertFamilyCheckBudgetLeft(host, options);
+  if (detectIpLiteralFamily(host) !== null) return;
+  return runWithProxyCheckBounds(host, { timeoutMs, signal }, () =>
+    assertHostnameSupportsFamily(host, family, lookupFn)
+  );
+}
+
 /** Test hook: drop all cached and in-flight family checks. */
 export function __clearFamilyCheckCacheForTest(): void {
   familyCheckCache.clear();

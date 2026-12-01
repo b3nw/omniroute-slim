@@ -22,7 +22,7 @@ import {
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { isManagedProviderConnectionId } from "@/lib/providers/catalog";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
-import { validateProviderApiKey } from "@/lib/providers/validation";
+import { allowLocalSpawnForRequest, validateProviderApiKey } from "@/lib/providers/validation";
 import { getProxyForLevel } from "@/lib/db/settings";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
@@ -142,9 +142,16 @@ export async function POST(request: Request) {
             provider,
             apiKey: entry.apiKey,
             providerSpecificData: entryProviderSpecificData,
+            allowLocalSpawn: allowLocalSpawnForRequest(request),
           })
         );
-        testStatus = probe?.valid ? "active" : "failed";
+        // A skipped/unsupported probe (e.g. a local-CLI check refused for a remote caller)
+        // says nothing about the key, so leave its health unknown instead of failed.
+        testStatus = probe?.valid
+          ? "active"
+          : probe?.unsupported || probe?.skipped
+            ? "unknown"
+            : "failed";
       }
 
       const newConnection = await createProviderConnection({

@@ -32,7 +32,7 @@ export const CODEX_REASONING_EFFORT_VALUES = new Set([
   "max",
 ]);
 
-export const REQUEST_DEFAULT_SERVICE_TIER_VALUES = new Set(["default", "priority", "fast", "flex"]);
+export const REQUEST_DEFAULT_SERVICE_TIER_VALUES = new Set(["default", "priority", "fast", "flex", "ultrafast"]);
 
 // ──── Auth Schemas ────
 
@@ -91,9 +91,9 @@ export const upstreamHeadersRecordSchema = z
 
 export const modelCompatPerProtocolSchema = z
   .object({
-    normalizeToolCallId: z.boolean().optional(),
-    preserveOpenAIDeveloperRole: z.boolean().optional(),
-    upstreamHeaders: upstreamHeadersRecordSchema.optional(),
+    normalizeToolCallId: z.boolean().nullable().optional(),
+    preserveOpenAIDeveloperRole: z.boolean().nullable().optional(),
+    upstreamHeaders: upstreamHeadersRecordSchema.nullable().optional(),
   })
   .strict();
 

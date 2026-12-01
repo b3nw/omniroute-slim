@@ -10,6 +10,10 @@
  */
 import { OMNIROUTE_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { buildStreamingResponseHeaders as defaultBuildStreaming } from "./responseHeaders.ts";
+import {
+  shouldStripAnthropicAccountHeaders,
+  type AnthropicAccountHeaderPolicyKeyInfo,
+} from "./upstreamAccountHeaders.ts";
 
 export function assembleStreamingResponseHeaders(
   args: {
@@ -19,6 +23,9 @@ export function assembleStreamingResponseHeaders(
     pendingRequestId: string;
     compressionResponseMeta?: string | null | undefined;
     comboStrategy?: string | null | undefined;
+    // The requesting key's upstream anthropic-ratelimit-* / anthropic-organization-id
+    // header policy (see upstreamAccountHeaders.ts). Omitted = forward as before.
+    apiKeyInfo?: AnthropicAccountHeaderPolicyKeyInfo | null;
   },
   buildStreamingResponseHeaders: typeof defaultBuildStreaming = defaultBuildStreaming
 ): Record<string, string> {
@@ -31,6 +38,10 @@ export function assembleStreamingResponseHeaders(
       usage: null,
       costUsd: 0,
       strategy: args.comboStrategy ?? "single",
+      stripAnthropicAccountHeaders: shouldStripAnthropicAccountHeaders(
+        args.apiKeyInfo,
+        args.provider
+      ),
     }),
     "x-omniroute-request-id": args.pendingRequestId,
   };

@@ -5,6 +5,7 @@ import {
   updateSettings,
   SettingsRevisionConflictError,
 } from "@/lib/db/settings";
+import { readSettingsRevisionTag } from "@/lib/db/settingsRevisionTag";
 import { getRuntimePorts } from "@/lib/runtime/ports";
 import { updateSettingsSchema } from "@/shared/validation/settingsSchemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
@@ -97,7 +98,7 @@ export async function GET(request: Request) {
 
   try {
     const settings = await getSettings();
-    const settingsRevision = await getSettingsRevision();
+    const settingsRevision = readSettingsRevisionTag(settings) ?? (await getSettingsRevision());
     const { password, ...safeSettings } = settings;
 
     const runtimePorts = getRuntimePorts();
@@ -351,7 +352,7 @@ export async function PATCH(request: Request) {
     }
 
     const { password, ...safeSettings } = settings;
-    const settingsRevision = await getSettingsRevision();
+    const settingsRevision = readSettingsRevisionTag(settings) ?? (await getSettingsRevision());
     return NextResponse.json(
       { ...safeSettings, settingsRevision },
       { headers: settingsResponseHeaders(settingsRevision) }

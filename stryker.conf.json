@@ -39,9 +39,7 @@
   "incremental": true,
   "incrementalFile": "reports/mutation/stryker-incremental.json",
   "testRunner": "tap",
-  "plugins": [
-    "@stryker-mutator/tap-runner"
-  ],
+  "plugins": ["@stryker-mutator/tap-runner"],
   "tap": {
     "testFiles": [
       "tests/unit/10085-compatible-generic-vs-uuid-credential.test.ts",
@@ -69,6 +67,7 @@
       "tests/unit/agentrouter-lock-scope-10334.test.ts",
       "tests/unit/aihorde-optional-api-key.test.ts",
       "tests/unit/alibaba-free-tier-exhaustion.test.ts",
+      "tests/unit/anthropic-account-header-policy.test.ts",
       "tests/unit/anthropic-thinking-signature-recovery.test.ts",
       "tests/unit/antigravity-429-quota-cooldown.test.ts",
       "tests/unit/antigravity-429-quota-tdd.test.ts",
@@ -294,6 +293,7 @@
       "tests/unit/observability-payloads.test.ts",
       "tests/unit/ollama-cloud-weekly-quota-cooldown-3709.test.ts",
       "tests/unit/openapi-security-tiers.test.ts",
+      "tests/unit/operator-error-rules-cooldown-guard.test.ts",
       "tests/unit/claude-to-openai-glm-user-turn.test.ts",
       "tests/unit/opencode-autocombo-search-pair.test.ts",
       "tests/unit/opencode-muse-spark-min-output.test.ts",
@@ -311,6 +311,7 @@
       "tests/unit/probe-testall-isolation.test.ts",
       "tests/unit/provider-breaker-halfopen-recovery.test.ts",
       "tests/unit/provider-error-rules.test.ts",
+      "tests/unit/provider-error-rules-operator.test.ts",
       "tests/unit/provider-health-matrix.test.ts",
       "tests/unit/provider-request-failure-pipeline.test.ts",
       "tests/unit/providers-route-codex-account-pool.test.ts",
@@ -510,11 +511,7 @@
     ".worktrees",
     ".stryker-tmp"
   ],
-  "reporters": [
-    "progress",
-    "html",
-    "json"
-  ],
+  "reporters": ["progress", "html", "json"],
   "htmlReporter": {
     "fileName": "reports/mutation/mutation.html"
   },

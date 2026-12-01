@@ -354,6 +354,15 @@ function ensureColumn(db: SqliteAdapter, tableName: string, columnName: string, 
   }
 }
 
+/** Run an ADD COLUMN migration statement by statement, skipping columns that already exist. */
+function applyAddColumnMigration(db: SqliteAdapter, migrationPath: string): void {
+  const sql = fs.readFileSync(migrationPath, "utf-8").replace(/^\s*--.*$/gm, "");
+  for (const statement of sql.split(";").map((part) => part.trim())) {
+    const match = /^ALTER TABLE (\w+) ADD COLUMN (\w+)/i.exec(statement);
+    if (statement && !(match && hasColumn(db, match[1], match[2]))) db.exec(statement);
+  }
+}
+
 function isSchemaAlreadyApplied(
   db: SqliteAdapter,
   migration: { version: string; name: string }
@@ -1104,6 +1113,9 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
         applyCompressionReceiptsMigration(db);
       } else if (migration.version === "042") {
         applyCompressionCombosMigration(db, migration.path);
+      } else if (migration.version === "173" && migration.name === "call_logs_cache_write_tiers") {
+        // Cache-write tier columns (#17307): a partially applied schema still gets the rest.
+        applyAddColumnMigration(db, migration.path);
       } else {
         const sql = fs.readFileSync(migration.path, "utf-8");
         db.exec(sql);

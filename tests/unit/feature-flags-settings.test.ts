@@ -38,7 +38,8 @@ const {
 // subsystems. The last of them were RADAR_ENABLED (Radar module) and
 // SKILLS_SANDBOX_NETWORK_ENABLED (skills sandbox), leaving 49. #16438 and #17049 add
 // EMPTY_STREAM_SIBLING_RECOVERY_ENABLED and PROVIDER_SAFETY_STOPS_TERMINAL, making 51.
-const EXPECTED_FEATURE_FLAG_COUNT = 51;
+// CODEX_SEARCH_AUTO_FALLBACK_ENABLED (#17933, default off) takes it to 52.
+const EXPECTED_FEATURE_FLAG_COUNT = 52;
 
 // ──────────────────────────────────────────────────────
 // Test group 1 — Flag definitions registry

@@ -101,6 +101,7 @@ async function assertHostnameResolvesPublic(
  * `assertHostnameResolvesPublic` validated.
  */
 export function createPinnedFetch(address: string, family: number): typeof fetch {
+  if (pinnedFetchTestOverride) return pinnedFetchTestOverride;
   const dispatcher = new Agent({
     connect: {
       // Node's `net.connect`/`tls.connect` invoke a custom `lookup` in one of
@@ -138,6 +139,16 @@ function combineSignals(signal: AbortSignal | undefined, timeoutMs: number) {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   if (!signal) return timeoutSignal;
   return AbortSignal.any([signal, timeoutSignal]);
+}
+
+// #13883: test-only escape hatch for `pinDns: true` callers that have no `fetchImpl` seam
+// of their own (imageGeneration.ts / imageUpscale/shared.ts). `createPinnedFetch` opens a
+// real undici connection, bypassing a test's monkeypatched `globalThis.fetch`; setting this
+// override lets such a test keep exercising its mock instead of a real network attempt.
+// Production callers never call the setter, so `pinDns` still pins for real in production.
+let pinnedFetchTestOverride: typeof fetch | undefined;
+export function setPinnedFetchTestOverride(fetchImpl: typeof fetch | undefined): void {
+  pinnedFetchTestOverride = fetchImpl;
 }
 
 async function readResponseBuffer(response: Response, maxBytes: number) {

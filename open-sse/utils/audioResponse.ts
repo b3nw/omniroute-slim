@@ -8,6 +8,7 @@
  * itself — which would create a circular import.
  */
 import { CORS_HEADERS } from "./cors.ts";
+import { errorResponse, sanitizeErrorMessage } from "./error.ts";
 
 /**
  * Pull a human-readable error message out of a parsed upstream JSON error body.
@@ -28,25 +29,30 @@ function extractUpstreamErrorMessage(parsed) {
 
 /**
  * Return a CORS error response from an upstream fetch failure.
+ *
+ * Only a JSON body's own message is reused (sanitized); an opaque body
+ * (HTML/plaintext) must not be echoed, not even as sanitized fragments.
  */
 export function upstreamErrorResponse(res: Response, errText: string): Response {
-  // Always return JSON so the client can detect 401/credential errors reliably
-  let errorMessage: string;
+  const status = res.status;
+  const fallbackMessage = `Upstream error (${status})`;
+  let upstreamMessage: string | null = null;
   try {
     const parsed = JSON.parse(errText);
-    errorMessage =
-      extractUpstreamErrorMessage(parsed) || errText || `Upstream error (${res.status})`;
+    if (parsed !== null && typeof parsed === "object") {
+      upstreamMessage = extractUpstreamErrorMessage(parsed);
+    }
   } catch {
-    errorMessage = errText || `Upstream error (${res.status})`;
+    upstreamMessage = null;
   }
 
-  return Response.json(
-    { error: { message: errorMessage, code: res.status } },
-    {
-      status: res.status,
-      headers: { ...CORS_HEADERS },
-    }
-  );
+  const safeMessage = upstreamMessage ? sanitizeErrorMessage(upstreamMessage) : "";
+  const response = errorResponse(status, safeMessage || fallbackMessage);
+  // errorResponse() emits no CORS; these audio routes only set CORS on OPTIONS.
+  for (const [key, value] of Object.entries(CORS_HEADERS)) {
+    response.headers.set(key, value);
+  }
+  return response;
 }
 
 /**

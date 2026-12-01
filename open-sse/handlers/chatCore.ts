@@ -160,6 +160,8 @@ import {
   isUnrecoverableRefreshError,
   runWithOnPersist,
   runWithCasGuard,
+  getConnectionCredentialGeneration,
+  runSerializedConnectionWrite,
 } from "../services/tokenRefresh.ts";
 import { createRequestLogger } from "../utils/requestLogger.ts";
 import { createPreparedRequestLogger, runWithCapture } from "../utils/providerRequestLogging.ts";
@@ -271,6 +273,7 @@ import { buildExecutorClientHeaders } from "./chatCore/executorClientHeaders.ts"
 import { getExecutionConnectionId } from "./chatCore/executionCredentials.ts";
 import { resolveExecutionCredentials as resolveExecutionCredentialsFor } from "./chatCore/executionCredentials.ts";
 import { resolveExecutorWithProxy as resolveExecutorWithProxyFor } from "./chatCore/executorProxy.ts";
+import { resolveChatExecutor } from "./chatCore/chatExecutorRejection.ts";
 import type { ClaudeMessage } from "./chatCore/claudeMessageTypes.ts";
 import { normalizeClaudeUpstreamMessages as normalizeClaudeUpstreamMessagesFor } from "./chatCore/claudeUpstreamMessages.ts";
 import {
@@ -291,7 +294,12 @@ import { formatProviderUpperLabel } from "@/lib/display/providerLogLabel";
 import { adaptBodyForCompression } from "../services/compression/bodyAdapter.ts";
 import { ensureEngineBreakdown } from "../services/compression/engineBreakdown.ts";
 import { handleBypassRequest } from "../utils/bypassHandler.ts";
-import { saveRequestUsage, trackPendingRequest, appendRequestLog } from "@/lib/usageDb";
+import {
+  saveRequestUsage,
+  trackPendingRequest,
+  appendRequestLog,
+  finalizePendingRequestById,
+} from "@/lib/usageDb";
 import { finalizePendingScope, updatePendingScope } from "@/lib/usage/pendingRequestScope";
 import { recordCost } from "@/domain/costRules";
 import { calculateCost } from "@/lib/usage/costCalculator";
@@ -458,18 +466,45 @@ import {
   isModelScopeProvider,
 } from "../services/modelscopePolicy.ts";
 import {
-  incrementRequestCount,
+  GeminiPreDispatchLimitError,
   incrementTokenUsage,
-  isTpmExhausted,
-  isRpmExhausted,
+  markTrustedGeminiPreDispatchResponse,
+  releaseGeminiQuotaReservation,
+  reserveGeminiPreDispatchLimit,
+  type GeminiKeyTierSource,
+  type GeminiQuotaReservation,
+  type GeminiRateLimitOverrides,
 } from "../services/geminiRateLimitTracker.ts";
+import { observeGemini429Response } from "../services/geminiQuotaSelfHeal.ts";
 import { isSmallEnoughForSemanticCache } from "../utils/estimateSize.ts";
-import { disarmComboTargetTimeout } from "../services/combo/comboAbortReasons.ts";
+import {
+  classifyComboTimeoutAbort,
+  disarmComboTargetTimeout,
+} from "../services/combo/comboAbortReasons.ts";
 
 type ChatCoreExecutorResult = ReturnType<typeof normalizeExecutorResult> & {
   _executionCredentials?: Record<string, unknown>;
   _accountSemaphoreRelease?: () => void;
 };
+
+function buildGeminiPreDispatchLimitErrorResult(error: GeminiPreDispatchLimitError) {
+  const errResult = createErrorResult(
+    HTTP_STATUS.RATE_LIMITED,
+    error.limitCheck.message ||
+      `Gemini rate limit reached for ${error.model}. Please try again later.`,
+    error.limitCheck.retryAfterMs ?? null,
+    error.limitCheck.errorCode,
+    "rate_limit_error"
+  );
+  if (error.limitCheck.errorCode && error.limitCheck.exhaustedBucket) {
+    markTrustedGeminiPreDispatchResponse(errResult.response, {
+      code: error.limitCheck.errorCode,
+      bucket: error.limitCheck.exhaustedBucket,
+      retryAfterMs: error.limitCheck.retryAfterMs,
+    });
+  }
+  return errResult;
+}
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -492,36 +527,53 @@ type ChatCoreExecutorResult = ReturnType<typeof normalizeExecutorResult> & {
  */
 // extractSystemRoleMessages extracted to chatCore/claudeSystemRole.ts (#3501); re-exported above so
 // existing importers (e.g. tests/unit/system-role-extraction.test.ts) keep resolving it from here.
-export async function handleChatCore({
-  body,
-  modelInfo,
-  credentials,
-  log,
-  onCredentialsRefreshed,
-  onRequestSuccess,
-  onStreamFailure,
-  onDisconnect,
-  clientRawRequest,
-  connectionId,
-  apiKeyInfo = null,
-  userAgent,
-  comboName,
-  comboStrategy = null,
-  isCombo = false,
-  routingComboId = null,
-  sessionAffinityKey = null,
-  comboStepId = null,
-  comboExecutionKey = null,
-  cachedSettings = null,
-  skipUpstreamRetry = false,
-  createPiiTransform = null,
-  correlationId = null,
-  conversationId = null,
-  modelPinned = false,
-  skipResourcePressureGuard = false,
-  reasoningTransportFallback = "drop",
-  managedLease = null,
-}) {
+export async function handleChatCore(options: Parameters<typeof handleChatCoreInner>[0]) {
+  // #51: an unexpected throw after pending registration used to orphan the pendingById
+  // detail (request/stream payloads) for the 60-minute reaper. Release it, then rethrow.
+  const pendingGuard: ChatCorePendingGuard = { release: null };
+  try {
+    return await handleChatCoreInner(options, pendingGuard);
+  } catch (error) {
+    pendingGuard.release?.(error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+}
+
+type ChatCorePendingGuard = { release: ((error: string) => unknown) | null };
+
+async function handleChatCoreInner(
+  {
+    body,
+    modelInfo,
+    credentials,
+    log,
+    onCredentialsRefreshed,
+    onRequestSuccess,
+    onStreamFailure,
+    onDisconnect,
+    clientRawRequest,
+    connectionId,
+    apiKeyInfo = null,
+    userAgent,
+    comboName,
+    comboStrategy = null,
+    isCombo = false,
+    routingComboId = null,
+    sessionAffinityKey = null,
+    comboStepId = null,
+    comboExecutionKey = null,
+    cachedSettings = null,
+    skipUpstreamRetry = false,
+    createPiiTransform = null,
+    correlationId = null,
+    conversationId = null,
+    modelPinned = false,
+    skipResourcePressureGuard = false,
+    reasoningTransportFallback = "drop",
+    managedLease = null,
+  },
+  pendingGuard: ChatCorePendingGuard = { release: null }
+) {
   let { provider, model, extendedContext } = modelInfo;
   const resilienceSettings = resolveResilienceSettings(cachedSettings);
   if (!skipResourcePressureGuard) {
@@ -891,6 +943,20 @@ export async function handleChatCore({
       sessionTag: conversationId || null,
       callLogId: traceId,
     }) || generateRequestId();
+  const releaseEarlyPendingRequest = (status: number, error: string) => {
+    if (pendingConnId) {
+      finalizePendingRequestById(pendingRequestId, {
+        status,
+        error,
+        skipArtifactEnrichment: true,
+      });
+      return;
+    }
+    trackPendingRequest(model, provider, pendingConnId, false);
+  };
+  // #51: lets the handleChatCore wrapper release this slot if an unexpected throw escapes
+  // (finalizing by id is a no-op once a normal path already released it).
+  pendingGuard.release = (error) => pendingConnId && releaseEarlyPendingRequest(500, error);
 
   // Initialize rate limit settings from persisted DB (once, lazy)
   await initializeRateLimits();
@@ -1205,7 +1271,10 @@ export async function handleChatCore({
       }
     );
     if (policy.incompatibleReasoning) {
-      trackPendingRequest(model, provider, connectionId, false);
+      releaseEarlyPendingRequest(
+        HTTP_STATUS.BAD_REQUEST,
+        "Reasoning continuation is not compatible with the selected target"
+      );
       return createErrorResult(
         HTTP_STATUS.BAD_REQUEST,
         "Reasoning continuation is not compatible with the selected target"
@@ -2048,7 +2117,7 @@ export async function handleChatCore({
       `estimated ${outputBudget.estimatedInputTokens} input tokens, ${exceededInputCap ? `max input ${outputBudget.maxInputTokens}` : `limit ${outputBudget.contextLimit}`}. ` +
       `Reduce the prompt or route to a model with a larger ${exceededInputCap ? "input limit" : "context window"}.`;
     log?.warn?.("CONTEXT", message);
-    trackPendingRequest(model, provider, connectionId, false);
+    releaseEarlyPendingRequest(HTTP_STATUS.BAD_REQUEST, message);
     return createErrorResult(
       HTTP_STATUS.BAD_REQUEST,
       message,
@@ -2401,8 +2470,13 @@ export async function handleChatCore({
       // A client-sent `stream: false` survives translation, and DefaultExecutor
       // keeps an explicit `stream: false` even when upstreamStream is true — so
       // forceStream providers would still receive a buffered JSON request.
+      // Exclude Gemini / Antigravity wire formats: Google's GenerateContentRequest
+      // selects streaming via the URL (:streamGenerateContent* ?alt=sse) and rejects
+      // any `stream` body field with 400 Unknown name "stream".
       if (
         providerRequiresStreaming &&
+        targetFormat !== FORMATS.GEMINI &&
+        targetFormat !== FORMATS.ANTIGRAVITY &&
         translatedBody &&
         typeof translatedBody === "object" &&
         !Array.isArray(translatedBody)
@@ -2436,7 +2510,7 @@ export async function handleChatCore({
     log?.warn?.("TRANSLATE", `Request translation failed: ${message}`);
 
     if (errorType) {
-      trackPendingRequest(model, provider, connectionId, false);
+      releaseEarlyPendingRequest(statusCode, message);
       return {
         success: false,
         status: statusCode,
@@ -2459,7 +2533,7 @@ export async function handleChatCore({
       };
     }
 
-    trackPendingRequest(model, provider, connectionId, false);
+    releaseEarlyPendingRequest(statusCode, message);
     return createErrorResult(statusCode, message);
   }
 
@@ -2726,7 +2800,7 @@ export async function handleChatCore({
     model
   );
   if (toolCallingCheck.blocked) {
-    trackPendingRequest(model, provider, connectionId, false);
+    releaseEarlyPendingRequest(400, toolCallingCheck.message!);
     return createErrorResult(400, toolCallingCheck.message!, null, "tool_calling_not_supported");
   }
 
@@ -2864,13 +2938,9 @@ export async function handleChatCore({
         // Finalize the pending-request slot registered at handler entry — this
         // return path never reaches the upstream, and without the decrement the
         // pending detail lingers as an orphaned status-0 call-log row until the
-        // reaper sweeps it (mirrors the other pre-upstream error returns).
-        trackPendingRequest(
-          model,
-          provider,
-          connectionId || credentials?.connectionId || null,
-          false
-        );
+        // reaper sweeps it (mirrors the other pre-upstream error returns). Released by id:
+        // a FIFO shift would drop a different concurrent request's slot instead (#51).
+        releaseEarlyPendingRequest(429, decision.reason);
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (decision.retryAfterSeconds) {
           headers["Retry-After"] = String(decision.retryAfterSeconds);
@@ -2918,12 +2988,18 @@ export async function handleChatCore({
     if (!fit.compatible) {
       const msg = buildCapabilityMismatchMessage(fit.terminalReason!, provider, effectiveModel);
       log?.warn?.("CAPABILITY", msg);
-      trackPendingRequest(model, provider, connectionId, false);
+      releaseEarlyPendingRequest(400, msg);
       return createErrorResult(400, msg, null, fit.terminalReason, "invalid_request_error");
     }
   }
-  // Get executor for this provider (with optional upstream proxy routing)
-  const executor = await resolveExecutorWithProxy(provider);
+  // Get executor for this provider (with optional upstream proxy routing). A chat-unsupported
+  // provider (decisions-only, search, cloud agent) is a client 400, never an unhandled 500.
+  const executorResolution = await resolveChatExecutor(() => resolveExecutorWithProxy(provider));
+  if (executorResolution.rejection) {
+    releaseEarlyPendingRequest(400, executorResolution.rejection.error);
+    return executorResolution.rejection;
+  }
+  const executor = executorResolution.executor;
   const getExecutionCredentials = () =>
     resolveExecutionCredentialsFor({
       credentials,
@@ -2946,14 +3022,30 @@ export async function handleChatCore({
       try {
         finalized = onClientDisconnectFinalize?.(event) === true;
       } catch {}
-      if (!finalized) {
+      // Already released (early error / non-streaming completion): a late abort must not
+      // finalize by id — a plain decrement shifts the oldest detail, so this id may survive.
+      if (!finalized && !streamController.isPendingRequestCleared()) {
         try {
-          finalizePendingScope(pendingScope, {
-            status: 499,
-            error: `Client disconnected: ${event.reason}`,
-            errorCode: "client_disconnected",
-          });
-          finalized = true;
+          // event.reason is also streamController.signal's abort reason.
+          const comboTimeout = classifyComboTimeoutAbort(event.reason, clientRawRequest?.signal);
+          const metadata = comboTimeout
+            ? {
+                status: comboTimeout.status,
+                error: comboTimeout.message,
+                errorCode: comboTimeout.errorCode,
+              }
+            : {
+                status: 499,
+                error: `Client disconnected: ${event.reason}`,
+                errorCode: "client_disconnected",
+              };
+          // Finalize THIS request by id — never the index-0 fallback, which could stamp an
+          // unrelated concurrent request on the same connection. Returning true tells
+          // streamHandler the counter is already decremented; if the id is not tracked
+          // (e.g. no connection id), let streamHandler do the plain decrement instead.
+          finalized = pendingScope.id
+            ? finalizePendingRequestById(pendingScope.id, metadata)
+            : false;
         } catch {}
       }
       try {
@@ -2964,12 +3056,40 @@ export async function handleChatCore({
     onError: (event) => onPipelineStreamError?.(event),
     provider,
     model,
-    connectionId,
+    connectionId: pendingConnId,
+    pendingRequestId,
     clientResponseFormat,
     clientAbortSignal: clientRawRequest?.signal,
     allowCompletedToolHandoffGrace: isCodexResponsesEcho,
     clientDisconnectGracePeriodMs: STREAM_DISCONNECT_GRACE_PERIOD_MS,
   });
+
+  // Release this request's pending tracking once: skip if streamHandler already cleared/finalized
+  // it on disconnect, and mark cleared immediately so a subsequent handleError() cannot double-decrement.
+  // Combo timeouts finalize this request's own pending detail as 504 when it is still tracked;
+  // otherwise (or for any other failure) fall back to the plain decrement.
+  const releasePendingRequest = (comboTimeout: ReturnType<typeof classifyComboTimeoutAbort>) => {
+    if (streamController.isPendingRequestCleared()) return;
+    streamController.markPendingRequestCleared();
+    const metadata = comboTimeout
+      ? {
+          status: comboTimeout.status,
+          error: comboTimeout.message,
+          errorCode: comboTimeout.errorCode,
+          skipArtifactEnrichment: true,
+        }
+      : {
+          status: 500,
+          error: "Request failed before stream completion",
+          skipArtifactEnrichment: true,
+        };
+    if (pendingScope.id && finalizePendingRequestById(pendingScope.id, metadata)) {
+      return;
+    }
+    if (!pendingConnId) {
+      trackPendingRequest(model, provider, pendingConnId, false);
+    }
+  };
 
   const dedupRequestBody = { ...translatedBody, model: `${provider}/${model}`, stream };
   const dedupEnabled = shouldDeduplicate(dedupRequestBody);
@@ -2977,6 +3097,11 @@ export async function handleChatCore({
   // every joiner, so a shared hash across keys is a cross-principal response
   // leak (GHSA-6c7w-56xp-wpc6).
   const dedupHash = dedupEnabled ? computeRequestHash(dedupRequestBody, apiKeyInfo?.id) : null;
+
+  // Canonical upstream model used consistently across Gemini pre-dispatch gating,
+  // request reservation, 429 self-heal observation, and streaming/non-streaming
+  // token accounting (updated after payload rules rewrite body.model).
+  let geminiAccountingModel = effectiveModel;
 
   const executeProviderRequest = async (modelToCall = effectiveModel, allowDedup = false) => {
     const execute = async () => {
@@ -2993,6 +3118,14 @@ export async function handleChatCore({
         bypassDefaultToolLimit: isOpencodeClient,
         isOpencodeClient,
       });
+
+      const canonicalWireModel =
+        typeof bodyToSend?.model === "string" && bodyToSend.model.trim().length > 0
+          ? bodyToSend.model.trim()
+          : modelToCall;
+      if (provider === "gemini") {
+        geminiAccountingModel = canonicalWireModel;
+      }
 
       updatePendingScope(pendingScope, {
         providerRequest: bodyToSend,
@@ -3093,37 +3226,82 @@ export async function handleChatCore({
                     stage: "rate_limit_slot_acquired",
                   });
                   assertManagedLeaseFence(attemptConnectionId);
-                  return executeWithUpstreamStartTimeout({
-                    executor,
-                    provider,
-                    model: modelToCall,
-                    connectionTimeoutMs: resolveConnectionTimeoutMs(
-                      execCreds?.providerSpecificData
-                    ),
-                    signal: streamController.signal,
-                    log,
-                    execute: (signal) =>
-                      runWithCapture(providerRequestCapture, () =>
-                        executor.execute({
-                          model: modelToCall,
-                          body: bodyToSend,
-                          stream: upstreamStream,
-                          credentials: execCreds,
-                          signal,
-                          log,
-                          extendedContext,
-                          upstreamExtraHeaders: buildUpstreamHeadersForExecute(modelToCall),
-                          clientHeaders: buildExecutorClientHeaders(
-                            clientRawRequest?.headers,
-                            userAgent
-                          ),
-                          clientResponseFormat,
-                          onCredentialsRefreshed,
-                          skipUpstreamRetry,
-                          contextEditing: { enabled: contextEditingEnabled },
-                        })
+                  if (streamController.signal.aborted) {
+                    const abortReason = streamController.signal.reason;
+                    throw abortReason instanceof Error
+                      ? abortReason
+                      : Object.assign(new Error("Request aborted"), { name: "AbortError" });
+                  }
+                  const upstreamExtraHeaders = buildUpstreamHeadersForExecute(modelToCall);
+                  const executorClientHeaders = buildExecutorClientHeaders(
+                    clientRawRequest?.headers,
+                    userAgent
+                  );
+                  let geminiReservation: GeminiQuotaReservation | null = null;
+                  if (provider === "gemini") {
+                    try {
+                      const limitCheck = reserveGeminiPreDispatchLimit(canonicalWireModel, {
+                        connectionId: attemptConnectionId || getCurrentConnectionId(),
+                        rateLimitOverrides:
+                          (
+                            execCreds as {
+                              rateLimitOverrides?: GeminiRateLimitOverrides | null;
+                            } | null
+                          )?.rateLimitOverrides ?? null,
+                        credentials: execCreds as GeminiKeyTierSource | null,
+                      });
+                      if (!limitCheck.allowed) {
+                        throw new GeminiPreDispatchLimitError(limitCheck, canonicalWireModel);
+                      }
+                      geminiReservation = limitCheck.reservation ?? null;
+                    } catch (err) {
+                      if (err instanceof GeminiPreDispatchLimitError) throw err;
+                      log?.warn?.(
+                        "GEMINI_RATE_LIMIT",
+                        "Pre-dispatch rate-limit check failed; allowing request",
+                        { err }
+                      );
+                    }
+                  }
+                  let dispatchedUpstream = false;
+                  try {
+                    return await executeWithUpstreamStartTimeout({
+                      executor,
+                      provider,
+                      model: modelToCall,
+                      connectionTimeoutMs: resolveConnectionTimeoutMs(
+                        execCreds?.providerSpecificData
                       ),
-                  });
+                      signal: streamController.signal,
+                      log,
+                      execute: (signal) =>
+                        runWithCapture(providerRequestCapture, () =>
+                          executor.execute({
+                            model: modelToCall,
+                            body: bodyToSend,
+                            stream: upstreamStream,
+                            credentials: execCreds,
+                            signal,
+                            log,
+                            extendedContext,
+                            upstreamExtraHeaders,
+                            clientHeaders: executorClientHeaders,
+                            clientResponseFormat,
+                            onCredentialsRefreshed,
+                            skipUpstreamRetry,
+                            contextEditing: { enabled: contextEditingEnabled },
+                            onBeforeFetch: () => {
+                              dispatchedUpstream = true;
+                            },
+                          })
+                        ),
+                    });
+                  } catch (err) {
+                    if (!dispatchedUpstream && geminiReservation) {
+                      releaseGeminiQuotaReservation(geminiReservation);
+                    }
+                    throw err;
+                  }
                 },
                 streamController.signal
               );
@@ -3136,7 +3314,10 @@ export async function handleChatCore({
               // actually shipped and Gemini rate-limit accounting uses the real id
               // (the executor already built its URL from the same rewritten model).
               const wireModel =
-                typeof res.model === "string" && res.model ? res.model : modelToCall;
+                typeof res.model === "string" && res.model ? res.model : canonicalWireModel;
+              if (provider === "gemini" && wireModel) {
+                geminiAccountingModel = wireModel;
+              }
               if (wireModel !== modelToCall) {
                 log?.debug?.(
                   "PAYLOAD_RULES",
@@ -3169,11 +3350,6 @@ export async function handleChatCore({
                   const errMessage = err instanceof Error ? err.message : String(err);
                   log?.debug?.("CODEX", `Failed to persist codex quota state: ${errMessage}`);
                 }
-              }
-
-              // Track Gemini RPM + RPD request counts for 429 classification
-              if (provider === "gemini") {
-                incrementRequestCount(wireModel);
               }
 
               updatePendingScope(pendingScope, {
@@ -3409,8 +3585,47 @@ export async function handleChatCore({
                   const runUpstreamStream = async (
                     body: unknown
                   ): Promise<ReadableStream<Uint8Array> | null> => {
+                    let retryGeminiReservation: GeminiQuotaReservation | null = null;
+                    let retryDispatchedUpstream = false;
                     try {
                       assertManagedLeaseFence(attemptConnectionId);
+                      if (streamController.signal.aborted) return null;
+                      const rawRetryBodyModel =
+                        body && typeof body === "object"
+                          ? (body as Record<string, unknown>).model
+                          : null;
+                      const retryWireModel =
+                        typeof rawRetryBodyModel === "string" && rawRetryBodyModel.trim().length > 0
+                          ? rawRetryBodyModel.trim()
+                          : wireModel || canonicalWireModel;
+                      if (provider === "gemini") {
+                        try {
+                          const limitCheck = reserveGeminiPreDispatchLimit(retryWireModel, {
+                            connectionId: attemptConnectionId || getCurrentConnectionId(),
+                            rateLimitOverrides:
+                              (
+                                execCreds as {
+                                  rateLimitOverrides?: GeminiRateLimitOverrides | null;
+                                } | null
+                              )?.rateLimitOverrides ?? null,
+                            credentials: execCreds as GeminiKeyTierSource | null,
+                          });
+                          if (!limitCheck.allowed) {
+                            log?.warn?.(
+                              "GEMINI_RATE_LIMIT",
+                              `Stream recovery blocked by Gemini pre-dispatch limit for ${retryWireModel}: ${limitCheck.errorCode || "rate_limited"}`
+                            );
+                            return null;
+                          }
+                          retryGeminiReservation = limitCheck.reservation ?? null;
+                        } catch (err) {
+                          log?.warn?.(
+                            "GEMINI_RATE_LIMIT",
+                            "Pre-dispatch rate-limit check failed on stream recovery; allowing retry",
+                            { err }
+                          );
+                        }
+                      }
                       const retryRaw = await executeWithUpstreamStartTimeout({
                         executor,
                         provider,
@@ -3439,6 +3654,9 @@ export async function handleChatCore({
                               onCredentialsRefreshed,
                               skipUpstreamRetry,
                               contextEditing: { enabled: contextEditingEnabled },
+                              onBeforeFetch: () => {
+                                retryDispatchedUpstream = true;
+                              },
                             })
                           ),
                       });
@@ -3451,6 +3669,9 @@ export async function handleChatCore({
                       await retryRes.response.body?.cancel().catch(() => {});
                       return null;
                     } catch {
+                      if (!retryDispatchedUpstream && retryGeminiReservation) {
+                        releaseGeminiQuotaReservation(retryGeminiReservation);
+                      }
                       return null;
                     }
                   };
@@ -3553,16 +3774,25 @@ export async function handleChatCore({
           );
         }
         const contentType = (responseHeaders.get("content-type") || "").toLowerCase();
-        // Upstream headers arrived: the combo per-target timeout is a startup
-        // deadline and must not abort draining a long (forced-SSE) body below.
-        if (rawResult.response.ok) {
-          disarmComboTargetTimeout(clientRawRequest?.signal);
-          disarmComboTargetTimeout(streamController.signal);
-        }
+        // Upstream headers arrived: for non-SSE responses, disarm the combo per-target
+        // startup timeout immediately; for forced-SSE/NDJSON streams, disarm only once
+        // the first actual SSE data / NDJSON event arrives so a stalled or empty 200
+        // stream still respects the per-target startup timeout.
+        const disarmTargetStartupTimeout = () => {
+          if (rawResult.response.ok) {
+            disarmComboTargetTimeout(clientRawRequest?.signal);
+            disarmComboTargetTimeout(streamController.signal);
+          }
+        };
         const payload = await readNonStreamingResponseBody(
           rawResult.response,
           contentType,
-          upstreamStream
+          upstreamStream,
+          undefined,
+          {
+            signal: streamController.signal,
+            onFirstData: disarmTargetStartupTimeout,
+          }
         );
         // Use the exact execution credential selected for this request. Model capability
         // failures stay in routing telemetry; authoritative success only recovers this key.
@@ -3660,7 +3890,7 @@ export async function handleChatCore({
             : `${tokenBreach.scopeType} "${tokenBreach.scopeValue}"`;
         // FIX 6: clear the pending request marker before the early return so we do
         // not leak a phantom pending request (start was tracked at line ~1847).
-        trackPendingRequest(model, provider, connectionId, false);
+        releasePendingRequest(null);
         // FIX 5: tag this as a per-API-key token-limit breach (errorCode
         // TOKEN_LIMIT_EXCEEDED) so the combo loop can distinguish it from an
         // upstream 429 and NOT cool shared accounts / retry it transiently.
@@ -3675,25 +3905,6 @@ export async function handleChatCore({
       // Fail-open at Tier 2: Tier 1 already enforced the model/global limit pre-dispatch.
       // A transient counter read error here must not break an otherwise-valid request.
       log?.warn?.("TOKEN_LIMIT", "Tier 2 token-limit check failed; allowing request", { err });
-    }
-  }
-
-  // ── Gemini pre-dispatch TPM / RPM guard ──────────────────────────────────
-  // Avoids guaranteed upstream 429 by checking local sliding-window counters
-  // before dispatch. Fail-open: counter errors → allow through.
-  if (provider === "gemini") {
-    try {
-      if (isTpmExhausted(effectiveModel)) {
-        trackPendingRequest(model, provider, connectionId, false);
-        return createErrorResult(
-          HTTP_STATUS.RATE_LIMITED,
-          `Gemini TPM rate limit reached for ${effectiveModel}. Please try again later.`,
-          null,
-          "GEMINI_TPM_EXHAUSTED"
-        );
-      }
-    } catch (err) {
-      log?.warn?.("GEMINI_RATE_LIMIT", "Pre-dispatch TPM check failed; allowing request", { err });
     }
   }
 
@@ -3748,7 +3959,16 @@ export async function handleChatCore({
       // fail-open: saturation signal is best-effort
     }
   } catch (error) {
-    trackPendingRequest(model, provider, connectionId, false);
+    // Combo per-target/global timeouts are OmniRoute self-aborts: log them as 504.
+    const comboTimeout = classifyComboTimeoutAbort(
+      error,
+      clientRawRequest?.signal,
+      streamController.signal
+    );
+    releasePendingRequest(comboTimeout);
+    if (error instanceof GeminiPreDispatchLimitError) {
+      return buildGeminiPreDispatchLimitErrorResult(error);
+    }
     if (isManagedLeaseFenceError(error)) return managedLeaseFenceErrorResult(error);
     if (isSemaphoreCapacityError(error)) {
       appendRequestLog({
@@ -3779,27 +3999,31 @@ export async function handleChatCore({
     // abort(reason) can reject with a raw string lacking `name`/`status`; classify
     // it through isLocalStreamLifecycleError so it maps to 499 rather than the
     // 502 provider-failure default.
-    const isRequestAborted = isLocalStreamLifecycleError(error);
+    const isRequestAborted = Boolean(comboTimeout) || isLocalStreamLifecycleError(error);
     // #8376: proxyFetch tags unreachable transport failures so they remain
     // distinguishable from ordinary provider 5xx responses.
     const isProxyUnreachableFailure =
       !isRequestAborted && (error as { errorCode?: unknown })?.errorCode === "proxy_unreachable";
     const errorCode = getUpstreamErrorIdentifier(error);
     const localRateLimitFailure = localLimiterErrors.getClientSafeLocalRateLimitError(error);
-    const failureStatus = isRequestAborted
-      ? 499
-      : isProxyUnreachableFailure
-        ? HTTP_STATUS.BAD_GATEWAY
-        : localRateLimitFailure
-          ? localRateLimitFailure.status
-          : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
-            ? HTTP_STATUS.GATEWAY_TIMEOUT
-            : error.status && typeof error.status === "number"
-              ? error.status
-              : HTTP_STATUS.BAD_GATEWAY;
-    const failureMessage = isRequestAborted
-      ? "Request aborted"
-      : formatProviderError(localRateLimitFailure ?? error, provider, model, failureStatus);
+    const failureStatus = comboTimeout
+      ? comboTimeout.status
+      : isRequestAborted
+        ? 499
+        : isProxyUnreachableFailure
+          ? HTTP_STATUS.BAD_GATEWAY
+          : localRateLimitFailure
+            ? localRateLimitFailure.status
+            : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
+              ? HTTP_STATUS.GATEWAY_TIMEOUT
+              : error.status && typeof error.status === "number"
+                ? error.status
+                : HTTP_STATUS.BAD_GATEWAY;
+    const failureMessage = comboTimeout
+      ? comboTimeout.message
+      : isRequestAborted
+        ? "Request aborted"
+        : formatProviderError(localRateLimitFailure ?? error, provider, model, failureStatus);
     const upstreamErrorCode =
       localRateLimitFailure?.code ?? (isProxyUnreachableFailure ? "proxy_unreachable" : errorCode);
     // Tag our own deadline timeouts (fetch-start TimeoutError / body BodyTimeoutError,
@@ -3830,13 +4054,21 @@ export async function handleChatCore({
       // actually delivered. Logging it as `clientResponse` is misleading (the
       // dashboard reads that field as "what the client received"), so omit it
       // for this case; `error` above already records the failure reason.
+      // Combo timeouts likewise never reach the client from here: the combo runner
+      // answers with its own typed 504.
       clientResponse:
-        error.name === "AbortError" ? undefined : buildErrorBody(failureStatus, failureMessage),
+        comboTimeout || (error as { name?: unknown } | null)?.name === "AbortError"
+          ? undefined
+          : buildErrorBody(failureStatus, failureMessage),
       claudeCacheMeta: claudePromptCacheLogMeta,
       cacheSource: "upstream",
     });
     if (isRequestAborted) {
       streamController.handleError(error);
+      // Still 499 for combo timeouts: targetTimeoutRunner already won its race with
+      // the typed 504 combo_target_timeout, and a 499 makes chat.ts skip cooldown,
+      // breaker, zombie rotation and a second timeout strike. The 504 above is for
+      // call-log / pending-request observability only.
       return createErrorResult(499, "Request aborted");
     }
     persistFailureUsage(
@@ -3961,12 +4193,17 @@ export async function handleChatCore({
           return typeof latest?.refreshToken === "string" ? latest.refreshToken : null;
         }
       : null;
+    const genConnectionId =
+      casConnectionId || (typeof connectionId === "string" ? connectionId.trim() : "");
+    const startGen = genConnectionId ? getConnectionCredentialGeneration(genConnectionId) : 0;
+    const casGuard = casReread
+      ? { expectedRefreshToken: attemptedRefreshToken, reread: casReread }
+      : null;
 
     const newCredentials = (await refreshWithRetry(
       () =>
-        runWithCasGuard(
-          casReread ? { expectedRefreshToken: attemptedRefreshToken, reread: casReread } : null,
-          () => runWithOnPersist(persistFn, () => executor.refreshCredentials(credentials, log))
+        runWithCasGuard(casGuard, () =>
+          runWithOnPersist(persistFn, () => executor.refreshCredentials(credentials, log))
         ),
       3,
       log,
@@ -3982,26 +4219,79 @@ export async function handleChatCore({
       // Fall back to post-mutex mutation only for executors that don't route
       // through getAccessToken (and therefore never fire onPersist). For
       // executors that DO route through it (Codex, Claude, Gemini, etc.) the
-      // mutation already happened atomically inside the mutex.
+      // mutation already happened atomically inside the mutex — UNLESS
+      // getAccessToken intentionally skipped persistFn due to concurrent
+      // reauth or CAS rotation, in which case we must NOT overwrite DB.
       if (!persistFnRan) {
         Object.assign(credentials, newCredentials);
         if (onCredentialsRefreshed) {
-          await onCredentialsRefreshed(newCredentials);
+          if (casConnectionId) {
+            await runSerializedConnectionWrite(casConnectionId, async () => {
+              let superseded = getConnectionCredentialGeneration(casConnectionId) !== startGen;
+              if (!superseded && casReread && casGuard?.expectedRefreshToken) {
+                try {
+                  superseded = wasRefreshTokenRotated(
+                    casGuard.expectedRefreshToken,
+                    await casReread()
+                  );
+                } catch {
+                  // Best-effort reread — proceed if unreadable.
+                }
+              }
+              if (!superseded) {
+                await onCredentialsRefreshed(newCredentials);
+              }
+            });
+          } else {
+            await onCredentialsRefreshed(newCredentials);
+          }
         }
       }
 
       // Retry with new credentials — model + extra headers follow translatedBody.model so they
       // stay aligned if this block ever runs after a path that mutates body.model (e.g. fallback).
+      let retryGeminiReservation: GeminiQuotaReservation | null = null;
+      let retryDispatchedUpstream = false;
       try {
         const retryModelId = String(translatedBody.model || effectiveModel);
         assertManagedLeaseFence(getExecutionConnectionId(getExecutionCredentials()));
+        const retryCreds = getExecutionCredentials();
+        const retryConnectionId =
+          getExecutionConnectionId(retryCreds) || connectionId || getCurrentConnectionId();
+        const retryQuotaModel =
+          provider === "gemini" && geminiAccountingModel ? geminiAccountingModel : retryModelId;
+        if (provider === "gemini") {
+          try {
+            const limitCheck = reserveGeminiPreDispatchLimit(retryQuotaModel, {
+              connectionId: retryConnectionId,
+              rateLimitOverrides:
+                (
+                  retryCreds as {
+                    rateLimitOverrides?: GeminiRateLimitOverrides | null;
+                  } | null
+                )?.rateLimitOverrides ?? null,
+              credentials: retryCreds as GeminiKeyTierSource | null,
+            });
+            if (!limitCheck.allowed) {
+              throw new GeminiPreDispatchLimitError(limitCheck, retryQuotaModel);
+            }
+            retryGeminiReservation = limitCheck.reservation ?? null;
+          } catch (limitErr) {
+            if (limitErr instanceof GeminiPreDispatchLimitError) throw limitErr;
+            log?.warn?.(
+              "GEMINI_RATE_LIMIT",
+              "Pre-dispatch rate-limit check failed on token-refresh retry; allowing request",
+              { err: limitErr }
+            );
+          }
+        }
         const retryResult = normalizeExecutorResult(
           await runWithCapture(providerRequestCapture, () =>
             executor.execute({
               model: retryModelId,
               body: translatedBody,
               stream: upstreamStream,
-              credentials: getExecutionCredentials(),
+              credentials: retryCreds,
               signal: streamController.signal,
               log,
               extendedContext,
@@ -4011,6 +4301,9 @@ export async function handleChatCore({
               onCredentialsRefreshed,
               skipUpstreamRetry: isCombo,
               contextEditing: { enabled: contextEditingEnabled },
+              onBeforeFetch: () => {
+                retryDispatchedUpstream = true;
+              },
             })
           )
         );
@@ -4032,7 +4325,17 @@ export async function handleChatCore({
           upstreamErrorParsed = false; // Let it be parsed downstream
         }
       } catch (retryErr) {
-        if (isManagedLeaseFenceError(retryErr)) return managedLeaseFenceErrorResult(retryErr);
+        if (!retryDispatchedUpstream && retryGeminiReservation) {
+          releaseGeminiQuotaReservation(retryGeminiReservation);
+        }
+        if (retryErr instanceof GeminiPreDispatchLimitError) {
+          releasePendingRequest(null);
+          return buildGeminiPreDispatchLimitErrorResult(retryErr);
+        }
+        if (isManagedLeaseFenceError(retryErr)) {
+          releasePendingRequest(null);
+          return managedLeaseFenceErrorResult(retryErr);
+        }
         // Refresh succeeded but the retry leg failed (network blip, AbortError,
         // executor throw). Don't swallow — the operator-visible signal "the user
         // saw 401 even though auth was actually fixed" is much more confusing
@@ -4048,25 +4351,48 @@ export async function handleChatCore({
         // Front 3 (reuse-race tolerance): before deactivating, re-read the DB.
         // If a sibling/concurrent refresh already rotated this connection's
         // refresh_token (common for Codex/OpenAI under one shared Auth0 client),
-        // the failure we saw was a stale-token reuse — the account is healthy
-        // with the newer token, so keep it active instead of killing it.
-        let alreadyRotated = false;
-        if (typeof connectionId === "string" && connectionId && attemptedRefreshToken) {
-          try {
-            const latest = await getProviderConnectionById(connectionId);
-            if (wasRefreshTokenRotated(attemptedRefreshToken, latest?.refreshToken)) {
+        // or reauthorization bumped the connection credential generation, the
+        // failure we saw was stale — the account is healthy with newer
+        // credentials, so keep it active instead of killing it.
+        const unrecoverableConnectionId =
+          typeof connectionId === "string" && connectionId.trim()
+            ? connectionId.trim()
+            : casConnectionId;
+        const handleUnrecoverable = async () => {
+          let alreadyRotated = false;
+          if (unrecoverableConnectionId) {
+            if (
+              unrecoverableConnectionId === genConnectionId &&
+              getConnectionCredentialGeneration(unrecoverableConnectionId) !== startGen
+            ) {
               alreadyRotated = true;
               log?.warn?.(
                 "TOKEN",
-                `${formatProviderUpperLabel(provider)} | refresh_token already rotated by a concurrent refresh — keeping connection active`
+                `${formatProviderUpperLabel(provider)} | credentials superseded by concurrent reauth — keeping connection active`
               );
+            } else if (attemptedRefreshToken) {
+              try {
+                const latest = await getProviderConnectionById(unrecoverableConnectionId);
+                if (wasRefreshTokenRotated(attemptedRefreshToken, latest?.refreshToken)) {
+                  alreadyRotated = true;
+                  log?.warn?.(
+                    "TOKEN",
+                    `${formatProviderUpperLabel(provider)} | refresh_token already rotated by a concurrent refresh — keeping connection active`
+                  );
+                }
+              } catch {
+                // DB read failed — fall through to the safe default (deactivate).
+              }
             }
-          } catch {
-            // DB read failed — fall through to the safe default (deactivate).
           }
-        }
-        if (!alreadyRotated) {
-          await onCredentialsRefreshed({ testStatus: "expired", isActive: false });
+          if (!alreadyRotated) {
+            await onCredentialsRefreshed({ testStatus: "expired", isActive: false });
+          }
+        };
+        if (unrecoverableConnectionId) {
+          await runSerializedConnectionWrite(unrecoverableConnectionId, handleUnrecoverable);
+        } else {
+          await handleUnrecoverable();
         }
       }
     }
@@ -4074,8 +4400,6 @@ export async function handleChatCore({
 
   // Check provider response - return error info for fallback handling
   providerFailure: if (!providerResponse.ok) {
-    trackPendingRequest(model, provider, connectionId, false);
-
     let statusCode = providerResponse.status;
     let message = "";
     let retryAfterMs: number | null = null;
@@ -4185,6 +4509,10 @@ export async function handleChatCore({
       break providerFailure;
     }
 
+    // Release only once this is a terminal failure: the recovery breaks above
+    // continue to the success path, which finalizes pending tracking itself.
+    releasePendingRequest(null);
+
     // T06/T10/T36: classify provider errors and persist terminal account states.
     let errorType = classifyProviderError(statusCode, message, provider);
     if (statusCode === 429 && isModelScope()) {
@@ -4199,6 +4527,18 @@ export async function handleChatCore({
       );
     }
     const errorConnectionId = getCurrentConnectionId();
+    if (provider === "gemini" && statusCode === 429) {
+      const observed429 = observeGemini429Response(
+        geminiAccountingModel,
+        upstreamErrorBody ?? message,
+        errorConnectionId
+      );
+      if (observed429.dailyQuotaExhausted && observed429.cooldownMs) {
+        retryAfterMs = observed429.cooldownMs;
+      } else if (!retryAfterMs && observed429.cooldownMs) {
+        retryAfterMs = observed429.cooldownMs;
+      }
+    }
     // Claude 5.5 on Antigravity/agy answers 404/403 to accounts without the Pro/Ultra
     // entitlement. That is an account × model fact: lock only the exact tier for 900s and
     // hand the error back for account rotation — never family:claude, never FORBIDDEN/banned.
@@ -4785,19 +5125,59 @@ export async function handleChatCore({
 
   // Non-streaming response
   if (!stream) {
-    // The upstream response has started: the combo per-target timeout is a startup
-    // deadline, so it must not abort the body buffering of a long generation.
-    disarmComboTargetTimeout(clientRawRequest?.signal);
-    disarmComboTargetTimeout(streamController.signal);
-    const parsed = await parseNonStreamingResponseBody({
-      providerResponse,
-      upstreamStream,
-      providerHeaders,
-      finalBody,
-      targetFormat,
-      model,
-      log,
-    });
+    const disarmTargetStartupTimeout = () => {
+      if (providerResponse.ok) {
+        disarmComboTargetTimeout(clientRawRequest?.signal);
+        disarmComboTargetTimeout(streamController.signal);
+      }
+    };
+    let parsed: Awaited<ReturnType<typeof parseNonStreamingResponseBody>>;
+    try {
+      parsed = await parseNonStreamingResponseBody({
+        providerResponse,
+        upstreamStream,
+        providerHeaders,
+        finalBody,
+        targetFormat,
+        model,
+        log,
+        signal: streamController.signal,
+        onFirstData: disarmTargetStartupTimeout,
+        signatureNamespace: connectionId,
+      });
+    } catch (bodyErr) {
+      // A combo timeout can fire mid-body (e.g. nonStreamingTargetTimeoutMs after the
+      // headers arrived); record it like the pre-headers abort path above.
+      const comboTimeout = classifyComboTimeoutAbort(
+        bodyErr,
+        clientRawRequest?.signal,
+        streamController.signal
+      );
+      if (!comboTimeout) {
+        releasePendingRequest(null);
+        throw bodyErr;
+      }
+      // The response.text() path may reject on an already-aborted signal without
+      // consuming the body; cancel it so the Response cannot leak.
+      void providerResponse.body?.cancel(bodyErr).catch(() => {});
+      releasePendingRequest(comboTimeout);
+      appendRequestLog({
+        model,
+        provider,
+        connectionId,
+        status: `FAILED ${comboTimeout.status}`,
+      }).catch(() => {});
+      persistAttemptLogs({
+        status: comboTimeout.status,
+        error: comboTimeout.message,
+        providerRequest: finalBody || translatedBody,
+        clientResponse: undefined,
+        claudeCacheMeta: claudePromptCacheLogMeta,
+        cacheSource: "upstream",
+      });
+      streamController.handleError(bodyErr);
+      return createErrorResult(499, "Request aborted");
+    }
     const normalizedProviderPayload = parsed.normalizedProviderPayload;
     const looksLikeSSE = parsed.looksLikeSSE;
 
@@ -4818,7 +5198,7 @@ export async function handleChatCore({
         cacheSource: "upstream",
       });
       persistFailureUsage(HTTP_STATUS.BAD_GATEWAY, "invalid_sse_payload");
-      trackPendingRequest(model, provider, pendingConnId, false);
+      releasePendingRequest(null);
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, invalidSseMessage);
     }
 
@@ -4840,7 +5220,7 @@ export async function handleChatCore({
         cacheSource: "upstream",
       });
       persistFailureUsage(HTTP_STATUS.BAD_GATEWAY, "invalid_json_payload");
-      trackPendingRequest(model, provider, connectionId, false);
+      releasePendingRequest(null);
       return createErrorResult(HTTP_STATUS.BAD_GATEWAY, invalidJsonMessage);
     }
 
@@ -4869,6 +5249,8 @@ export async function handleChatCore({
               targetFormat,
               model,
               log,
+              signal: streamController.signal,
+              signatureNamespace: connectionId,
             });
             if (retryParsed.kind !== "invalid_sse" && retryParsed.kind !== "invalid_json") {
               providerResponse = retryResult.response;
@@ -4898,13 +5280,13 @@ export async function handleChatCore({
           status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}`,
         }).catch(() => {});
         persistFailureUsage(HTTP_STATUS.BAD_GATEWAY, "clinepass_envelope_error");
-        trackPendingRequest(model, provider, connectionId, false);
+        releasePendingRequest(null);
         return createErrorResult(HTTP_STATUS.BAD_GATEWAY, envError.message);
       }
       if (!isJsonRecord(unwrapped)) {
         const invalidEnvelopeMessage = "Invalid JSON response from provider";
         persistFailureUsage(HTTP_STATUS.BAD_GATEWAY, "clinepass_envelope_error");
-        trackPendingRequest(model, provider, connectionId, false);
+        releasePendingRequest(null);
         return createErrorResult(HTTP_STATUS.BAD_GATEWAY, invalidEnvelopeMessage);
       }
       responseBody = unwrapped;
@@ -4951,7 +5333,11 @@ export async function handleChatCore({
         try {
           const fallbackResult = await executeProviderRequest(nextModel, false);
           if (fallbackResult.response.ok) {
-            const fallbackRaw = await withBodyTimeout<string>(fallbackResult.response.text());
+            const fallbackRaw = await withBodyTimeout<string>(
+              fallbackResult.response.text(),
+              FETCH_BODY_TIMEOUT_MS,
+              streamController.signal
+            );
             try {
               responseBody = fallbackRaw ? JSON.parse(fallbackRaw) : {};
               providerUrl = fallbackResult.url;
@@ -4964,19 +5350,19 @@ export async function handleChatCore({
               );
               // Fall through — continue processing with the new responseBody
             } catch {
-              trackPendingRequest(model, provider, connectionId, false);
+              releasePendingRequest(null);
               return createErrorResult(HTTP_STATUS.BAD_GATEWAY, emptyContentMessage);
             }
           } else {
-            trackPendingRequest(model, provider, connectionId, false);
+            releasePendingRequest(null);
             return createErrorResult(HTTP_STATUS.BAD_GATEWAY, emptyContentMessage);
           }
         } catch {
-          trackPendingRequest(model, provider, connectionId, false);
+          releasePendingRequest(null);
           return createErrorResult(HTTP_STATUS.BAD_GATEWAY, emptyContentMessage);
         }
       } else {
-        trackPendingRequest(model, provider, connectionId, false);
+        releasePendingRequest(null);
         return createErrorResult(HTTP_STATUS.BAD_GATEWAY, emptyContentMessage);
       }
     }
@@ -5023,13 +5409,15 @@ export async function handleChatCore({
     const usage = extractUsageFromResponse(responseBody, provider);
     if (usage && typeof usage === "object") {
       attachCompressionUsageReceiptAfterAnalytics(usage as Record<string, unknown>, "provider");
-      // Track Gemini token consumption for TPM rate-limit pre-check
+      // Track Gemini token consumption per (connectionId, model) for TPM/TPD pre-check
       if (provider === "gemini") {
         const promptTokens =
           typeof (usage as Record<string, unknown>).prompt_tokens === "number"
             ? ((usage as Record<string, unknown>).prompt_tokens as number)
             : 0;
-        if (promptTokens > 0) incrementTokenUsage(model, promptTokens);
+        if (promptTokens > 0) {
+          incrementTokenUsage(geminiAccountingModel, promptTokens, successConnectionId);
+        }
       }
     }
 
@@ -5075,7 +5463,8 @@ export async function handleChatCore({
           responsePayloadFormat,
           clientResponseFormat,
           responseToolNameMap,
-          responseToolSchemas
+          responseToolSchemas,
+          connectionId
         )
       : responseBody;
 
@@ -5272,7 +5661,7 @@ export async function handleChatCore({
         cacheSource: "upstream",
       });
       persistFailureUsage(HTTP_STATUS.BAD_GATEWAY, "malformed_translated_response");
-      trackPendingRequest(model, provider, pendingConnId, false);
+      releasePendingRequest(null);
       // Routing event (feedback foundation) — record the malformed outcome so
       // the quality tracker de-prioritizes this model over time.
       void emitRoutingEvent(
@@ -5346,6 +5735,9 @@ export async function handleChatCore({
       providerResponse: responseBody,
       clientResponse: translatedResponse,
     });
+    // Detach the client-abort listener so a late abort cannot decrement pending again.
+    streamController.markPendingRequestCleared();
+    streamController.handleComplete();
     const responseHeaders = buildNonStreamingResponseHeaders({
       provider,
       model,
@@ -5458,7 +5850,7 @@ export async function handleChatCore({
   if (streamReadiness.ok === false) {
     const { response: failureResponse, reason } = streamReadiness;
     const { classificationReason, upstreamDiagnostic } = streamReadiness;
-    trackPendingRequest(model, provider, connectionId, false);
+    releasePendingRequest(null);
     appendRequestLog({
       model,
       provider,
@@ -5505,6 +5897,7 @@ export async function handleChatCore({
     pendingRequestId,
     compressionResponseMeta,
     comboStrategy,
+    apiKeyInfo, // per-key upstream anthropic-ratelimit-* header policy (#14862)
   });
 
   // The streaming headers (turn-state included, when present) are committed to
@@ -5549,6 +5942,7 @@ export async function handleChatCore({
     const normalizedStreamStatus = streamStatus || 200;
     if (streamCompletionRecorded) return;
     streamCompletionRecorded = true;
+    streamController.markPendingRequestCleared();
     if (normalizedStreamStatus !== 200) {
       if (streamFailureCompletionRecorded) return;
       streamFailureCompletionRecorded = true;
@@ -5627,13 +6021,15 @@ export async function handleChatCore({
     // Track cache token metrics for streaming responses
     if (streamUsage && typeof streamUsage === "object") {
       attachCompressionUsageReceiptAfterAnalytics(streamUsage as Record<string, unknown>, "stream");
-      // Track Gemini token consumption for TPM rate-limit pre-check
+      // Track Gemini token consumption per (connectionId, model) for TPM/TPD pre-check
       if (provider === "gemini") {
         const promptTokens =
           typeof (streamUsage as Record<string, unknown>).prompt_tokens === "number"
             ? ((streamUsage as Record<string, unknown>).prompt_tokens as number)
             : 0;
-        if (promptTokens > 0) incrementTokenUsage(model, promptTokens);
+        if (promptTokens > 0) {
+          incrementTokenUsage(geminiAccountingModel, promptTokens, streamConnectionId);
+        }
       }
     }
     recordStreamingUsageStats(streamUsage, {
@@ -5766,13 +6162,28 @@ export async function handleChatCore({
   onClientDisconnectFinalize = streamFailure.createClientDisconnectGraceHandler({
     isStreamCompletionRecorded: () => streamCompletionRecorded,
     gracePeriodMs: STREAM_DISCONNECT_GRACE_PERIOD_MS,
-    finalize: (event) =>
-      handleStreamFailure({
-        status: 499,
-        message: `Client disconnected: ${event.reason}`,
-        code: "client_disconnected",
-        type: "client_disconnected",
-      }),
+    finalize: (event) => {
+      const comboTimeout = classifyComboTimeoutAbort(
+        event.reason,
+        clientRawRequest?.signal,
+        streamController.signal
+      );
+      return handleStreamFailure(
+        comboTimeout
+          ? {
+              status: comboTimeout.status,
+              message: comboTimeout.message,
+              code: comboTimeout.errorCode,
+              type: comboTimeout.errorCode,
+            }
+          : {
+              status: 499,
+              message: `Client disconnected: ${event.reason}`,
+              code: "client_disconnected",
+              type: "client_disconnected",
+            }
+      );
+    },
   });
 
   // For providers using Responses API format, translate stream back to openai (Chat Completions) format

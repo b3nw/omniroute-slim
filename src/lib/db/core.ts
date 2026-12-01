@@ -975,7 +975,9 @@ function startDbHealthCheckScheduler(db: SqliteDatabase) {
   dbHealthCheckTimer.unref?.();
 }
 
+let walTruncateInitialTimer: NodeJS.Timeout | null = null;
 let walTruncateTimer: NodeJS.Timeout | null = null;
+const WAL_TRUNCATE_INITIAL_STAGGER_MS = 2 * 60 * 60 * 1000;
 
 function getWalTruncateIntervalMs(): number {
   const rawValue = process.env.OMNIROUTE_WAL_TRUNCATE_INTERVAL_MS;
@@ -989,6 +991,10 @@ function getWalTruncateIntervalMs(): number {
 }
 
 function clearWalTruncateScheduler() {
+  if (walTruncateInitialTimer) {
+    clearTimeout(walTruncateInitialTimer);
+    walTruncateInitialTimer = null;
+  }
   if (walTruncateTimer) {
     clearInterval(walTruncateTimer);
     walTruncateTimer = null;
@@ -1004,7 +1010,7 @@ function startWalTruncateScheduler(db: SqliteDatabase) {
   const intervalMs = getWalTruncateIntervalMs();
   if (intervalMs <= 0) return;
 
-  walTruncateTimer = setInterval(() => {
+  const runTick = () => {
     try {
       if (!db.open) return;
       // TRUNCATE waits for readers; under concurrent write load it can no-op without
@@ -1016,8 +1022,19 @@ function startWalTruncateScheduler(db: SqliteDatabase) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn("[DB] Periodic WAL truncate failed:", message);
     }
-  }, intervalMs);
-  walTruncateTimer.unref?.();
+  };
+
+  const initialDelayMs = Math.min(WAL_TRUNCATE_INITIAL_STAGGER_MS, Math.floor(intervalMs / 3));
+  const firstDelayMs = initialDelayMs > 0 ? initialDelayMs : intervalMs;
+
+  walTruncateInitialTimer = setTimeout(() => {
+    walTruncateInitialTimer = null;
+    runTick();
+    if (!db.open) return;
+    walTruncateTimer = setInterval(runTick, intervalMs);
+    walTruncateTimer.unref?.();
+  }, firstDelayMs);
+  walTruncateInitialTimer.unref?.();
 }
 
 export function runManagedDbHealthCheck(options?: { autoRepair?: boolean }) {

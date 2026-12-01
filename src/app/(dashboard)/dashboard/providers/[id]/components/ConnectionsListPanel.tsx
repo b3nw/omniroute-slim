@@ -9,7 +9,11 @@ import { compareTr } from "@/shared/utils/turkishText";
 import type { CodexGlobalServiceMode } from "@/lib/providers/codexFastTier";
 import { supportsProviderQuota } from "@/shared/utils/providerQuotaVisibility";
 import type { ConnectionDeleteConfirmState } from "../hooks/useConnectionDeleteConfirm";
+import type { QuotaRefreshState } from "../hooks/providerQuotaRefresh";
 import { filterConnectionsByQuery } from "../connectionsSearchFilter";
+
+/** Rows with no explicit Codex refresh outcome yet (stable reference across renders). */
+const NO_QUOTA_REFRESH_STATES: Readonly<Record<string, QuotaRefreshState>> = {};
 
 type ConnectionsListPanelProps = {
   connections: ConnectionRowConnection[];
@@ -72,6 +76,10 @@ type ConnectionsListPanelProps = {
   handleToggleSelectAll: () => void;
   handleDistributeProxies: (tag?: string) => void;
   cpaProviderEnabled: boolean;
+  // Explicit Codex quota query (useProviderQuota) — threaded to every row.
+  quotaRefreshingIds: ReadonlySet<string>;
+  quotaRefreshStates?: Record<string, QuotaRefreshState>;
+  handleRefreshQuota: (id: string) => void;
   // Modal triggers (all pass through from client, no closing over client internals)
   onOpenEditModal: (conn: ConnectionRowConnection) => void;
   onOpenOAuth: (conn: ConnectionRowConnection) => void;
@@ -154,6 +162,9 @@ export default function ConnectionsListPanel({
   handleToggleSelectAll,
   handleDistributeProxies,
   cpaProviderEnabled,
+  quotaRefreshingIds,
+  quotaRefreshStates = NO_QUOTA_REFRESH_STATES,
+  handleRefreshQuota,
   canAutoSync,
   onOpenEditModal,
   onOpenOAuth,
@@ -166,7 +177,10 @@ export default function ConnectionsListPanel({
   t,
 }: ConnectionsListPanelProps) {
   const sorted = [...connections].sort((a, b) => (a.priority || 0) - (b.priority || 0));
-  const quotaSupported = supportsProviderQuota(providerId);
+  // Per connection: an InferX compatible node is quota-capable via its own
+  // base URL / tenant ID even though its dynamic provider id is not listed.
+  const quotaSupported = (conn: (typeof connections)[number]) =>
+    supportsProviderQuota(providerId, conn);
   const hasAnyTag = sorted.some((c) => c.providerSpecificData?.tag as string | undefined);
   const allSelected = selectedIds.size === connections.length && connections.length > 0;
   const someSelected = selectedIds.size > 0 && selectedIds.size < connections.length;
@@ -397,7 +411,7 @@ export default function ConnectionsListPanel({
                 onToggleActive={(isActive) => handleUpdateConnectionStatus(conn.id, isActive)}
                 onToggleRateLimit={(enabled) => handleToggleRateLimit(conn.id, enabled)}
                 onToggleQuotaVisibility={quotaVisibilityHandler(
-                  quotaSupported,
+                  quotaSupported(conn),
                   conn.id,
                   handleToggleQuotaVisibility
                 )}
@@ -471,6 +485,9 @@ export default function ConnectionsListPanel({
                 onTogglePerKeyProxyEnabled={(enabled) =>
                   handleTogglePerKeyProxyEnabled(conn.id, enabled)
                 }
+                quotaRefreshing={quotaRefreshingIds.has(conn.id)}
+                quotaRefreshState={quotaRefreshStates[conn.id]}
+                onRefreshQuota={() => handleRefreshQuota(conn.id)}
               />
             ))
           )}
@@ -598,7 +615,7 @@ export default function ConnectionsListPanel({
                     onToggleActive={(isActive) => handleUpdateConnectionStatus(conn.id, isActive)}
                     onToggleRateLimit={(enabled) => handleToggleRateLimit(conn.id, enabled)}
                     onToggleQuotaVisibility={quotaVisibilityHandler(
-                      quotaSupported,
+                      quotaSupported(conn),
                       conn.id,
                       handleToggleQuotaVisibility
                     )}
@@ -674,6 +691,9 @@ export default function ConnectionsListPanel({
                     onTogglePerKeyProxyEnabled={(enabled) =>
                       handleTogglePerKeyProxyEnabled(conn.id, enabled)
                     }
+                    quotaRefreshing={quotaRefreshingIds.has(conn.id)}
+                    quotaRefreshState={quotaRefreshStates[conn.id]}
+                    onRefreshQuota={() => handleRefreshQuota(conn.id)}
                   />
                 ))}
               </div>

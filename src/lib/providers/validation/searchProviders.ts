@@ -9,6 +9,11 @@ import {
   NIMBLE_CLIENT_SOURCE,
   NIMBLE_CLIENT_SOURCE_HEADER,
 } from "@omniroute/open-sse/config/nimble.ts";
+import {
+  KEENABLE_API_BASE,
+  KEENABLE_APP_TITLE,
+  KEENABLE_TITLE_HEADER,
+} from "@omniroute/open-sse/config/keenable.ts";
 
 export async function validateSearchProvider(
   url: string,
@@ -125,6 +130,20 @@ export const SEARCH_VALIDATOR_CONFIGS: Record<
         max_results: 1,
         search_depth: "lite",
       }),
+    },
+  }),
+  // Keyed endpoint only: an invalid key answers 401, a valid one runs a 1-result search.
+  // The key goes to the fixed Keenable host; validateSearchProvider never follows redirects.
+  "keenable-search": (apiKey) => ({
+    url: `${KEENABLE_API_BASE}/v1/search`,
+    init: {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": apiKey,
+        [KEENABLE_TITLE_HEADER]: KEENABLE_APP_TITLE,
+      },
+      body: JSON.stringify({ query: "test", max_results: 1 }),
     },
   }),
   "linkup-search": (apiKey) => ({

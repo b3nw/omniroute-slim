@@ -260,7 +260,7 @@ function emitFunctionCallPart(
   const fcName = caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) ?? rawToolName;
   const fcArgs = normalizeToolCallArgs(part.functionCall.args || {});
   const toolCallIndex = state.functionIndex++;
-  const toolCall = {
+  const toolCall: Record<string, unknown> & { id: string } = {
     id: buildToolCallId(part.functionCall, fcName, toolCallIndex),
     index: toolCallIndex,
     type: "function",
@@ -275,6 +275,9 @@ function emitFunctionCallPart(
       getSignatureCacheKey(state, toolCall.id),
       state.pendingThoughtSignature
     );
+    // Also hand the signature to the client (a /v1beta client re-emits it on the
+    // functionCall part of its next turn).
+    toolCall.thought_signature = state.pendingThoughtSignature;
     state.pendingThoughtSignature = null;
   }
 
@@ -434,6 +437,12 @@ export function geminiToOpenAIResponse(chunk, state) {
           if (!isThought) {
             state.hasEmittedContent = true;
           }
+          // A signed thought part carries its signature as an encrypted
+          // reasoning_details item so it survives the OpenAI pivot.
+          const thoughtSignatureDetails =
+            isThought && typeof hasThoughtSig === "string" && hasThoughtSig
+              ? { reasoning_details: [{ type: "reasoning.encrypted", signature: hasThoughtSig }] }
+              : {};
           results.push({
             id: `chatcmpl-${state.messageId}`,
             object: "chat.completion.chunk",
@@ -442,7 +451,9 @@ export function geminiToOpenAIResponse(chunk, state) {
             choices: [
               {
                 index: 0,
-                delta: isThought ? { reasoning_content: partText } : { content: partText },
+                delta: isThought
+                  ? { reasoning_content: partText, ...thoughtSignatureDetails }
+                  : { content: partText },
                 finish_reason: null,
               },
             ],

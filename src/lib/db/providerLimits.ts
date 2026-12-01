@@ -25,6 +25,8 @@ interface KeyValueRow {
 export interface ProviderLimitsCacheEntry {
   quotas: JsonRecord | null;
   plan: unknown;
+  model?: string | null;
+  modelQuotas?: Record<string, JsonRecord> | null;
   message: string | null;
   fetchedAt: string;
   source?: string | null;
@@ -62,10 +64,24 @@ function normalizeCacheEntry(value: unknown): ProviderLimitsCacheEntry | null {
 
   const bankedResetCredits = Number(record.bankedResetCredits);
   const billing = sanitizeProviderBillingStatus(record.billing);
+  const model =
+    typeof record.model === "string" && record.model.trim() ? record.model.trim() : null;
+  const rawModelQuotas = toRecord(record.modelQuotas);
+  let modelQuotas: Record<string, JsonRecord> | null = null;
+  if (rawModelQuotas) {
+    const cleaned: Record<string, JsonRecord> = {};
+    for (const [k, v] of Object.entries(rawModelQuotas)) {
+      const rec = toRecord(v);
+      if (k.trim() && rec) cleaned[k.trim()] = rec;
+    }
+    if (Object.keys(cleaned).length > 0) modelQuotas = cleaned;
+  }
 
   return {
     quotas: toRecord(record.quotas),
     plan: record.plan ?? null,
+    ...(model ? { model } : {}),
+    ...(modelQuotas ? { modelQuotas } : {}),
     message: typeof record.message === "string" ? record.message : null,
     fetchedAt,
     source: typeof record.source === "string" ? record.source : null,

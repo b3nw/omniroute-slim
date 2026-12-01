@@ -62,7 +62,7 @@ export function buildBedrockNativeConverseUrl(region: string, modelId: string, s
   return `${buildBedrockRuntimeBaseUrl(region)}/model/${encodedModel}/${stream ? "converse-stream" : "converse"}`;
 }
 
-function modelIdFromArn(value: unknown): string | null {
+export function extractBedrockFoundationModelIdFromArn(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const marker = ":foundation-model/";
   const idx = value.indexOf(marker);
@@ -177,7 +177,7 @@ export function normalizeBedrockDiscoveredModels(
           profileModel && typeof profileModel === "object"
             ? (profileModel as Record<string, unknown>)
             : {};
-        const modelId = modelIdFromArn(modelRecord.modelArn);
+        const modelId = extractBedrockFoundationModelIdFromArn(modelRecord.modelArn);
         if (modelId) {
           add(
             withKnownBedrockLimits({

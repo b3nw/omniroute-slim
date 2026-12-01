@@ -23,7 +23,7 @@ import {
   getProviderCredentialsWithQuotaPreflight,
   clearRecoveredProviderState,
 } from "@/sse/services/auth";
-import { isAllRateLimitedCredentials } from "@/app/api/v1/_shared/rateLimit";
+import { runWithCallLogApiKeyContext } from "@/lib/usage/callLogApiKeyContext";
 import { handleVideoGeneration } from "@omniroute/open-sse/handlers/videoGeneration.ts";
 import {
   isMediaGenerationFailure,
@@ -32,15 +32,73 @@ import {
 } from "@/app/api/v1/_shared/mediaGenerationRoute";
 import type { MediaGenerationResultLike } from "@/app/api/v1/_shared/mediaGenerationRoute";
 import {
+  dispatchVideoWithConnectionProxy,
   isVideoPromptOptional,
   resolveLocalOverrideCredentials,
+  resolveScopedVideoCredentialScope,
   resolveVideoModelTarget,
+  validateVideoCredentialsResult,
 } from "@/app/api/v1/_shared/videoModelResolution";
 import type { VideoModelTarget } from "@/app/api/v1/_shared/videoModelResolution";
 import { toJsonErrorPayload } from "@/shared/utils/upstreamError";
 import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
 import { errorResponse } from "@omniroute/open-sse/utils/error.ts";
 import * as logger from "@/sse/utils/logger";
+
+type VideoTargetCredentials = {
+  credentials: unknown;
+  failure: { status: number; error: string } | null;
+};
+
+/**
+ * Credentials for one combo target inside its (non-denied) scope. Built-in providers
+ * select from their own pool, synced/custom models on the "videos" surface; local
+ * providers (authType "none") carry no credential by default, but a configured
+ * per-connection override (e.g. a ComfyUI base URL) is still honored, exactly as
+ * the direct route treats them.
+ */
+async function resolveVideoTargetCredentials(
+  targetProvider: string,
+  resolved: VideoModelTarget,
+  scope: { allowedConnections: string[] | null; forcedConnectionId: string | null }
+): Promise<VideoTargetCredentials> {
+  const providerConfig = getVideoProvider(targetProvider);
+  const builtIn = Boolean(providerConfig && providerConfig.authType !== "none");
+  if (!builtIn && !resolved.isCustomModel) {
+    const local = providerConfig?.authType === "none";
+    return {
+      credentials: local ? await resolveLocalOverrideCredentials(targetProvider, scope) : null,
+      failure: null,
+    };
+  }
+  const forced = scope.forcedConnectionId ? { forcedConnectionId: scope.forcedConnectionId } : {};
+  let credentials: unknown;
+  try {
+    credentials = builtIn
+      ? await getProviderCredentialsWithQuotaPreflight(
+          resolveVideoCredentialProvider(targetProvider),
+          null,
+          scope.allowedConnections,
+          null,
+          forced
+        )
+      : await getProviderCredentialsWithQuotaPreflight(
+          targetProvider,
+          null,
+          scope.allowedConnections,
+          resolved.model,
+          { ...forced, surface: "videos" }
+        );
+  } catch {
+    const error = `Failed to resolve credentials for ${targetProvider}`;
+    return { credentials: null, failure: { status: 502, error } };
+  }
+  const check = validateVideoCredentialsResult(targetProvider, credentials, { custom: !builtIn });
+  return {
+    credentials,
+    failure: "error" in check ? { status: check.status, error: check.error } : null,
+  };
+}
 
 /**
  * Execute a full combo strategy for a video generation request.
@@ -50,7 +108,9 @@ export async function executeVideoCombo(
   body: Record<string, unknown>,
   auth: {
     request: Request;
-    policy: { apiKeyInfo?: { id?: string; name?: string } | null };
+    policy: {
+      apiKeyInfo?: { id?: string; name?: string; allowedConnections?: string[] | null } | null;
+    };
   },
   startTime: number,
   log: typeof logger
@@ -71,26 +131,42 @@ export async function executeVideoCombo(
   // and filter to video-capable ones. Resolving up front (rather than in the
   // execution loop below) lets prompt validation run against the real
   // expanded target set instead of the unresolved combo name.
-  const videoTargets: Array<{ modelStr: string; resolved: VideoModelTarget }> = [];
+  // A target synced only on disabled hosts is skipped; if no target is left the combo
+  // fails closed with that reason instead of falling back to a keyless default.
+  const videoTargets: Array<{
+    modelStr: string;
+    resolved: VideoModelTarget;
+    connectionId: string | null;
+    allowedConnectionIds: string[] | null;
+  }> = [];
+  let disabledProviderError: string | null = null;
   for (const t of targets) {
     if (!t.modelStr) continue;
     const resolved = await resolveVideoModelTarget(t.modelStr);
-    if (resolved.provider) {
-      videoTargets.push({ modelStr: t.modelStr, resolved });
+    if (resolved.blockedByDisabledHost) {
+      disabledProviderError = `No active connection for video provider: ${resolved.blockedProvider}`;
+    } else if (resolved.provider) {
+      videoTargets.push({
+        modelStr: t.modelStr,
+        resolved,
+        connectionId: t.connectionId ?? null,
+        allowedConnectionIds: Array.isArray(t.allowedConnectionIds) ? t.allowedConnectionIds : null,
+      });
     }
   }
 
   if (videoTargets.length === 0) {
     return errorResponse(
       HTTP_STATUS.BAD_REQUEST,
-      `No video-capable targets in combo "${comboName}"`
+      disabledProviderError || `No video-capable targets in combo "${comboName}"`
     );
   }
 
   let lastError: { status: number; error: string } | null = null;
   let fallbackCount = 0;
 
-  for (const { modelStr, resolved } of videoTargets) {
+  const apiKeyInfo = auth.policy?.apiKeyInfo;
+  for (const { modelStr, resolved, connectionId, allowedConnectionIds } of videoTargets) {
     const { provider: targetProvider, model: targetModel, isCustomModel } = resolved;
     if (!targetProvider) {
       lastError = { status: 400, error: `Invalid video model: ${modelStr}` };
@@ -110,71 +186,51 @@ export async function executeVideoCombo(
       }
     }
 
-    // Local providers (authType "none") carry no credential by default, but a
-    // configured per-connection override (e.g. a ComfyUI base URL) must still
-    // be honored, exactly as the direct route treats them.
-    const providerConfig = getVideoProvider(targetProvider);
-    let credentials = null;
-    if (providerConfig && providerConfig.authType !== "none") {
-      try {
-        credentials = await getProviderCredentialsWithQuotaPreflight(
-          resolveVideoCredentialProvider(targetProvider)
-        );
-      } catch {
-        lastError = { status: 502, error: `Failed to resolve credentials for ${targetProvider}` };
-        fallbackCount += 1;
-        continue;
-      }
-
-      if (!credentials) {
-        lastError = { status: 400, error: `No credentials for video provider: ${targetProvider}` };
-        fallbackCount += 1;
-        continue;
-      }
-
-      if (isAllRateLimitedCredentials(credentials)) {
-        lastError = { status: 429, error: `[${targetProvider}] All accounts rate limited` };
-        fallbackCount += 1;
-        continue;
-      }
-    } else if (isCustomModel) {
-      try {
-        credentials = await getProviderCredentialsWithQuotaPreflight(
-          targetProvider,
-          null,
-          null,
-          targetModel
-        );
-      } catch {
-        lastError = { status: 502, error: `Failed to resolve credentials for ${targetProvider}` };
-        fallbackCount += 1;
-        continue;
-      }
-
-      if (!credentials) {
-        lastError = {
-          status: 400,
-          error: `No credentials for custom video provider: ${targetProvider}`,
-        };
-        fallbackCount += 1;
-        continue;
-      }
-
-      if (isAllRateLimitedCredentials(credentials)) {
-        lastError = { status: 429, error: `[${targetProvider}] All accounts rate limited` };
-        fallbackCount += 1;
-        continue;
-      }
-    } else if (providerConfig?.authType === "none") {
-      credentials = await resolveLocalOverrideCredentials(targetProvider);
+    // The step only reaches connections its API key, synced hosts and step allowlist all
+    // permit (narrowed to its pinned connection); a denied scope never selects credentials.
+    const scope = resolveScopedVideoCredentialScope({
+      apiKeyAllowedConnections: apiKeyInfo?.allowedConnections,
+      targetAllowedConnectionIds: resolved.allowedConnectionIds,
+      stepAllowedConnectionIds: allowedConnectionIds,
+      stepConnectionId: connectionId,
+    });
+    if (scope.denied) {
+      lastError = { status: 400, error: `[${targetProvider}] ${scope.reason}` };
+      fallbackCount += 1;
+      continue;
     }
 
-    const result: MediaGenerationResultLike = await handleVideoGeneration({
-      body: { ...body, model: modelStr },
-      credentials,
-      log,
-      ...(isCustomModel && { resolvedProvider: targetProvider }),
-    });
+    const { credentials, failure } = await resolveVideoTargetCredentials(
+      targetProvider,
+      resolved,
+      scope
+    );
+    if (failure) {
+      lastError = failure;
+      fallbackCount += 1;
+      continue;
+    }
+
+    // A provider alias (`ollama/x` for ollama-local) must reach upstream as the bare id.
+    const dispatchModel =
+      isCustomModel && targetModel ? `${targetProvider}/${targetModel}` : modelStr;
+    const result: MediaGenerationResultLike = await runWithCallLogApiKeyContext(
+      { apiKeyId: apiKeyInfo?.id ?? null, apiKeyName: apiKeyInfo?.name ?? null },
+      () =>
+        dispatchVideoWithConnectionProxy({
+          credentials,
+          provider: targetProvider,
+          apiKeyId: apiKeyInfo?.id ?? null,
+          log,
+          run: () =>
+            handleVideoGeneration({
+              body: { ...body, model: dispatchModel },
+              credentials,
+              log,
+              ...(isCustomModel && { resolvedProvider: targetProvider }),
+            }),
+        })
+    );
 
     if (!isMediaGenerationFailure(result)) {
       await clearRecoveredProviderState(credentials);

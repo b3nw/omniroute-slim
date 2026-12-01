@@ -5,8 +5,12 @@ import {
   GROK_BUILD_MODELS_URL,
   GROK_BUILD_SUPPORTED_REASONING_EFFORTS,
 } from "@omniroute/open-sse/config/grokBuild.ts";
+import { getRegistryModelThinkingEfforts } from "@omniroute/open-sse/config/providerRegistry.ts";
 import { getAntigravityContentHeaders } from "@omniroute/open-sse/services/antigravityHeaders.ts";
-import { parseGeminiModelsList } from "@/lib/providerModels/geminiModelsParser";
+import {
+  hasValidRawGeminiModelId,
+  parseGeminiModelsList,
+} from "@/lib/providerModels/geminiModelsParser";
 import {
   CLINE_MODELS_ENDPOINT,
   CLINEPASS_MODELS_ENDPOINT,
@@ -24,8 +28,13 @@ import { QWEN_CLOUD_TEXT_MODELS } from "@omniroute/open-sse/config/providers/reg
 import { filterAlibabaFreeEligibleModels } from "@omniroute/open-sse/services/alibabaFreeTierDiscovery.ts";
 import { shouldUseLiveAlibabaFreeModelDiscovery } from "@omniroute/open-sse/services/alibabaFreeTier.ts";
 import { isDashscopeTextModelId } from "@omniroute/open-sse/services/dashscopeTextModels.ts";
-import { extractZaiToken } from "@omniroute/open-sse/services/zaiWebCredentials.ts";
-import { normalizeOpenAiLikeModelsResponse } from "./normalizers";
+import {
+  extractModelArrayOrNull,
+  extractObjectArrayField,
+  finalizeDiscoveredModelArrayOrNull,
+  hasRecordStringField,
+  normalizeOpenAiLikeModelsResponse,
+} from "./normalizers";
 
 const QWEN_CLOUD_TEXT_MODEL_IDS = new Set(QWEN_CLOUD_TEXT_MODELS.map((model) => model.id));
 const ALIBABA_MODEL_STUDIO_MODEL_IDS = new Set(
@@ -121,8 +130,69 @@ export type ProviderModelsConfigEntry = {
     token: string,
     connection?: ProviderModelsHeaderContext
   ) => Record<string, string>;
+  /** Extracts the exact raw list array consumed by `parseResponse` (null if malformed). */
+  extractRawList?: (data: unknown) => unknown[] | null;
+  /** Checks whether an individual raw element carries a recognizable model id. */
+  hasRawModelId?: (item: unknown) => boolean;
   parseResponse: (data: any) => any;
 };
+
+const extractDataArray = (data: unknown) => extractObjectArrayField(data, ["data"]);
+const extractDataOrModelsArray = (data: unknown) =>
+  extractObjectArrayField(data, ["data", "models"]);
+const extractModelsOrDataArray = (data: unknown) =>
+  extractObjectArrayField(data, ["models", "data"]);
+const extractModelsArray = (data: unknown) => extractObjectArrayField(data, ["models"]);
+const extractResultArray = (data: unknown) => extractObjectArrayField(data, ["result"]);
+
+const extractDataOnly = (data: unknown): unknown[] => extractDataArray(data) ?? [];
+const extractDataOrModels = (data: unknown): unknown[] => extractDataOrModelsArray(data) ?? [];
+const extractModelsOrData = (data: unknown): unknown[] => extractModelsOrDataArray(data) ?? [];
+const extractModelsOnly = (data: unknown): unknown[] => extractModelsArray(data) ?? [];
+
+const hasIdField = (item: unknown) => hasRecordStringField(item, ["id"]);
+const hasIdNameOrModelField = (item: unknown) =>
+  hasRecordStringField(item, ["id", "name", "model"]);
+
+/**
+ * Validate and parse a configured provider's HTTP 200 catalog payload using the
+ * exact raw list array that `config.parseResponse` consumes. Returns `null` when
+ * the envelope lacks the expected list array OR when a non-empty list contains
+ * zero recognizable model id entries (e.g. `[{ error: "unavailable" }]`).
+ */
+export function parseConfiguredModelsOrNull(
+  config: ProviderModelsConfigEntry,
+  data: unknown,
+  context?: { provider?: string; providerSpecificData?: Record<string, unknown> | null }
+): any[] | null {
+  const rawItems = config.extractRawList
+    ? config.extractRawList(data)
+    : extractDataOrModelsArray(data);
+  if (rawItems === null) return null;
+
+  const parsed =
+    context?.provider === "alibaba" || context?.provider === "alibaba-cn"
+      ? parseAlibabaModelStudioModelsForConnection(data, context.providerSpecificData)
+      : config.parseResponse(data);
+  if (!Array.isArray(parsed)) return null;
+
+  return finalizeDiscoveredModelArrayOrNull(
+    rawItems,
+    parsed,
+    config.hasRawModelId ?? hasIdNameOrModelField
+  );
+}
+
+/**
+ * Verify that an HTTP 200 payload carries a valid list array at the endpoint's
+ * expected field(s) before passing it to `config.parseResponse`.
+ */
+export function hasValidConfiguredModelsList(
+  config: ProviderModelsConfigEntry,
+  data: unknown
+): boolean {
+  return parseConfiguredModelsOrNull(config, data) !== null;
+}
 
 const DASHSCOPE_TEXT_MODELS_CONFIG: ProviderModelsConfigEntry = {
   url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
@@ -130,6 +200,8 @@ const DASHSCOPE_TEXT_MODELS_CONFIG: ProviderModelsConfigEntry = {
   headers: { "Content-Type": "application/json" },
   authHeader: "Authorization",
   authPrefix: "Bearer ",
+  extractRawList: extractDataOrModelsArray,
+  hasRawModelId: hasIdField,
   parseResponse: parseDashscopeTextModels,
 };
 
@@ -266,10 +338,16 @@ function hasGrokBuildReasoning(
 }
 
 function getGrokBuildReasoningEfforts(
+  id: string,
   model: GrokBuildModelRecord,
   metadata: GrokBuildModelRecord
 ): string[] {
-  const supported = new Set(GROK_BUILD_SUPPORTED_REASONING_EFFORTS);
+  // Mirror GrokCliExecutor: only a statically declared effort (e.g. xhigh on
+  // grok-4.7-build-fast) widens the baseline the executor forwards upstream.
+  const supported = new Set<string>([
+    ...GROK_BUILD_SUPPORTED_REASONING_EFFORTS,
+    ...(getRegistryModelThinkingEfforts("grok-cli", id) ?? []),
+  ]);
   const effortLists = [
     model.reasoningEfforts,
     model.reasoning_efforts,
@@ -291,7 +369,7 @@ function getGrokBuildReasoningEfforts(
     metadata.reasoning_effort
   )?.toLowerCase();
   if (singleEffort && supported.has(singleEffort)) return [singleEffort];
-  return hasGrokBuildReasoning(model, metadata) ? [...GROK_BUILD_SUPPORTED_REASONING_EFFORTS] : [];
+  return hasGrokBuildReasoning(model, metadata) ? [...supported] : [];
 }
 
 function normalizeGrokBuildModel(value: unknown): GrokBuildModelRecord | null {
@@ -335,7 +413,7 @@ function normalizeGrokBuildModel(value: unknown): GrokBuildModelRecord | null {
   );
   const description = grokBuildString(model.description);
   const supportsThinking = hasGrokBuildReasoning(model, metadata);
-  const supportedThinkingEfforts = getGrokBuildReasoningEfforts(model, metadata);
+  const supportedThinkingEfforts = getGrokBuildReasoningEfforts(id, model, metadata);
 
   return {
     id,
@@ -349,6 +427,15 @@ function normalizeGrokBuildModel(value: unknown): GrokBuildModelRecord | null {
     apiFormat: "responses",
     supportedEndpoints: ["responses"],
   };
+}
+
+function hasGrokBuildRawModelId(value: unknown): boolean {
+  const model = asGrokBuildRecord(value);
+  const metadata = asGrokBuildRecord(model._meta);
+  return (
+    grokBuildString(model.model, model.modelId, model.id, metadata.model, metadata.modelId) !==
+    undefined
+  );
 }
 
 function parseGrokBuildModels(data: unknown): GrokBuildModelRecord[] {
@@ -376,6 +463,8 @@ const KIMI_CODING_MODELS_CONFIG: ProviderModelsConfigEntry = {
       ...buildKimiCodeIdentityHeaders(connection?.providerSpecificData || {}),
     };
   },
+  extractRawList: extractDataOrModelsArray,
+  hasRawModelId: hasIdField,
   parseResponse: parseKimiCodingModels,
 };
 
@@ -391,13 +480,16 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
       "Content-Type": "application/json",
     },
     authHeader: "x-api-key",
-    parseResponse: (data) => data.data || [],
+    extractRawList: extractDataArray,
+    parseResponse: extractDataOnly,
   },
   gemini: {
     url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
     method: "GET",
     headers: { "Content-Type": "application/json" },
     authQuery: "key", // Use query param for API key
+    extractRawList: extractModelsArray,
+    hasRawModelId: hasValidRawGeminiModelId,
     parseResponse: (data) => parseGeminiModelsList(data),
   },
   huggingface: {
@@ -406,6 +498,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
+    extractRawList: (data) => extractModelArrayOrNull(data, ["data", "models"]),
     parseResponse: (data) => normalizeOpenAiLikeModelsResponse(data, "huggingface"),
   },
   "qwen-cloud": QWEN_CLOUD_TEXT_MODELS_CONFIG,
@@ -416,7 +509,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     authHeader: "Authorization",
     authPrefix: "Bearer ",
     body: {},
-    parseResponse: (data) => data.models || [],
+    extractRawList: extractModelsArray,
+    parseResponse: extractModelsOnly,
   },
   // #7016: AgentRouter rejects /v1/models unless the request carries the same
   // Claude Code wire image the chat path uses (it adopts the dynamic CC wire
@@ -438,7 +532,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
       if (token) out["x-api-key"] = token;
       return out;
     },
-    parseResponse: (data: any) => (Array.isArray(data) ? data : data?.data || data?.models || []),
+    extractRawList: (data) => extractModelArrayOrNull(data, ["data", "models"]),
+    parseResponse: (data: any) => extractModelArrayOrNull(data, ["data", "models"]) ?? [],
   },
   openai: {
     url: "https://api.openai.com/v1/models",
@@ -446,7 +541,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || [],
+    extractRawList: extractDataArray,
+    parseResponse: extractDataOnly,
   },
   "grok-cli": {
     url: GROK_BUILD_MODELS_URL,
@@ -461,6 +557,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
         principalType: grokBuildString(providerData.principalType),
       });
     },
+    extractRawList: (data) => extractModelArrayOrNull(data, ["data", "models"]),
+    hasRawModelId: hasGrokBuildRawModelId,
     parseResponse: parseGrokBuildModels,
   },
   openrouter: {
@@ -469,7 +567,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || [],
+    extractRawList: extractDataArray,
+    parseResponse: extractDataOnly,
   },
   aimlapi: {
     // #5570: AI/ML API's live catalog (400+ models) lives at the public,
@@ -479,6 +578,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     url: "https://api.aimlapi.com/models",
     method: "GET",
     headers: { "Content-Type": "application/json" },
+    extractRawList: (data) => (Array.isArray(data) ? data : null),
+    hasRawModelId: hasIdField,
     parseResponse: (data) => {
       const all = Array.isArray(data) ? data : [];
       const chat = all.filter((m) => m?.type === "chat-completion");
@@ -493,7 +594,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   fenayai: {
     url: "https://fenayai.com/v1/models",
@@ -501,7 +602,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   chutes: {
     url: "https://llm.chutes.ai/v1/models",
@@ -509,7 +610,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   clarifai: {
     url: "https://api.clarifai.com/v2/ext/openai/v1/models",
@@ -517,6 +618,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Key ",
+    extractRawList: (data) => extractModelArrayOrNull(data, ["data", "models"]),
     parseResponse: (data) => normalizeOpenAiLikeModelsResponse(data, "clarifai"),
   },
   kimi: {
@@ -525,7 +627,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || [],
+    extractRawList: extractDataArray,
+    parseResponse: extractDataOnly,
   },
   "kimi-coding": {
     ...KIMI_CODING_MODELS_CONFIG,
@@ -545,7 +648,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
       "Content-Type": "application/json",
     },
     authHeader: "x-api-key",
-    parseResponse: (data) => data.data || [],
+    extractRawList: extractDataArray,
+    parseResponse: extractDataOnly,
   },
   deepseek: {
     url: "https://api.deepseek.com/v1/models",
@@ -553,7 +657,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   groq: {
     url: "https://api.groq.com/openai/v1/models",
@@ -561,7 +665,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   blackbox: {
     url: "https://api.blackbox.ai/v1/models",
@@ -569,7 +673,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   xai: {
     url: "https://api.x.ai/v1/models",
@@ -577,7 +681,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   mistral: {
     url: "https://api.mistral.ai/v1/models",
@@ -585,7 +689,15 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
+  },
+  "mistral-vibe": {
+    url: "https://api.mistral.ai/v1/models",
+    method: "GET",
+    headers: { "Content-Type": "application/json" },
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    parseResponse: extractDataOrModels,
   },
 
   together: {
@@ -594,7 +706,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   // OpenVecta (https://openvecta.com/) — OpenAI-compatible `/v1/models` returning
   // { object: "list", data: [{ id, context_length, owned_by, … }, …] }. Bearer
@@ -606,7 +718,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   unifically: {
     url: "https://api.unifically.com/v1/models",
@@ -614,7 +726,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   openference: {
     url: "https://api.openference.com/v1/models",
@@ -622,7 +734,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "openference-api": {
     url: "https://api.openference.com/v1/models",
@@ -630,7 +742,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   fireworks: {
     url: "https://api.fireworks.ai/inference/v1/models",
@@ -638,7 +750,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   cerebras: {
     url: "https://api.cerebras.ai/v1/models",
@@ -646,7 +758,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   // Import exposes Cline's full official catalog but never mixes the separate
   // ClinePass subscription namespace into the Cline provider.
@@ -654,6 +766,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     url: CLINE_MODELS_ENDPOINT,
     method: "GET",
     headers: { Accept: "application/json" },
+    extractRawList: (data) => extractModelArrayOrNull(data, ["data", "models"]),
+    hasRawModelId: hasIdField,
     parseResponse: parseClineModels,
   },
   // The full Cline catalog currently omits subscription entries. Keep ClinePass
@@ -662,6 +776,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     url: CLINEPASS_MODELS_ENDPOINT,
     method: "GET",
     headers: { Accept: "application/json" },
+    extractRawList: (data) => extractObjectArrayField(data, ["clinePass"]),
+    hasRawModelId: hasIdField,
     parseResponse: parseClinepassRecommendedModels,
   },
   // Perplexity's /v1/models lists the Agent API catalog (vendor-prefixed agent
@@ -673,6 +789,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
+    extractRawList: extractDataOrModelsArray,
+    hasRawModelId: hasIdField,
     parseResponse: parsePerplexitySonarModels,
   },
   cohere: {
@@ -681,7 +799,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   nvidia: {
     url: "https://integrate.api.nvidia.com/v1/models",
@@ -689,7 +807,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   nebius: {
     url: "https://api.tokenfactory.nebius.com/v1/models",
@@ -697,7 +815,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   kilocode: {
     url: "https://api.kilo.ai/api/openrouter/models",
@@ -705,7 +823,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "ollama-cloud": {
     url: "https://api.ollama.com/v1/models",
@@ -713,7 +831,8 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.models || data.data || [],
+    extractRawList: extractModelsOrDataArray,
+    parseResponse: extractModelsOrData,
   },
   "cloudflare-ai": {
     url: "https://api.cloudflare.com/client/v4/accounts/{accountId}/ai/models/search",
@@ -721,11 +840,13 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
+    extractRawList: extractResultArray,
+    hasRawModelId: (item) => hasRecordStringField(item, ["name"]),
     // #4259: Cloudflare's `/ai/models/search` returns `{ id: "<uuid>", name: "@cf/..." }`.
     // `name` is the usable model slug; `id` is an internal UUID. Map `name`→id so the
     // dashboard/import surfaces callable model ids (`@cf/...`) instead of UUIDs.
     parseResponse: (data) =>
-      (data.result || [])
+      (extractResultArray(data) ?? [])
         .map((model: any) => {
           const slug = typeof model?.name === "string" ? model.name : "";
           if (!slug) return null;
@@ -745,7 +866,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "kilo-gateway": {
     url: "https://api.kilo.ai/api/gateway/models",
@@ -753,7 +874,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "command-code": {
     url: "https://api.commandcode.ai/provider/v1/models",
@@ -761,7 +882,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "opencode-zen": {
     url: "https://opencode.ai/zen/v1/models",
@@ -769,7 +890,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "opencode-go": {
     url: "https://opencode.ai/zen/go/v1/models",
@@ -777,7 +898,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "glm-cn": {
     url: "https://open.bigmodel.cn/api/coding/paas/v4/models",
@@ -785,7 +906,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   gitlawb: {
     url: "https://opengateway.gitlawb.com/v1/xiaomi-mimo/models",
@@ -793,7 +914,7 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
   "gitlawb-gmi": {
     url: "https://opengateway.gitlawb.com/v1/gmi-cloud/models",
@@ -801,6 +922,6 @@ export const PROVIDER_MODELS_CONFIG: Record<string, ProviderModelsConfigEntry> =
     headers: { "Content-Type": "application/json" },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
-    parseResponse: (data) => data.data || data.models || [],
+    parseResponse: extractDataOrModels,
   },
 };

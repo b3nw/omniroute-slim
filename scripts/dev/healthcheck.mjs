@@ -34,7 +34,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 const DEFAULT_HOSTS = ["127.0.0.1", "localhost", "::1"];
-const DEFAULT_TIMEOUT_MS = 4000;
+const DEFAULT_TIMEOUT_MS = 1500;
+const DEFAULT_TOTAL_TIMEOUT_MS = 3500;
 const DEFAULT_HEALTH_PATH = "/healthz";
 
 function normalizeBasePath(value) {
@@ -125,6 +126,7 @@ export async function probeHealth({
   hosts = DEFAULT_HOSTS,
   fetchImpl = fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS,
   healthPath = DEFAULT_HEALTH_PATH,
 } = {}) {
   let lastError = new Error("no hosts to probe");
@@ -132,10 +134,18 @@ export async function probeHealth({
   // binds IPv4 only) must not mask an earlier HTTP response whose status/body
   // drives the lifecycle-aware self-restart logic.
   let lastHttpError = null;
+  // Bound the cumulative multi-host probe strictly below Docker's 5s HEALTHCHECK
+  // timeout so a hung event loop fails cleanly and triggers self-restart tracking
+  // instead of being SIGKILL'd mid-loop before handleHealthcheckOutcome() runs.
+  const deadline =
+    Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0 ? Date.now() + totalTimeoutMs : Infinity;
   for (const host of hosts) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const attemptTimeoutMs = Math.max(1, Math.min(timeoutMs, remaining));
     try {
       const res = await fetchImpl(healthUrl(host, port, healthPath), {
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(attemptTimeoutMs),
       });
       // Always drain the body so the socket is released and the lifecycle
       // payload ("starting", "unhealthy: ...") is available for diagnostics.
@@ -161,8 +171,36 @@ function parsePositiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/**
+ * Resolve the container boot epoch: PID 1's starttime (field 22 of
+ * /proc/1/stat, clock ticks since host boot). A container restart creates a
+ * new PID namespace, so the value changes even though `/tmp` (and therefore
+ * the state file) survives a same-container restart (#52).
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.statPath]
+ * @param {(file: string, encoding: "utf8") => string} [opts.readFile]
+ * @returns {string|null} the epoch, or null when unknown (unreadable/corrupt)
+ */
+export function resolveBootEpoch({ statPath = "/proc/1/stat", readFile = fs.readFileSync } = {}) {
+  try {
+    const raw = String(readFile(statPath, "utf8"));
+    // Field 2 (comm) is parenthesised and may contain spaces or ")", so split
+    // after the LAST ")": the remainder starts at field 3, putting field 22 at [19].
+    const closeParen = raw.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const starttime = raw
+      .slice(closeParen + 1)
+      .trim()
+      .split(/\s+/)[19];
+    return typeof starttime === "string" && /^\d+$/.test(starttime) ? starttime : null;
+  } catch {
+    return null;
+  }
+}
+
 function readHealthState(stateFilePath) {
-  const fallback = { armed: false, consecutiveFailures: 0, updatedAt: 0 };
+  const fallback = { armed: false, consecutiveFailures: 0, updatedAt: 0, bootEpoch: undefined };
   try {
     const parsed = JSON.parse(fs.readFileSync(stateFilePath, "utf8"));
     if (!parsed || typeof parsed !== "object") return fallback;
@@ -173,6 +211,12 @@ function readHealthState(stateFilePath) {
           ? Math.floor(parsed.consecutiveFailures)
           : 0,
       updatedAt: Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
+      // A legacy file with no epoch field (or a `null` unknown epoch) stays
+      // `undefined`, which never matches, so the upgrade clears a poisoned counter.
+      bootEpoch:
+        typeof parsed.bootEpoch === "string" && parsed.bootEpoch.length > 0
+          ? parsed.bootEpoch
+          : undefined,
     };
   } catch {
     return fallback;
@@ -198,6 +242,13 @@ function writeHealthState(stateFilePath, state) {
  * The counter only "arms" after the server has been seen healthy once (or
  * explicitly reports itself unhealthy), so a slow cold start / graceful
  * shutdown is never killed.
+ *
+ * #52 — the state carries a boot epoch (see resolveBootEpoch). State left by a
+ * previous container boot (or a legacy file without an epoch) is treated as
+ * unarmed, so a self-restart cannot resume armed and kill the next cold boot.
+ * An unknown (`null`) epoch fails open: two unknown epochs cannot prove the
+ * same boot, so persisted state is never reused and the probe never arms or
+ * signals — it only reports health.
  */
 export function handleHealthcheckOutcome({
   ok,
@@ -207,16 +258,32 @@ export function handleHealthcheckOutcome({
   killFn = process.kill,
   nowMs = Date.now,
   stderr = process.stderr,
+  bootEpoch: injectedBootEpoch = resolveBootEpoch(),
 } = {}) {
+  // An empty-string epoch is as unknown as an unreadable one.
+  const bootEpoch =
+    typeof injectedBootEpoch === "string" && injectedBootEpoch.length > 0
+      ? injectedBootEpoch
+      : null;
   const statePath =
     stateFilePath ||
     env.OMNIROUTE_HEALTHCHECK_STATE_FILE ||
     path.join(os.tmpdir(), "omniroute-healthcheck-state.json");
-  const prior = readHealthState(statePath);
+  const persisted = readHealthState(statePath);
+  const epochKnown = bootEpoch !== null;
+  const prior =
+    epochKnown && persisted.bootEpoch === bootEpoch
+      ? persisted
+      : { armed: false, consecutiveFailures: 0 };
 
   if (ok === true) {
-    writeHealthState(statePath, { armed: true, consecutiveFailures: 0, updatedAt: nowMs() });
-    return { action: "healthy", consecutiveFailures: 0, armed: true };
+    writeHealthState(statePath, {
+      armed: epochKnown,
+      consecutiveFailures: 0,
+      updatedAt: nowMs(),
+      bootEpoch,
+    });
+    return { action: "healthy", consecutiveFailures: 0, armed: epochKnown };
   }
 
   const status = error?.status ?? null;
@@ -231,20 +298,30 @@ export function handleHealthcheckOutcome({
       body === "stopping" ||
       body.startsWith("stopping\n"));
   if (isLifecycleTransient) {
-    writeHealthState(statePath, { armed: false, consecutiveFailures: 0, updatedAt: nowMs() });
+    writeHealthState(statePath, {
+      armed: false,
+      consecutiveFailures: 0,
+      updatedAt: nowMs(),
+      bootEpoch,
+    });
     return { action: "transient_lifecycle", consecutiveFailures: 0, armed: false };
   }
 
   const explicitUnhealthy =
     body.startsWith("unhealthy") || (status === 503 && body.includes('"unhealthy"'));
   if (!prior.armed && !explicitUnhealthy) {
-    writeHealthState(statePath, { armed: false, consecutiveFailures: 0, updatedAt: nowMs() });
+    writeHealthState(statePath, {
+      armed: false,
+      consecutiveFailures: 0,
+      updatedAt: nowMs(),
+      bootEpoch,
+    });
     return { action: "cold_start_unarmed", consecutiveFailures: 0, armed: false };
   }
 
-  const armed = true;
+  const armed = epochKnown;
   const consecutiveFailures = (prior.consecutiveFailures || 0) + 1;
-  writeHealthState(statePath, { armed, consecutiveFailures, updatedAt: nowMs() });
+  writeHealthState(statePath, { armed, consecutiveFailures, updatedAt: nowMs(), bootEpoch });
 
   const selfRestartFlag = String(env.OMNIROUTE_HEALTHCHECK_SELF_RESTART ?? "")
     .trim()
@@ -253,7 +330,7 @@ export function handleHealthcheckOutcome({
   const restartRetries = parsePositiveInt(env.OMNIROUTE_HEALTHCHECK_RESTART_RETRIES, 3);
   const targetPid = parsePositiveInt(env.OMNIROUTE_HEALTHCHECK_RESTART_PID, 1);
 
-  if (selfRestartEnabled && consecutiveFailures >= restartRetries) {
+  if (selfRestartEnabled && epochKnown && consecutiveFailures >= restartRetries) {
     const signal = consecutiveFailures >= restartRetries + 2 ? "SIGKILL" : "SIGTERM";
     stderr.write(
       `healthcheck self-restart: ${consecutiveFailures} consecutive unhealthy probes (threshold=${restartRetries}); sending ${signal} to PID ${targetPid}\n`

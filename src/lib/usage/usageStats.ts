@@ -20,6 +20,8 @@ type UsageBucket = {
   requests: number;
   promptTokens: number;
   completionTokens: number;
+  cachedInputTokens: number | null;
+  cachedInputTokensComplete: boolean;
   cost: number;
 };
 
@@ -71,6 +73,7 @@ function buildUsageSourceSql(aggregationEnabled: boolean) {
         COALESCE(tokens_reasoning, 0) as cost_tokens_reasoning,
         0.0 as stored_cost,
         COALESCE(service_tier, 'standard') as service_tier,
+        0 as cached_input_unknown_requests,
         1 as request_count
       FROM usage_history
     `;
@@ -96,6 +99,7 @@ function buildUsageSourceSql(aggregationEnabled: boolean) {
       COALESCE(tokens_reasoning, 0) as cost_tokens_reasoning,
       0.0 as stored_cost,
       COALESCE(service_tier, 'standard') as service_tier,
+      0 as cached_input_unknown_requests,
       1 as request_count
     FROM usage_history
     WHERE DATE(timestamp) >= ?
@@ -111,7 +115,7 @@ function buildUsageSourceSql(aggregationEnabled: boolean) {
       NULL as api_key_name,
       COALESCE(total_input_tokens, 0) as tokens_input,
       COALESCE(total_output_tokens, 0) as tokens_output,
-      0 as tokens_cache_read,
+      total_cache_read_tokens as tokens_cache_read,
       0 as tokens_cache_creation,
       0 as tokens_reasoning,
       0 as cost_tokens_input,
@@ -121,6 +125,7 @@ function buildUsageSourceSql(aggregationEnabled: boolean) {
       0 as cost_tokens_reasoning,
       COALESCE(total_cost, 0.0) as stored_cost,
       'standard' as service_tier,
+      CASE WHEN total_cache_read_tokens IS NULL THEN COALESCE(total_requests, 0) ELSE 0 END as cached_input_unknown_requests,
       COALESCE(total_requests, 0) as request_count
     FROM daily_usage_summary
     WHERE date < ?
@@ -129,9 +134,10 @@ function buildUsageSourceSql(aggregationEnabled: boolean) {
 
 const AGGREGATE_FIELDS = `
   SUM(request_count) as request_count,
+  SUM(cached_input_unknown_requests) as cached_input_unknown_requests,
   COALESCE(SUM(tokens_input), 0) as tokens_input,
   COALESCE(SUM(tokens_output), 0) as tokens_output,
-  COALESCE(SUM(tokens_cache_read), 0) as tokens_cache_read,
+  SUM(tokens_cache_read) as tokens_cache_read,
   COALESCE(SUM(tokens_cache_creation), 0) as tokens_cache_creation,
   COALESCE(SUM(tokens_reasoning), 0) as tokens_reasoning,
   COALESCE(SUM(cost_tokens_input), 0) as cost_tokens_input,
@@ -168,12 +174,33 @@ function addUsage(
   requests: number,
   promptTokens: number,
   completionTokens: number,
-  cost: number
+  cost: number,
+  cachedInputTokens: number | null,
+  cachedInputTokensComplete = true
 ) {
   bucket.requests += requests;
   bucket.promptTokens += promptTokens;
   bucket.completionTokens += completionTokens;
   bucket.cost += cost;
+  if (cachedInputTokens !== null)
+    bucket.cachedInputTokens = (bucket.cachedInputTokens ?? 0) + cachedInputTokens;
+  bucket.cachedInputTokensComplete &&= cachedInputTokensComplete;
+}
+
+/** A NULL cache-read sum comes from archives that retained no cache-read count. */
+function readCachedInputTokens(row: JsonRecord): number | null {
+  return row.tokens_cache_read == null ? null : toNumber(row.tokens_cache_read);
+}
+
+function emptyUsage(): UsageBucket {
+  return {
+    requests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedInputTokens: null,
+    cachedInputTokensComplete: true,
+    cost: 0,
+  };
 }
 
 function getApiKeyStatsKey(apiKeyId: string | null, apiKeyName: string | null): string {
@@ -209,6 +236,166 @@ export function getMonthlyProviderTokensForConnection(
     )
     .get(provider, connectionId, monthStartIso) as { total?: number } | undefined;
   return Math.max(0, Number(row?.total ?? 0));
+}
+
+export interface ConnectionModelWindowUsageRow {
+  model: string;
+  rpmRequests: number;
+  tpmTokens: number;
+  rpdRequests: number;
+  oldestRpmTimestampMs: number | null;
+  oldestTpmTimestampMs: number | null;
+}
+
+/**
+ * Per-raw-model RPM/TPM (60s rolling window) and RPD (UTC day window) usage
+ * counts for a single `(provider, connectionId)` from `usage_history`.
+ *
+ * Powers self-tracked rate-limit usage cards (e.g. Google AI Studio) where the
+ * caller aggregates rows by canonical model ID after normalizing prefixes/suffixes.
+ *
+ * TPM sums prompt tokens (`COALESCE(tokens_input, 0)`) only — matching Google AI
+ * Studio's prompt-token TPM definition without double-counting cached prompt
+ * tokens (already included in `tokens_input`) or mixing in completion/reasoning
+ * tokens. Also returns the earliest contributing sample timestamps in the 60s
+ * rolling window so callers can derive exact sample-expiry `resetAt` values.
+ * RPM/RPD sum `request_units` (batched embedding item count, Issue #53), not rows.
+ */
+export function getConnectionWindowUsageByModel(
+  provider: string,
+  connectionId: string,
+  windows: {
+    minuteStartMs: number;
+    dayStartMs: number;
+    nowMs: number;
+  }
+): ConnectionModelWindowUsageRow[] {
+  if (!provider || !connectionId) return [];
+  const { minuteStartMs, dayStartMs, nowMs } = windows;
+  if (!Number.isFinite(minuteStartMs) || !Number.isFinite(dayStartMs) || !Number.isFinite(nowMs)) {
+    return [];
+  }
+  const db = getDbInstance();
+  // Coarse index-friendly lower bound (1s buffer handles mixed ISO-8601 precision);
+  // exact millisecond inclusion is enforced via SQLite's unixepoch(..., 'subsec').
+  const earliestIso = new Date(Math.min(minuteStartMs, dayStartMs) - 1_000).toISOString();
+  const rows = db
+    .prepare(
+      `SELECT
+         model,
+         SUM(CASE WHEN ROUND(unixepoch(timestamp, 'subsec') * 1000) BETWEEN ? AND ? THEN
+           COALESCE(request_units, 1)
+         ELSE 0 END) AS rpm_requests,
+         COALESCE(SUM(CASE WHEN ROUND(unixepoch(timestamp, 'subsec') * 1000) BETWEEN ? AND ? THEN
+           COALESCE(tokens_input, 0)
+         ELSE 0 END), 0) AS tpm_tokens,
+         SUM(CASE WHEN ROUND(unixepoch(timestamp, 'subsec') * 1000) BETWEEN ? AND ? THEN
+           COALESCE(request_units, 1)
+         ELSE 0 END) AS rpd_requests,
+         MIN(CASE WHEN ROUND(unixepoch(timestamp, 'subsec') * 1000) BETWEEN ? AND ? THEN
+           ROUND(unixepoch(timestamp, 'subsec') * 1000)
+         ELSE NULL END) AS oldest_rpm_ts_ms,
+         MIN(CASE WHEN ROUND(unixepoch(timestamp, 'subsec') * 1000) BETWEEN ? AND ?
+           AND COALESCE(tokens_input, 0) > 0 THEN
+           ROUND(unixepoch(timestamp, 'subsec') * 1000)
+         ELSE NULL END) AS oldest_tpm_ts_ms
+       FROM usage_history
+       WHERE provider = ? AND connection_id = ? AND timestamp >= ?
+         AND success = 1
+         AND model IS NOT NULL AND TRIM(model) != ''
+       GROUP BY model`
+    )
+    .all(
+      minuteStartMs,
+      nowMs,
+      minuteStartMs,
+      nowMs,
+      dayStartMs,
+      nowMs,
+      minuteStartMs,
+      nowMs,
+      minuteStartMs,
+      nowMs,
+      provider,
+      connectionId,
+      earliestIso
+    ) as Array<{
+    model?: unknown;
+    rpm_requests?: unknown;
+    tpm_tokens?: unknown;
+    rpd_requests?: unknown;
+    oldest_rpm_ts_ms?: unknown;
+    oldest_tpm_ts_ms?: unknown;
+  }>;
+
+  return rows
+    .filter((row) => typeof row.model === "string" && row.model.trim().length > 0)
+    .map((row) => {
+      const oldestRpm = Number(row.oldest_rpm_ts_ms);
+      const oldestTpm = Number(row.oldest_tpm_ts_ms);
+      return {
+        model: row.model as string,
+        rpmRequests: Math.max(0, Number(row.rpm_requests ?? 0)),
+        tpmTokens: Math.max(0, Number(row.tpm_tokens ?? 0)),
+        rpdRequests: Math.max(0, Number(row.rpd_requests ?? 0)),
+        oldestRpmTimestampMs:
+          row.oldest_rpm_ts_ms !== null &&
+          row.oldest_rpm_ts_ms !== undefined &&
+          Number.isFinite(oldestRpm)
+            ? oldestRpm
+            : null,
+        oldestTpmTimestampMs:
+          row.oldest_tpm_ts_ms !== null &&
+          row.oldest_tpm_ts_ms !== undefined &&
+          Number.isFinite(oldestTpm)
+            ? oldestTpm
+            : null,
+      };
+    });
+}
+
+/**
+ * Distinct raw model IDs recorded in `usage_history` for `(provider, connectionId)`,
+ * ordered most-recently-used first.
+ */
+export function getRecentModelsForConnection(
+  provider: string,
+  connectionId: string,
+  options: { maxTimestampMs?: number; limit?: number } = {}
+): string[] {
+  if (!provider || !connectionId) return [];
+  const limit =
+    typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : 50;
+  const hasMaxTs =
+    typeof options.maxTimestampMs === "number" && Number.isFinite(options.maxTimestampMs);
+  const db = getDbInstance();
+  const sql = hasMaxTs
+    ? `SELECT model
+       FROM usage_history
+       WHERE provider = ? AND connection_id = ?
+         AND model IS NOT NULL AND TRIM(model) != ''
+         AND ROUND(unixepoch(timestamp, 'subsec') * 1000) <= ?
+       GROUP BY model
+       ORDER BY MAX(ROUND(unixepoch(timestamp, 'subsec') * 1000)) DESC, MAX(id) DESC
+       LIMIT ?`
+    : `SELECT model
+       FROM usage_history
+       WHERE provider = ? AND connection_id = ?
+         AND model IS NOT NULL AND TRIM(model) != ''
+       GROUP BY model
+       ORDER BY MAX(ROUND(unixepoch(timestamp, 'subsec') * 1000)) DESC, MAX(id) DESC
+       LIMIT ?`;
+  const rows = (
+    hasMaxTs
+      ? db.prepare(sql).all(provider, connectionId, options.maxTimestampMs, limit)
+      : db.prepare(sql).all(provider, connectionId, limit)
+  ) as Array<{ model?: unknown }>;
+
+  return rows
+    .map((row) => (typeof row.model === "string" ? row.model : ""))
+    .filter((model) => model.trim().length > 0);
 }
 
 /**
@@ -284,6 +471,15 @@ export async function getUsageStats() {
   const cutoffDate = aggregationEnabled ? await getRawDataCutoffDate() : null;
   const sourceSql = buildUsageSourceSql(aggregationEnabled);
   const sourceParams = aggregationEnabled && cutoffDate ? [cutoffDate, cutoffDate] : [];
+  // Daily archives do not retain account/key identity; their absence limits those breakdowns.
+  const archivedIdentityMissing =
+    aggregationEnabled && cutoffDate
+      ? !!db
+          .prepare(
+            "SELECT 1 FROM daily_usage_summary WHERE date < ? AND total_requests > 0 LIMIT 1"
+          )
+          .get(cutoffDate)
+      : false;
 
   const { getProviderConnections } = await import("@/lib/db/providers");
   let allConnections: unknown[] = [];
@@ -319,6 +515,8 @@ export async function getUsageStats() {
     totalRequests: number;
     totalPromptTokens: number;
     totalCompletionTokens: number;
+    totalCachedInputTokens: number | null;
+    totalCachedInputTokensComplete: boolean;
     totalCost: number;
     byProvider: Record<string, UsageBreakdown>;
     byModel: Record<string, UsageBreakdown>;
@@ -331,6 +529,8 @@ export async function getUsageStats() {
     totalRequests: 0,
     totalPromptTokens: 0,
     totalCompletionTokens: 0,
+    totalCachedInputTokens: null,
+    totalCachedInputTokensComplete: true,
     totalCost: 0,
     byProvider: {},
     byModel: {},
@@ -366,7 +566,7 @@ export async function getUsageStats() {
   for (let i = 0; i < 10; i++) {
     const bucketTime = new Date(currentMinuteStart.getTime() - (9 - i) * 60 * 1000);
     const bucketKey = bucketTime.getTime();
-    bucketMap[bucketKey] = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0 };
+    bucketMap[bucketKey] = emptyUsage();
     stats.last10Minutes.push(bucketMap[bucketKey]);
   }
 
@@ -391,38 +591,51 @@ export async function getUsageStats() {
     const requestCount = toNumber(row.request_count);
     const promptTokens = toNumber(row.tokens_input);
     const completionTokens = toNumber(row.tokens_output);
+    const cachedInputTokens = readCachedInputTokens(row);
+    const cachedInputTokensComplete = toNumber(row.cached_input_unknown_requests) === 0;
     const entryCost = await calculateAggregateCost(row);
 
     stats.totalRequests += requestCount;
     stats.totalPromptTokens += promptTokens;
     stats.totalCompletionTokens += completionTokens;
     stats.totalCost += entryCost;
+    if (cachedInputTokens !== null)
+      stats.totalCachedInputTokens = (stats.totalCachedInputTokens ?? 0) + cachedInputTokens;
+    stats.totalCachedInputTokensComplete &&= cachedInputTokensComplete;
 
     // By Provider
     if (!stats.byProvider[provider]) {
-      stats.byProvider[provider] = {
-        requests: 0,
-        promptTokens: 0,
-        completionTokens: 0,
-        cost: 0,
-      };
+      stats.byProvider[provider] = emptyUsage();
     }
-    addUsage(stats.byProvider[provider], requestCount, promptTokens, completionTokens, entryCost);
+    addUsage(
+      stats.byProvider[provider],
+      requestCount,
+      promptTokens,
+      completionTokens,
+      entryCost,
+      cachedInputTokens,
+      cachedInputTokensComplete
+    );
 
     // By Model
     const modelKey = provider ? `${model} (${provider})` : model;
     if (!stats.byModel[modelKey]) {
       stats.byModel[modelKey] = {
-        requests: 0,
-        promptTokens: 0,
-        completionTokens: 0,
-        cost: 0,
+        ...emptyUsage(),
         rawModel: model,
         provider,
         lastUsed: timestamp,
       };
     }
-    addUsage(stats.byModel[modelKey], requestCount, promptTokens, completionTokens, entryCost);
+    addUsage(
+      stats.byModel[modelKey],
+      requestCount,
+      promptTokens,
+      completionTokens,
+      entryCost,
+      cachedInputTokens,
+      cachedInputTokensComplete
+    );
     if (new Date(timestamp) > new Date(stats.byModel[modelKey].lastUsed || timestamp)) {
       stats.byModel[modelKey].lastUsed = timestamp;
     }
@@ -449,6 +662,9 @@ export async function getUsageStats() {
     const requestCount = toNumber(row.request_count);
     const promptTokens = toNumber(row.tokens_input);
     const completionTokens = toNumber(row.tokens_output);
+    const cachedInputTokens = readCachedInputTokens(row);
+    const cachedInputTokensComplete =
+      !archivedIdentityMissing && toNumber(row.cached_input_unknown_requests) === 0;
     const entryCost = await calculateAggregateCost(row);
 
     if (connectionId) {
@@ -457,10 +673,7 @@ export async function getUsageStats() {
       const accountKey = `${model} (${provider} - ${accountName})`;
       if (!stats.byAccount[accountKey]) {
         stats.byAccount[accountKey] = {
-          requests: 0,
-          promptTokens: 0,
-          completionTokens: 0,
-          cost: 0,
+          ...emptyUsage(),
           rawModel: model,
           provider,
           connectionId,
@@ -473,7 +686,9 @@ export async function getUsageStats() {
         requestCount,
         promptTokens,
         completionTokens,
-        entryCost
+        entryCost,
+        cachedInputTokens,
+        cachedInputTokensComplete
       );
       if (new Date(timestamp) > new Date(stats.byAccount[accountKey].lastUsed || timestamp)) {
         stats.byAccount[accountKey].lastUsed = timestamp;
@@ -502,6 +717,9 @@ export async function getUsageStats() {
     const requestCount = toNumber(row.request_count);
     const promptTokens = toNumber(row.tokens_input);
     const completionTokens = toNumber(row.tokens_output);
+    const cachedInputTokens = readCachedInputTokens(row);
+    const cachedInputTokensComplete =
+      !archivedIdentityMissing && toNumber(row.cached_input_unknown_requests) === 0;
     const entryCost = await calculateAggregateCost(row);
 
     if (apiKeyId || apiKeyName) {
@@ -513,10 +731,7 @@ export async function getUsageStats() {
         "unknown";
       if (!stats.byApiKey[key]) {
         stats.byApiKey[key] = {
-          requests: 0,
-          promptTokens: 0,
-          completionTokens: 0,
-          cost: 0,
+          ...emptyUsage(),
           apiKeyId,
           apiKeyName: displayName,
           historicalApiKeyNames: [],
@@ -528,7 +743,15 @@ export async function getUsageStats() {
         apiKeyStats.historicalApiKeyNames?.push(apiKeyName);
       }
       apiKeyStats.apiKeyName = displayName;
-      addUsage(apiKeyStats, requestCount, promptTokens, completionTokens, entryCost);
+      addUsage(
+        apiKeyStats,
+        requestCount,
+        promptTokens,
+        completionTokens,
+        entryCost,
+        cachedInputTokens,
+        cachedInputTokensComplete
+      );
       if (new Date(timestamp) > new Date(apiKeyStats.lastUsed || timestamp)) {
         apiKeyStats.lastUsed = timestamp;
       }
@@ -566,7 +789,14 @@ export async function getUsageStats() {
     const promptTokens = toNumber(row.tokens_input);
     const completionTokens = toNumber(row.tokens_output);
     const entryCost = await calculateAggregateCost(row);
-    addUsage(bucketMap[bucketKey], requestCount, promptTokens, completionTokens, entryCost);
+    addUsage(
+      bucketMap[bucketKey],
+      requestCount,
+      promptTokens,
+      completionTokens,
+      entryCost,
+      readCachedInputTokens(row)
+    );
   }
 
   return stats;

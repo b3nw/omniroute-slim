@@ -20,7 +20,12 @@ import {
 import { setNoLog } from "./noLog";
 import { resolveModelAlias } from "@omniroute/open-sse/services/modelDeprecation.ts";
 import { getProviderAlias, resolveProviderId } from "@/shared/constants/providers";
-import { getSyncedAvailableModelsByConnection, getCustomModels, getModelIsHidden } from "./models";
+import { getProviderStorageKeysRequestedFirst } from "@/shared/utils/providerStorageKeys";
+import {
+  getSyncedAvailableModelsByConnectionAcrossKeys,
+  getCustomModelsAcrossKeys,
+  isTargetProviderModelHidden,
+} from "./models";
 import {
   CLAUDE_CODE_PROVIDER_PREFIXES,
   preferClaudeCodeForUnprefixedClaudeModels,
@@ -81,6 +86,7 @@ interface CacheEntry<TValue> {
 }
 
 export type { AccessSchedule, RateLimitRule } from "./apiKeys/types";
+export const RETIRED_API_KEY_IDS_NAMESPACE = "retiredApiKeyIds";
 
 interface ApiKeyMetadata {
   id: string;
@@ -116,6 +122,7 @@ interface ApiKeyMetadata {
   usageLimitEnabled: boolean;
   dailyUsageLimitUsd: number | null;
   weeklyUsageLimitUsd: number | null;
+  fiveHourUsageLimitUsd: number | null;
   chaosModeEnabled: boolean;
   compressionEnabled: boolean;
 }
@@ -161,6 +168,8 @@ interface ApiKeyRow extends JsonRecord {
   dailyUsageLimitUsd?: unknown;
   weekly_usage_limit_usd?: unknown;
   weeklyUsageLimitUsd?: unknown;
+  five_hour_usage_limit_usd?: unknown;
+  fiveHourUsageLimitUsd?: unknown;
   chaos_mode_enabled?: unknown;
   chaosModeEnabled?: unknown;
   compression_enabled?: unknown;
@@ -176,6 +185,7 @@ interface StatementLike<TRow = unknown> {
 interface ApiKeysDbLike {
   prepare: <TRow = unknown>(sql: string) => StatementLike<TRow>;
   exec: (sql: string) => void;
+  immediate: (fn: () => void) => void;
 }
 
 interface ApiKeysStatements {
@@ -213,6 +223,7 @@ interface ApiKeyView extends JsonRecord {
   usageLimitEnabled?: boolean;
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
+  fiveHourUsageLimitUsd?: number | null;
   chaosModeEnabled?: boolean;
   compressionEnabled: boolean;
 }
@@ -444,7 +455,7 @@ function getPreparedStatements(db: ApiKeysDbLike): ApiKeysStatements {
       "SELECT id, expires_at, revoked_at, is_active, is_banned FROM api_keys WHERE key = ? OR key_hash = ?"
     );
     _stmtGetKeyMetadata = db.prepare<ApiKeyRow>(
-      "SELECT id, name, machine_id, model_access_mode, allowed_models, blocked_models, allowed_combos, allowed_connections, allowed_quotas, no_log, auto_resolve, is_active, access_schedule, max_requests_per_day, max_requests_per_minute, throttle_delay_ms, max_sessions, revoked_at, expires_at, ip_allowlist, scopes, rate_limits, is_banned, key_hash, allowed_endpoints, stream_default_mode, cache_default_mode, disable_non_public_models, allow_usage_command, usage_limit_enabled, daily_usage_limit_usd, weekly_usage_limit_usd, chaos_mode_enabled, compression_enabled, proxy_id FROM api_keys WHERE key = ? OR key_hash = ?"
+      "SELECT id, name, machine_id, model_access_mode, allowed_models, blocked_models, allowed_combos, allowed_connections, allowed_quotas, no_log, auto_resolve, is_active, access_schedule, max_requests_per_day, max_requests_per_minute, throttle_delay_ms, max_sessions, revoked_at, expires_at, ip_allowlist, scopes, rate_limits, is_banned, key_hash, allowed_endpoints, stream_default_mode, cache_default_mode, disable_non_public_models, allow_usage_command, usage_limit_enabled, daily_usage_limit_usd, weekly_usage_limit_usd, five_hour_usage_limit_usd, chaos_mode_enabled, compression_enabled, proxy_id FROM api_keys WHERE key = ? OR key_hash = ?"
     );
     _stmtInsertKey = db.prepare(
       "INSERT INTO api_keys (id, name, key, machine_id, allowed_models, allowed_combos, allowed_connections, no_log, created_at, key_prefix, key_hash, scopes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -826,6 +837,7 @@ export async function updateApiKeyPermissions(
     usageLimitEnabled?: number;
     dailyUsageLimitUsd?: number | null;
     weeklyUsageLimitUsd?: number | null;
+    fiveHourUsageLimitUsd?: number | null;
     chaosModeEnabled?: number;
     compressionEnabled?: number;
   } = { id };
@@ -1111,13 +1123,24 @@ export async function updateApiKeyPermissions(
 export async function deleteApiKey(id: string) {
   const db = getDbInstance() as ApiKeysDbLike;
   const stmt = getPreparedStatements(db);
-  const row = stmt.getKeyById.get(id) as ApiKeyRow | undefined;
-  const result = stmt.deleteKey.run(id);
+  let row: ApiKeyRow | undefined;
+  let deleted = false;
+  db.immediate(() => {
+    row = stmt.getKeyById.get(id) as ApiKeyRow | undefined;
+    const result = stmt.deleteKey.run(id);
+    if ((result.changes ?? 0) === 0) return;
+    deleted = true;
+    db.prepare("INSERT OR IGNORE INTO key_value (namespace, key, value) VALUES (?, ?, ?)").run(
+      RETIRED_API_KEY_IDS_NAMESPACE,
+      id,
+      JSON.stringify({ retiredAt: new Date().toISOString() })
+    );
+    db.prepare("DELETE FROM domain_budgets WHERE api_key_id = ?").run(id);
+    db.prepare("DELETE FROM domain_cost_history WHERE api_key_id = ?").run(id);
+  });
 
-  if (result.changes === 0) return false;
+  if (!deleted) return false;
 
-  db.prepare("DELETE FROM domain_budgets WHERE api_key_id = ?").run(id);
-  db.prepare("DELETE FROM domain_cost_history WHERE api_key_id = ?").run(id);
   setNoLog(id, false);
 
   // Invalidate caches since a key was removed
@@ -1331,6 +1354,7 @@ export async function getApiKeyMetadata(
       usageLimitEnabled: false,
       dailyUsageLimitUsd: null,
       weeklyUsageLimitUsd: null,
+      fiveHourUsageLimitUsd: null,
       chaosModeEnabled: false,
       compressionEnabled: true,
     };
@@ -1487,19 +1511,21 @@ export async function isModelAllowedForKey(
       const shortModelId = lookupTarget?.modelId || effectiveModelId.split("/").slice(1).join("/");
       if (!providerId || !shortModelId) return false;
 
+      const storageKeys = getProviderStorageKeysRequestedFirst(providerId);
       const [syncedModelsByConnection, customModels] = await Promise.all([
-        getSyncedAvailableModelsByConnection(providerId),
-        getCustomModels(providerId),
+        getSyncedAvailableModelsByConnectionAcrossKeys(storageKeys),
+        getCustomModelsAcrossKeys(storageKeys),
       ]);
 
-      // Combine synced and custom models
-      const allDiscoveredModels = Object.values(syncedModelsByConnection)
-        .flat()
-        .concat(customModels);
+      // Combine synced and custom models across all provider storage keys
+      const allDiscoveredModels: Array<{ id?: string }> = [
+        ...Object.values(syncedModelsByConnection).flat(),
+        ...customModels,
+      ];
       const discovered = allDiscoveredModels.some((m) => m.id === shortModelId);
       if (!discovered) return false;
 
-      const isPublic = !getModelIsHidden(providerId, shortModelId);
+      const isPublic = !isTargetProviderModelHidden(providerId, shortModelId);
       if (!isPublic) return false;
     }
   }

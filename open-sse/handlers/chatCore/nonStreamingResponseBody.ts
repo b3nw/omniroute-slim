@@ -10,7 +10,11 @@
 
 import { withBodyTimeout } from "../../utils/stream.ts";
 import { FETCH_BODY_TIMEOUT_MS } from "../../config/constants.ts";
-import { createBodyTimeoutError, readStreamChunkWithTimeout } from "./upstreamTimeouts.ts";
+import {
+  createAbortError,
+  createBodyTimeoutError,
+  readStreamChunkWithTimeout,
+} from "./upstreamTimeouts.ts";
 import {
   appendNonStreamingSseTerminalSignal,
   type NonStreamingSseTerminalState,
@@ -47,32 +51,55 @@ export const MAX_NONSTREAMING_RESPONSE_BYTES = (() => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_NONSTREAMING_RESPONSE_BYTES;
 })();
 
+export type ReadNonStreamingResponseBodyOptions = {
+  signal?: AbortSignal | null;
+  onFirstData?: () => void;
+};
+
 export async function readNonStreamingResponseBody(
   response: Response,
   contentType: string,
   upstreamStream: boolean,
-  maxBytes: number = MAX_NONSTREAMING_RESPONSE_BYTES
+  maxBytes: number = MAX_NONSTREAMING_RESPONSE_BYTES,
+  options?: ReadNonStreamingResponseBodyOptions
 ): Promise<string> {
+  const signal = options?.signal ?? null;
   if (
     !upstreamStream ||
     !response.body ||
     (!contentType.includes("text/event-stream") && !contentType.includes("application/x-ndjson"))
   ) {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
     // Reject before buffering when the upstream declares an over-cap Content-Length.
     const declared = Number.parseInt(response.headers.get("content-length") ?? "", 10);
     if (Number.isFinite(declared) && declared > maxBytes) {
       throw new NonStreamingResponseTooLargeError(declared, maxBytes);
     }
-    return withBodyTimeout<string>(response.text());
+    options?.onFirstData?.();
+    const onAbort = () => {
+      try {
+        void response.body?.cancel(signal?.reason).catch(() => {});
+      } catch {
+        // Ignore cancel errors on already-consumed/locked bodies.
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await withBodyTimeout<string>(response.text(), FETCH_BODY_TIMEOUT_MS, signal);
+    } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
   }
 
-  return drainNonStreamingSseBody(response.body, maxBytes);
+  return drainNonStreamingSseBody(response.body, maxBytes, options);
 }
 
 /**
  * Drain an SSE/NDJSON stream consumed in non-streaming mode into a single string, bounded
  * by `maxBytes` (cancels the upstream and throws {@link NonStreamingResponseTooLargeError}
- * past the cap) and by the body timeout, cancelling early on a terminal SSE signal.
+ * past the cap), by `signal`, and by the body timeout, cancelling early on a terminal SSE signal.
  */
 type NonStreamingChunk = { kind: "done" } | { kind: "skip" } | { kind: "chunk"; value: Uint8Array };
 
@@ -87,16 +114,20 @@ function cancelNonStreamingReader(
   }
 }
 
-/** Read the next chunk under the body-timeout deadline, normalizing end/empty cases. */
+/** Read the next chunk under the body-timeout deadline and caller abort signal, normalizing end/empty cases. */
 async function readNextNonStreamingChunk(
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  deadline: number
+  deadline: number,
+  signal?: AbortSignal | null
 ): Promise<NonStreamingChunk> {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
   const timeoutMs = deadline > 0 ? deadline - Date.now() : 0;
   if (deadline > 0 && timeoutMs <= 0) {
     throw createBodyTimeoutError(FETCH_BODY_TIMEOUT_MS);
   }
-  const { done, value } = await readStreamChunkWithTimeout(reader, timeoutMs);
+  const { done, value } = await readStreamChunkWithTimeout(reader, timeoutMs, signal);
   if (done) return { kind: "done" };
   if (!value) return { kind: "skip" };
   return { kind: "chunk", value };
@@ -104,14 +135,18 @@ async function readNextNonStreamingChunk(
 
 async function drainNonStreamingSseBody(
   body: ReadableStream<Uint8Array>,
-  maxBytes: number
+  maxBytes: number,
+  options?: ReadNonStreamingResponseBodyOptions
 ): Promise<string> {
+  const signal = options?.signal ?? null;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const terminalState: NonStreamingSseTerminalState = {
     currentEvent: "",
     pendingLine: "",
+    sawFirstData: false,
   };
+  let firstDataNotified = false;
   let rawBody = "";
   let bytesSeen = 0;
   const deadline = FETCH_BODY_TIMEOUT_MS > 0 ? Date.now() + FETCH_BODY_TIMEOUT_MS : 0;
@@ -121,11 +156,31 @@ async function drainNonStreamingSseBody(
     cancelRequested = true;
     cancelNonStreamingReader(reader, reason);
   };
+  const onAbort = () => {
+    requestCancel(signal?.reason ?? "aborted");
+  };
+  if (signal) {
+    if (signal.aborted) {
+      requestCancel(signal.reason);
+      reader.releaseLock();
+      throw createAbortError(signal);
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   try {
     while (true) {
-      const next = await readNextNonStreamingChunk(reader, deadline);
-      if (next.kind === "done") break;
+      const next = await readNextNonStreamingChunk(reader, deadline, signal);
+      if (next.kind === "done") {
+        if (terminalState.pendingLine) {
+          appendNonStreamingSseTerminalSignal(terminalState, "\n");
+          if (!firstDataNotified && terminalState.sawFirstData) {
+            firstDataNotified = true;
+            options?.onFirstData?.();
+          }
+        }
+        break;
+      }
       if (next.kind === "skip") continue;
 
       // Bound the buffer: cancel the upstream and fail fast past the cap rather than
@@ -138,7 +193,12 @@ async function drainNonStreamingSseBody(
 
       const decodedChunk = decoder.decode(next.value, { stream: true });
       rawBody += decodedChunk;
-      if (appendNonStreamingSseTerminalSignal(terminalState, decodedChunk)) {
+      const terminalObserved = appendNonStreamingSseTerminalSignal(terminalState, decodedChunk);
+      if (!firstDataNotified && terminalState.sawFirstData) {
+        firstDataNotified = true;
+        options?.onFirstData?.();
+      }
+      if (terminalObserved) {
         requestCancel("non-streaming bridge consumed terminal SSE event");
         break;
       }
@@ -147,6 +207,7 @@ async function drainNonStreamingSseBody(
     requestCancel(error);
     throw error;
   } finally {
+    if (signal) signal.removeEventListener("abort", onAbort);
     rawBody += decoder.decode();
     reader.releaseLock();
   }

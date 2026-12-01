@@ -9,11 +9,23 @@ import {
   getProxyRetryDispatcher,
   getRetryDispatcher,
   isRelayType,
-  normalizeProxyUrl,
   proxyConfigToUrl,
   proxyUrlForLogs,
 } from "./proxyDispatcher.ts";
 import tlsClient, { type TlsFetchOptions, guardTlsFirstByte } from "./tlsClient.ts";
+import { redactProxyDetailsInMessage, sanitizeTransportError } from "./proxyTransportError.ts";
+import {
+  meterTrafficSend,
+  withPayloadTraffic,
+  type TrafficRecorderOverride,
+} from "./proxyTrafficTransport.ts";
+import { type EffectiveOutboundRoute, resolveEffectiveOutboundRoute } from "./proxyRoute.ts";
+import {
+  assertFamilyCheckBudgetLeft,
+  assertHostnameSupportsFamilyBounded,
+  createProxyDeadlineBounds,
+  runWithProxyCheckBounds,
+} from "./proxyFamilyResolve.ts";
 import { isProxyReachable } from "@/lib/proxyHealth";
 import {
   isControlPlaneProxyDirectFallbackEnabled,
@@ -322,49 +334,16 @@ function isWreqProxySupported(proxyUrl: string): boolean {
   }
 }
 
-/**
- * Redact proxy URLs (and any bare `user:pass@host` credential tokens) from an
- * upstream transport-error message before it is surfaced. #10032 keeps the
- * underlying failure reason in the propagated error for diagnosability, but
- * the raw message can embed the full proxy URL — including userinfo
- * credentials — which must never bubble into response bodies (#9837, Hard
- * Rule #12).
- */
-function redactProxyDetailsInMessage(message: string): string {
-  return message
-    .replace(/\b(?:https?|socks[45][ah]?|socks):\/\/\S+/gi, "[redacted-proxy]")
-    .replace(/\b[^\s:@/]+:[^\s@/]*@\S+/g, "[redacted-proxy]");
-}
-
-function sanitizeTransportError(
-  error: unknown,
-  message: string,
-  fallbackCode: string
-): Error & { code: string; errorCode?: string; statusCode?: number } {
-  const source = error && typeof error === "object" ? (error as Record<string, unknown>) : {};
-  const sanitized = new Error(message) as Error & {
-    code: string;
-    errorCode?: string;
-    statusCode?: number;
-  };
-  sanitized.code =
-    typeof source.code === "string" && /^[A-Z0-9_:-]{1,64}$/.test(source.code)
-      ? source.code
-      : fallbackCode;
-  if (typeof source.errorCode === "string" && /^[a-zA-Z0-9_:-]{1,64}$/.test(source.errorCode)) {
-    sanitized.errorCode = source.errorCode;
-  }
-  if (typeof source.statusCode === "number" && Number.isFinite(source.statusCode)) {
-    sanitized.statusCode = source.statusCode;
-  }
-  return sanitized;
-}
-
 /** Injectable dependencies for testability (Approach B DI). */
 export type ProxyFetchDeps = {
   undiciFetch?: FetchWithDispatcher;
   nativeFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
-  findWorkingProxy?: (hostname: string, targetUrl: string) => Promise<string | null>;
+  /** #16455: payload-traffic sink override (tests); defaults to the SQLite recorder. */
+  recordTraffic?: TrafficRecorderOverride;
+  findWorkingProxy?: (
+    hostname: string,
+    targetUrl: string
+  ) => Promise<string | { url: string; proxyId?: string | null } | null>;
 };
 
 type PatchState = {
@@ -401,142 +380,43 @@ const originalFetchWithDispatcher = originalFetch as FetchWithDispatcher;
 const proxyContext = patchState.proxyContext;
 const tlsFingerprintContext = patchState.tlsFingerprintContext;
 
-function noProxyMatch(targetUrl) {
-  const noProxy = process.env.NO_PROXY || process.env.no_proxy;
-  if (!noProxy) return false;
-
-  let target;
-  try {
-    target = new URL(targetUrl);
-  } catch {
-    return false;
-  }
-
-  const hostname = target.hostname.toLowerCase();
-  const port = target.port || (target.protocol === "https:" ? "443" : "80");
-  const patterns = noProxy
-    .split(",")
-    .map((p) => p.trim().toLowerCase())
-    .filter(Boolean);
-
-  return patterns.some((pattern) => {
-    if (pattern === "*") return true;
-
-    const [patternHost, patternPort] = pattern.split(":");
-    if (patternPort && patternPort !== port) return false;
-
-    if (!patternHost) return false;
-
-    // Support wildcard matching (e.g. 192.168.* or *.local).
-    // Uses a linear glob scan instead of dynamic RegExp to avoid ReDoS.
-    if (patternHost.includes("*")) {
-      const parts = patternHost.split("*");
-      let pos = 0;
-      let ok = hostname.startsWith(parts[0]);
-      if (ok) {
-        pos = parts[0].length;
-        for (let i = 1; i < parts.length && ok; i++) {
-          const seg = parts[i];
-          if (i === parts.length - 1) {
-            ok = seg === "" || (hostname.endsWith(seg) && hostname.length - seg.length >= pos);
-          } else {
-            const idx = seg ? hostname.indexOf(seg, pos) : pos;
-            if (idx === -1) {
-              ok = false;
-            } else {
-              pos = idx + seg.length;
-            }
-          }
-        }
-      }
-      if (ok) return true;
-    }
-
-    if (patternHost.startsWith(".")) {
-      return hostname.endsWith(patternHost) || hostname === patternHost.slice(1);
-    }
-    return hostname === patternHost || hostname.endsWith(`.${patternHost}`);
+/** Effective route for a request, from the shared resolver (open-sse/utils/proxyRoute.ts). */
+export function resolveEffectiveProxyRoute(
+  targetUrl: string,
+  options: { proxyConfig?: unknown; bypassProxyPatch?: boolean } = {}
+): EffectiveOutboundRoute {
+  return resolveEffectiveOutboundRoute(targetUrl, {
+    proxyConfig: options.proxyConfig,
+    bypassProxyPatch: options.bypassProxyPatch,
+    ambientProxy: proxyContext.getStore(),
+    directSentinel: DIRECT_PROXY_CONTEXT,
   });
 }
 
-function isLocalAddress(hostname: string): boolean {
-  const host = hostname
-    .replace(/^\[/, "")
-    .replace(/\]$/, "")
-    .replace(/^::ffff:/i, "");
-  if (host === "localhost" || host === "0.0.0.0" || host === "127.0.0.1" || host === "::1") {
-    return true;
+/** Set by fetch wrappers (e.g. providerRequestLogging's capture) to the fetch they wrap. */
+const FETCH_WRAPPER_INNER_KEY = Symbol.for("omniroute.fetchWrapper.inner");
+
+/**
+ * True when `fn` is the runtime fetch (patched or native, incl. a Next.js wrapper) or a tagged
+ * wrapper chain over it, not a mock.
+ */
+export function isRuntimeGlobalFetch(fn: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = fn;
+  while (typeof current === "function" && !seen.has(current)) {
+    seen.add(current);
+    if (current === patchedFetch || current === originalFetch) return true;
+    const tagged = current as { __nextPatched?: unknown } & Record<symbol, unknown>;
+    if (tagged.__nextPatched === true) return true;
+    current = tagged[FETCH_WRAPPER_INNER_KEY];
   }
-  if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".internal")) return true;
-  // RFC1918 + loopback + link-local (169.254, incl. cloud metadata 169.254.169.254)
-  // + CGNAT (100.64/10). 127/8 covers all loopback, not just 127.0.0.1.
-  if (host.startsWith("192.168.")) return true;
-  if (host.startsWith("10.")) return true;
-  if (host.startsWith("127.")) return true;
-  if (host.startsWith("169.254.")) return true;
-  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) return true;
-  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) return true;
-  // IPv6 ULA (fc00::/7 → fc/fd prefix) and link-local (fe80::/10)
-  if (/^f[cd][0-9a-f]*:/i.test(host) || host.startsWith("fe80:")) return true;
   return false;
 }
 
-function resolveEnvProxyUrl(targetUrl) {
-  if (noProxyMatch(targetUrl)) return null;
-
-  let protocol;
-  try {
-    protocol = new URL(targetUrl).protocol;
-  } catch {
-    return null;
-  }
-
-  const proxyUrl =
-    protocol === "https:"
-      ? process.env.HTTPS_PROXY ||
-        process.env.https_proxy ||
-        process.env.ALL_PROXY ||
-        process.env.all_proxy
-      : process.env.HTTP_PROXY ||
-        process.env.http_proxy ||
-        process.env.ALL_PROXY ||
-        process.env.all_proxy;
-
-  if (!proxyUrl) return null;
-  return normalizeProxyUrl(proxyUrl, "environment proxy");
-}
-
 export function resolveProxyForRequest(targetUrl) {
-  let target;
-  try {
-    target = new URL(targetUrl);
-  } catch {
-    target = null;
-  }
-
-  // Always bypass proxy for local/LAN addresses
-  if (target && isLocalAddress(target.hostname.toLowerCase())) {
-    return { source: "direct", proxyUrl: null };
-  }
-
-  const contextProxy = proxyContext.getStore();
-  if (contextProxy === DIRECT_PROXY_CONTEXT) {
-    return { source: "direct", proxyUrl: null };
-  }
-  if (contextProxy) {
-    // #9551: NO_PROXY must bypass context-proxy too
-    if (target && noProxyMatch(targetUrl)) {
-      return { source: "direct", proxyUrl: null };
-    }
-    return { source: "context", proxyUrl: proxyConfigToUrl(contextProxy) };
-  }
-
-  const envProxyUrl = resolveEnvProxyUrl(targetUrl);
-  if (envProxyUrl) {
-    return { source: "env", proxyUrl: envProxyUrl };
-  }
-
-  return { source: "direct", proxyUrl: null };
+  const route = resolveEffectiveProxyRoute(targetUrl);
+  if (route.kind !== "direct") return { source: route.source, proxyUrl: route.proxyUrl };
+  return { source: route.source === "context-empty" ? "context" : "direct", proxyUrl: null };
 }
 
 /**
@@ -557,11 +437,14 @@ function getTargetUrl(input) {
 export async function runWithProxyContext(
   proxyConfig,
   fn,
-  opts?: { directFallbackOnUnreachable?: boolean }
+  opts?: { directFallbackOnUnreachable?: boolean; signal?: AbortSignal | null; timeoutMs?: number }
 ) {
   if (typeof fn !== "function") {
     throw new TypeError("runWithProxyContext requires a callback function");
   }
+  // A caller abort or a spent budget stops here: no probe, no family lookup, no dispatch.
+  // Later steps share one absolute deadline via remainingBounds().
+  const remainingBounds = createProxyDeadlineBounds(opts);
 
   // Inherit existing context if no specific proxyConfig is provided. A direct
   // sentinel must remain direct without being mistaken for a proxy config.
@@ -601,8 +484,12 @@ export async function runWithProxyContext(
     if (directFallbackOnUnreachable) {
       // Opt-in control-plane direct-fallback path: keep the BLOCKING probe —
       // this path must decide direct-vs-proxy BEFORE dispatch, so the probe
-      // result is load-bearing here. Unchanged behavior.
-      const reachable = await isProxyReachable(resolvedProxyUrl);
+      // result is load-bearing here. Bounded by the caller's deadline and signal; a probe that
+      // ends after either never falls back to direct.
+      const reachable = await runWithProxyCheckBounds("proxy", remainingBounds(), (probeSignal) =>
+        isProxyReachable(resolvedProxyUrl, undefined, undefined, { signal: probeSignal })
+      );
+      assertFamilyCheckBudgetLeft("proxy", remainingBounds());
       if (!reachable) {
         const proxyLabel = proxyUrlForLogs(resolvedProxyUrl);
         console.warn(
@@ -627,10 +514,17 @@ export async function runWithProxyContext(
       const u = new URL(resolvedProxyUrl);
       const fam = u.searchParams.get("family");
       if (fam === "ipv6" || fam === "ipv4") {
-        const { assertHostnameSupportsFamily } = await import("./proxyFamilyResolve.ts");
-        await assertHostnameSupportsFamily(u.hostname, fam === "ipv6" ? 6 : 4);
+        // Bounded by what is left of the caller's deadline (no-op bounds when none is given).
+        const family = fam === "ipv6" ? 6 : 4;
+        await assertHostnameSupportsFamilyBounded(u.hostname, family, remainingBounds());
       }
     } catch (familyErr) {
+      const familyCode = (familyErr as { code?: string } | null)?.code;
+      // A caller abort or a spent deadline is neither a proxy failure nor a reason to go direct.
+      if (familyCode === "PROXY_FAMILY_ABORTED" || familyCode === "PROXY_FAMILY_TIMEOUT") {
+        throw familyErr;
+      }
+      assertFamilyCheckBudgetLeft("proxy", remainingBounds());
       if (directFallbackOnUnreachable) {
         console.warn(
           `[ProxyFetch] Proxy family pre-check failed (${proxyUrlForLogs(resolvedProxyUrl)}); using a direct connection for this request.`
@@ -638,11 +532,13 @@ export async function runWithProxyContext(
         return runDirect();
       }
       const e = familyErr as Error & { code?: string; statusCode?: number };
+      if (typeof e?.message === "string") e.message = redactProxyDetailsInMessage(e.message);
       e.code = e.code || "PROXY_FAMILY_UNAVAILABLE";
       e.statusCode = e.statusCode || 503;
       throw e;
     }
   }
+  assertFamilyCheckBudgetLeft("proxy", remainingBounds());
 
   return proxyContext.run(contextValue, async () => {
     if (resolvedProxyUrl && effectiveProxyConfig !== currentContext) {
@@ -664,26 +560,29 @@ export async function runWithProxyContext(
       if (sink) sink.proxy = effectiveProxyConfig;
     }
 
-    const requestPromise = Promise.resolve().then(() => fn());
+    // Re-checked in the microtask: a caller abort or spent budget right after this call wins.
+    const requestPromise = Promise.resolve().then(() => {
+      assertFamilyCheckBudgetLeft("proxy", remainingBounds());
+      return fn();
+    });
     if (!unreachableProbe) return requestPromise;
 
-    // #9100: non-blocking fast-fail — race the background probe against the
-    // request. Only if the probe resolves UNREACHABLE while the request is
-    // still in flight do we abort it with PROXY_UNREACHABLE (503). If the
-    // request already settled (or the probe found the proxy reachable), the
-    // request wins and the stale probe result is ignored — the first dispatch
-    // is NEVER gated on the probe.
+    // #9100: non-blocking fast-fail — race the background probe against the request. Only if
+    // the probe resolves UNREACHABLE while the request is still in flight do we abort it with
+    // PROXY_UNREACHABLE (503); otherwise the request wins and the stale probe result is
+    // ignored — the first dispatch is NEVER gated on the probe.
     const winner = await Promise.race([
       unreachableProbe.then((reachable) => ({ kind: "probe" as const, reachable })),
       requestPromise.then((value) => ({ kind: "request" as const, value })),
     ]);
 
     if (winner.kind === "probe" && !winner.reachable) {
-      // Proxy is dead and the request is still in flight → fail fast with the
-      // standard PROXY_UNREACHABLE error (503). The in-flight request's own
-      // result is discarded (its executor-level signal will still fire); the
-      // caller observes this fast failure instead of the ~30s timeout stall.
+      // Proxy is dead and the request is still in flight → fail fast with PROXY_UNREACHABLE
+      // (503); the in-flight result is discarded (its executor-level signal will still fire) and
+      // the caller sees this fast failure instead of the ~30s timeout stall — unless the caller
+      // aborted or the budget ran out meanwhile, which is reported as such.
       requestPromise.catch(() => {});
+      assertFamilyCheckBudgetLeft("proxy", remainingBounds());
       const proxyLabel = proxyUrlForLogs(resolvedProxyUrl);
       const err = new Error(`[Proxy Fast-Fail] Proxy unreachable: ${proxyLabel}`) as Error & {
         code?: string;
@@ -721,8 +620,30 @@ export function runWithDirectFetchContext<T>(fn: () => T): T {
  * This remains disabled unless OMNIROUTE_CONTROL_PLANE_PROXY_DIRECT_FALLBACK is enabled
  * from Feature Flags or the environment.
  */
-export async function runWithProxyContextOrDirect(proxyConfig, fn) {
-  return runWithProxyContext(proxyConfig, fn, { directFallbackOnUnreachable: true });
+export async function runWithProxyContextOrDirect(
+  proxyConfig,
+  fn,
+  opts?: { signal?: AbortSignal | null; timeoutMs?: number }
+) {
+  return runWithProxyContext(proxyConfig, fn, { ...opts, directFallbackOnUnreachable: true });
+}
+
+/** One metered TLS-fingerprint send; the watchdog prefetch is charged only when consumed. */
+function meterTlsSend(input, options, targetUrl, tlsStore, proxyUrl, trafficProxy, deps) {
+  const send = () =>
+    activeTlsClient.fetch(targetUrl, {
+      method: options.method,
+      headers: options.headers,
+      body: options.body as TlsFetchOptions["body"],
+      redirect: options.redirect,
+      signal: getEffectiveSignal(input, options),
+      proxy: proxyUrl,
+      sessionScope: tlsStore?.sessionScope,
+    });
+  return meterTrafficSend(trafficProxy, input, options, send, deps.recordTraffic, (raw) => {
+    if (tlsStore) tlsStore.used = true;
+    return guardTlsFirstByte(raw);
+  });
 }
 
 async function patchedFetch(
@@ -732,8 +653,9 @@ async function patchedFetch(
 ) {
   // Explicit direct contexts must win even when a caller supplied a stale
   // dispatcher. Native fetch preserves direct streaming semantics.
+  // #16455: every raw send below is metered under its route (null = direct).
   if (proxyContext.getStore() === DIRECT_PROXY_CONTEXT) {
-    return originalFetch(input, options);
+    return withPayloadTraffic(originalFetch, null, deps.recordTraffic)(input, options);
   }
 
   if (options?.dispatcher) {
@@ -742,7 +664,8 @@ async function patchedFetch(
     // is incompatible with undici v8 dispatchers (missing onRequestStart, etc.)
     const _undiciDispatcher =
       deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
-    return _undiciDispatcher(input, options);
+    // An explicit dispatcher may not match the ambient context: never guess its proxy identity.
+    return withPayloadTraffic(_undiciDispatcher, undefined, deps.recordTraffic)(input, options);
   }
 
   const targetUrl = getTargetUrl(input);
@@ -768,17 +691,7 @@ async function patchedFetch(
       isTlsRequestEligible(input, options)
     ) {
       try {
-        const response = await activeTlsClient.fetch(targetUrl, {
-          method: options.method,
-          headers: options.headers,
-          body: options.body as TlsFetchOptions["body"],
-          redirect: options.redirect,
-          signal: getEffectiveSignal(input, options),
-          proxy: null,
-          sessionScope: tlsStore?.sessionScope,
-        });
-        if (tlsStore) tlsStore.used = true;
-        return await guardTlsFirstByte(response);
+        return await meterTlsSend(input, options, targetUrl, tlsStore, null, null, deps);
       } catch (error) {
         if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
         const sessionHadCookies =
@@ -805,18 +718,18 @@ async function patchedFetch(
     // can leave Bun server responses pending even though the upstream request
     // itself succeeds. Preserve the dispatcher path for Node and TLS-fingerprint
     // requests, but use Bun's native fetch for ordinary direct egress.
-    if (process.versions.bun) {
-      const _nativeFetch =
-        (deps.nativeFetch as FetchWithDispatcher | undefined) ?? originalFetchWithDispatcher;
-      return _nativeFetch(input, options);
-    }
+    const _nativeFallback = withPayloadTraffic(
+      (deps.nativeFetch as FetchWithDispatcher | undefined) ?? originalFetchWithDispatcher,
+      null,
+      deps.recordTraffic
+    );
+    if (process.versions.bun) return _nativeFallback(input, options);
     // Direct undici path: bound response-start, fresh-socket retry, and body guard.
     const hasNonReplayableBody = requestHasNonReplayableBody(input, options);
     const maxAttempts = hasNonReplayableBody ? 1 : 2;
-    const _undiciDirect =
+    const _undiciRaw =
       deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
-    const _nativeFallback =
-      (deps.nativeFetch as FetchWithDispatcher | undefined) ?? originalFetchWithDispatcher;
+    const _undiciDirect = withPayloadTraffic(_undiciRaw, null, deps.recordTraffic);
     let lastDispatcherError: unknown = null;
     const directHeadersTimeoutMs = resolveDirectHeadersTimeoutMs();
     let targetHostForLogs = "";
@@ -922,13 +835,29 @@ async function patchedFetch(
               // ignore
             }
             if (targetHostname) {
-              const findWorkingProxy =
-                deps.findWorkingProxy ?? (await import("./proxyFallback.ts")).findWorkingProxy;
-              const fallbackProxyUrl = await findWorkingProxy(targetHostname, targetUrl);
+              const findWorking =
+                deps.findWorkingProxy ??
+                (await import("./proxyFallback.ts")).findWorkingProxyCandidate;
+              const fallbackResult = await findWorking(targetHostname, targetUrl);
+              const fallbackProxyUrl =
+                typeof fallbackResult === "string" ? fallbackResult : (fallbackResult?.url ?? null);
               if (fallbackProxyUrl) {
+                const fallbackProxyId =
+                  typeof fallbackResult === "object" &&
+                  typeof fallbackResult?.proxyId === "string" &&
+                  /^[a-zA-Z0-9_-]{1,128}$/.test(fallbackResult.proxyId)
+                    ? fallbackResult.proxyId
+                    : null;
+                const trafficProxy = fallbackProxyId
+                  ? { proxyId: fallbackProxyId }
+                  : fallbackProxyUrl;
                 try {
                   const dispatcher = createProxyDispatcher(fallbackProxyUrl);
-                  return await _undiciDirect(input, { ...options, dispatcher });
+                  return await withPayloadTraffic(
+                    _undiciRaw,
+                    trafficProxy,
+                    deps.recordTraffic
+                  )(input, { ...options, dispatcher });
                 } catch {
                   // Proxy also failed — fall through to native fetch
                 }
@@ -999,8 +928,11 @@ async function patchedFetch(
     // NOT retried — it fails fast as RELAY_TIMEOUT (504). Do NOT fall back to
     // native fetch for the relay path: it has no pooling and would churn
     // connections again.
-    const _undiciRelay =
-      deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
+    const _undiciRelay = withPayloadTraffic(
+      deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>),
+      contextProxy,
+      deps.recordTraffic
+    );
     const hasNonReplayableRelayBody = requestHasNonReplayableBody(input, options);
     const maxRelayAttempts = hasNonReplayableRelayBody ? 1 : 2;
     const relayUrl = `https://${vc.host}`;
@@ -1068,6 +1000,8 @@ async function patchedFetch(
     throw lastRelayError;
   }
 
+  // Registry/legacy identity for traffic metering: the ambient config, else the env proxy URL.
+  const trafficProxy = source === "context" ? contextProxy : proxyUrl;
   // The proxied TLS overlay is deliberately narrow: approved provider, exact
   // http(s) proxy, no relay/family pinning, and only options wreq can preserve.
   const tlsStore = tlsFingerprintContext.getStore();
@@ -1081,17 +1015,7 @@ async function patchedFetch(
     isWreqProxySupported(proxyUrl)
   ) {
     try {
-      const response = await activeTlsClient.fetch(targetUrl, {
-        method: options.method,
-        headers: options.headers,
-        body: options.body as TlsFetchOptions["body"],
-        redirect: options.redirect,
-        signal: getEffectiveSignal(input, options),
-        proxy: proxyUrl,
-        sessionScope: tlsStore?.sessionScope,
-      });
-      if (tlsStore) tlsStore.used = true;
-      return await guardTlsFirstByte(response);
+      return await meterTlsSend(input, options, targetUrl, tlsStore, proxyUrl, trafficProxy, deps);
     } catch (error) {
       if (isCallerAbort(error, getEffectiveSignal(input, options))) throw error;
       const sessionHadCookies =
@@ -1118,8 +1042,11 @@ async function patchedFetch(
   // socket error on a stale pooled socket is retried ONCE on a fresh
   // no-keep-alive dispatcher (mirrors the direct-path #4252 pattern) instead
   // of killing all idle sockets after 1ms or surfacing a bare 502.
-  const _undiciProxy =
-    deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>);
+  const _undiciProxy = withPayloadTraffic(
+    deps.undiciFetch ?? (undiciFetch as unknown as (...args: unknown[]) => Promise<Response>),
+    trafficProxy,
+    deps.recordTraffic
+  );
   const hasNonReplayableProxyBody = requestHasNonReplayableBody(input, options);
   const maxProxyAttempts = hasNonReplayableProxyBody ? 1 : 2;
   let lastProxyError: unknown = null;

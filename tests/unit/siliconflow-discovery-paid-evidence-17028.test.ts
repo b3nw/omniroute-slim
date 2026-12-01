@@ -145,9 +145,11 @@ test("#17028 normalizeDiscoveredModels persists the SiliconFlow economics verdic
   assert.equal(byId.get(pricedPlain.id)?.isFree, false);
   assert.equal("isFree" in (byId.get(unknown.id) ?? {}), false);
 
-  // Other providers keep their historical shape: no economics verdict is stamped.
+  // Other providers persist only the paid veto (#18320); no free verdict is stamped.
   const [other] = normalizeDiscoveredModels([pricedSuffix], "reka");
-  assert.equal("isFree" in other, false);
+  assert.equal(other.isFree, false);
+  const [otherZero] = normalizeDiscoveredModels([zeroOnly], "reka");
+  assert.equal("isFree" in otherZero, false);
 });
 
 test("#17028 cache round-trip keeps paid plain and :free IDs excluded", async () => {

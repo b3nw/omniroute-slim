@@ -456,7 +456,10 @@ test("timeout strikes reset when a different connection times out and never evic
 
 test("chat.ts records timeout strikes instead of skipping eviction, and clears them on success", () => {
   const src = fs.readFileSync(new URL("../../src/sse/handlers/chat.ts", import.meta.url), "utf8");
-  assert.match(src, /isTimeoutEvictionResult\(result\)\s*\?\s*recordSessionAffinityTimeoutStrike/);
+  // Fix A: strike decisions are delegated to the pure decidePostDispatchTimeoutAction
+  // helper (behavior covered in gemini-cli-504-reliability.test.ts).
+  assert.match(src, /timeoutEviction: isTimeoutEvictionResult\(result\)/);
+  assert.match(src, /"timeout_strike"\s*\?\s*recordSessionAffinityTimeoutStrike/);
   assert.match(
     src,
     /clearSessionAffinityTimeoutStrikes\(affinityKey, provider, credentials\.connectionId\)/

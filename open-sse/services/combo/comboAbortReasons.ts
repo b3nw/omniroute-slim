@@ -18,13 +18,23 @@ export const COMBO_PER_MODEL_TIMEOUT_REASON = "combo-per-model-timeout";
 /** Abort reason used when a hedged sibling target won the race. */
 export const COMBO_HEDGE_CANCELLED_REASON = "hedge-cancelled";
 
-function abortReasonMessage(signal: AbortSignal): string {
-  const reason: unknown = signal.reason;
-  if (typeof reason === "string") return reason;
-  if (reason && typeof reason === "object" && typeof (reason as Error).message === "string") {
-    return (reason as Error).message;
+/**
+ * Abort reason used when the combo's own global budget (`comboTimeoutMs` / loop
+ * safety timer) expired. The resulting target 499s are OmniRoute self-aborts, not
+ * client disconnects, so the combo must answer 504 COMBO_TIMEOUT instead.
+ */
+export const COMBO_GLOBAL_TIMEOUT_REASON = "combo-global-timeout";
+
+function abortValueMessage(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && typeof (value as Error).message === "string") {
+    return (value as Error).message;
   }
   return "";
+}
+
+function abortReasonMessage(signal: AbortSignal): string {
+  return abortValueMessage(signal.reason);
 }
 
 /**
@@ -34,6 +44,95 @@ function abortReasonMessage(signal: AbortSignal): string {
 export function isComboPerModelTimeoutAbort(signal: AbortSignal | null | undefined): boolean {
   if (!signal?.aborted) return false;
   return abortReasonMessage(signal) === COMBO_PER_MODEL_TIMEOUT_REASON;
+}
+
+/** True only when `signal` was aborted by the combo global timeout (loop safety timer). */
+export function isComboGlobalTimeoutAbort(signal: AbortSignal | null | undefined): boolean {
+  if (!signal?.aborted) return false;
+  return abortReasonMessage(signal) === COMBO_GLOBAL_TIMEOUT_REASON;
+}
+
+/** True when `value` (an abort reason string or Error) is the combo per-model timeout. */
+export function isComboPerModelTimeoutReason(value: unknown): boolean {
+  return abortValueMessage(value) === COMBO_PER_MODEL_TIMEOUT_REASON;
+}
+
+/** True when `value` (an abort reason string or Error) is the combo global timeout. */
+export function isComboGlobalTimeoutReason(value: unknown): boolean {
+  return abortValueMessage(value) === COMBO_GLOBAL_TIMEOUT_REASON;
+}
+
+export type ComboTimeoutAbortClassification = {
+  status: 504;
+  message: string;
+  errorCode: "combo_target_timeout" | "combo_global_timeout";
+};
+
+const COMBO_GLOBAL_TIMEOUT_CLASSIFICATION: ComboTimeoutAbortClassification = {
+  status: 504,
+  message: "Combo global timeout",
+  errorCode: "combo_global_timeout",
+};
+const COMBO_TARGET_TIMEOUT_CLASSIFICATION: ComboTimeoutAbortClassification = {
+  status: 504,
+  message: "Combo target timeout",
+  errorCode: "combo_target_timeout",
+};
+
+/**
+ * Classify an abort as an OmniRoute-owned combo timeout (504) rather than a client
+ * disconnect. The error/reason is checked first; then every signal, because
+ * undici fetch / ReadableStream usually reject with a generic
+ * `AbortError("The operation was aborted")` even when the signal's reason is the
+ * combo timeout. Client disconnects and hedge cancellations return null.
+ */
+export function classifyComboTimeoutAbort(
+  errorOrReason?: unknown,
+  ...signals: Array<AbortSignal | null | undefined>
+): ComboTimeoutAbortClassification | null {
+  if (isComboGlobalTimeoutReason(errorOrReason)) return { ...COMBO_GLOBAL_TIMEOUT_CLASSIFICATION };
+  if (isComboPerModelTimeoutReason(errorOrReason))
+    return { ...COMBO_TARGET_TIMEOUT_CLASSIFICATION };
+  for (const signal of signals) {
+    if (isComboGlobalTimeoutAbort(signal)) return { ...COMBO_GLOBAL_TIMEOUT_CLASSIFICATION };
+    if (isComboPerModelTimeoutAbort(signal)) return { ...COMBO_TARGET_TIMEOUT_CLASSIFICATION };
+  }
+  return null;
+}
+
+/** True when the abort was a combo per-model or global timeout (see classifyComboTimeoutAbort). */
+export function isComboTimeoutAbort(
+  errorOrReason?: unknown,
+  ...signals: Array<AbortSignal | null | undefined>
+): boolean {
+  return classifyComboTimeoutAbort(errorOrReason, ...signals) !== null;
+}
+
+/**
+ * Abort reason to forward when a parent (hedge) signal aborts a target: keep the
+ * combo global-timeout classification, otherwise report a hedge cancellation.
+ */
+export function resolveParentAbortReason(signal: AbortSignal): Error {
+  return new Error(
+    isComboGlobalTimeoutAbort(signal) ? COMBO_GLOBAL_TIMEOUT_REASON : COMBO_HEDGE_CANCELLED_REASON
+  );
+}
+
+/** Abort every in-flight combo target with the global-timeout reason; returns true (expired). */
+export function abortForComboGlobalTimeout(controllers: Iterable<AbortController>): true {
+  for (const ac of controllers) ac.abort(new Error(COMBO_GLOBAL_TIMEOUT_REASON));
+  return true;
+}
+
+/**
+ * True when a target abort was caused by the combo's own global timeout rather than
+ * the client: the loop safety timer fired while the client request is still live.
+ */
+export function isComboSelfAbort(
+  loopSafetyFired: boolean,
+  clientSignal: AbortSignal | null | undefined
+): boolean {
+  return loopSafetyFired && !clientSignal?.aborted;
 }
 
 /**

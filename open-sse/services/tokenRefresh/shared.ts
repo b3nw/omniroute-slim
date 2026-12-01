@@ -126,3 +126,31 @@ export function isUnrecoverableRefreshError(result) {
       result.error === "invalid_grant")
   );
 }
+
+const SUPERSEDED_REFRESH_SYMBOL = Symbol.for("omniroute.tokenRefresh.superseded");
+
+export function isSupersededRefreshResult(result: unknown): boolean {
+  return Boolean(
+    result &&
+    typeof result === "object" &&
+    ((result as { superseded?: unknown }).superseded === true ||
+      (result as Record<symbol, unknown>)[SUPERSEDED_REFRESH_SYMBOL] === true)
+  );
+}
+
+export function markSupersededRefreshResult<T extends Record<string, unknown>>(result: T): T {
+  const copy = { ...result };
+  Object.defineProperty(copy, "superseded", {
+    value: true,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(copy, SUPERSEDED_REFRESH_SYMBOL, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return copy;
+}

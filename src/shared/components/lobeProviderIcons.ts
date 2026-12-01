@@ -180,6 +180,7 @@ import XinferenceMonoIcon from "@lobehub/icons/es/Xinference/components/Mono";
 import ZAIMonoIcon from "@lobehub/icons/es/ZAI/components/Mono";
 import ZhipuColorIcon from "@lobehub/icons/es/Zhipu/components/Color";
 import ZhipuMonoIcon from "@lobehub/icons/es/Zhipu/components/Mono";
+import { privateProviderIconAliases } from "@/extensions/icons";
 
 type LobeIconComponent = ElementType<{
   "aria-label"?: string;
@@ -480,6 +481,13 @@ const LOBE_PROVIDER_ALIASES = {
   zhipu: "Zhipu",
 } satisfies Record<string, keyof typeof LOBE_ICON_COMPONENTS>;
 
+// Extension aliases (empty in public builds) are merged in; their icon names are
+// validated against LOBE_ICON_COMPONENTS at lookup time.
+const PROVIDER_ICON_ALIASES: Record<string, string> = {
+  ...LOBE_PROVIDER_ALIASES,
+  ...privateProviderIconAliases,
+};
+
 export function getLobeProviderIcon(
   providerId: string,
   type: "mono" | "color" = "color"
@@ -489,12 +497,13 @@ export function getLobeProviderIcon(
   // Own-property guards: a providerId such as "constructor" or "__proto__"
   // otherwise resolves through Object.prototype, yielding a truthy iconKey
   // whose LOBE_ICON_COMPONENTS lookup is undefined -> entry.color throws.
-  if (!Object.hasOwn(LOBE_PROVIDER_ALIASES, aliasKey)) return null;
+  if (!Object.hasOwn(PROVIDER_ICON_ALIASES, aliasKey)) return null;
 
-  const iconKey = LOBE_PROVIDER_ALIASES[aliasKey];
+  const iconKey = PROVIDER_ICON_ALIASES[aliasKey];
   if (!iconKey || !Object.hasOwn(LOBE_ICON_COMPONENTS, iconKey)) return null;
 
-  const entry = LOBE_ICON_COMPONENTS[iconKey];
+  const entry: LobeIconEntry | undefined =
+    LOBE_ICON_COMPONENTS[iconKey as keyof typeof LOBE_ICON_COMPONENTS];
   if (!entry) return null;
 
   return (type === "color" && entry.color ? entry.color : entry.mono) ?? null;

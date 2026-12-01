@@ -22,16 +22,41 @@ import GheConfigStep from "@/shared/components/oauthModal/GheConfigStep";
 import GitlabDuoSetupStep from "@/shared/components/oauthModal/GitlabDuoSetupStep";
 import OAuthErrorStep from "@/shared/components/oauthModal/OAuthErrorStep";
 import OAuthWaitingStep from "@/shared/components/oauthModal/OAuthWaitingStep";
+import { initialCustomClientCredentials } from "./oauthModal/customClientCredentials";
+import { privateModalSteps } from "@/extensions/modalSteps";
 import { parseGrokCliPasteToken } from "@/lib/oauth/utils/grokCliAuthJson";
 import { buildGoogleLoopbackHint } from "@/lib/oauth/utils/googleLoopbackHint";
 import {
   buildPkceLoopbackMismatchHint,
   type PkceLoopbackMismatchHint,
 } from "@/lib/oauth/utils/pkceLoopbackWarning";
+import { getOAuthCallbackMetadata } from "@/shared/constants/providers/oauth";
 
 export { formatDeviceCodeRemaining } from "./OAuthModalPanels";
 
 const GOOGLE_OAUTH_PROVIDERS = new Set(["antigravity", "agy", "gemini-cli", "gemini_cli"]);
+
+/**
+ * Providers whose OAuth server accepts only loopback redirects (any port, RFC 8252 §7.3).
+ * On a remote install the browser lands on the operator's own loopback and the callback URL
+ * is pasted back, as for the Google providers.
+ */
+const LOOPBACK_REDIRECT_PROVIDERS = new Set(["renderhour"]);
+
+/** Callback path for providers whose catalog entry sets `requiresLoopbackCallback`. */
+const LOOPBACK_CALLBACK_PATH = "/auth/callback";
+
+/** Built-in Google OAuth providers plus catalog entries flagged `googleOAuth`. */
+function isGoogleOAuthProvider(provider: string | undefined): boolean {
+  if (!provider) return false;
+  return (
+    GOOGLE_OAUTH_PROVIDERS.has(provider) || getOAuthCallbackMetadata(provider).googleOAuth === true
+  );
+}
+
+function requiresLoopbackCallback(provider: string | undefined): boolean {
+  return !!provider && getOAuthCallbackMetadata(provider).requiresLoopbackCallback === true;
+}
 
 /**
  * Google-hosted page that displays the Gemini CLI authorization code for copy/paste.
@@ -95,7 +120,7 @@ type OAuthModalProps = {
   onSuccess?: () => void;
   onClose: () => void;
   idcConfig?: unknown;
-  reauthConnection?: null | { id?: string };
+  reauthConnection?: null | { id?: string; providerSpecificData?: Record<string, unknown> };
 };
 
 type DevicePollResult =
@@ -170,6 +195,26 @@ export default function OAuthModal({
   const [loopbackHint, setLoopbackHint] = useState<PkceLoopbackMismatchHint | null>(null);
   const [isExchanging, setIsExchanging] = useState(false);
   const [projectId, setProjectId] = useState("");
+  // Client credentials collected by an extension-provided config step. Mirrored in
+  // refs so a step can set them and call startOAuthFlow in one event handler
+  // without startOAuthFlow reading a stale closure value.
+  const [customClientId, setCustomClientIdState] = useState("");
+  const [customClientSecret, setCustomClientSecretState] = useState("");
+  const customClientIdRef = useRef("");
+  const customClientSecretRef = useRef("");
+  const setCustomClientId = useCallback((value: string) => {
+    customClientIdRef.current = value;
+    setCustomClientIdState(value);
+  }, []);
+  const setCustomClientSecret = useCallback((value: string) => {
+    customClientSecretRef.current = value;
+    setCustomClientSecretState(value);
+  }, []);
+  // Own-property guard: a provider such as "constructor" must not resolve through Object.prototype.
+  const CustomConfigStep =
+    provider && Object.hasOwn(privateModalSteps, provider)
+      ? privateModalSteps[provider]
+      : undefined;
 
   const supportsTokenPaste = TOKEN_PASTE_PROVIDERS.has(provider);
   const importTokenOnly = IMPORT_TOKEN_ONLY_PROVIDERS.has(provider);
@@ -245,6 +290,8 @@ export default function OAuthModal({
             codeVerifier: authData.codeVerifier,
             ...(projectId.trim() ? { projectId: projectId.trim() } : {}),
             ...(normalizedState ? { state: normalizedState } : {}),
+            ...(customClientId.trim() ? { clientId: customClientId.trim() } : {}),
+            ...(customClientSecret.trim() ? { clientSecret: customClientSecret.trim() } : {}),
           }),
         });
 
@@ -275,7 +322,7 @@ export default function OAuthModal({
         // Provide actionable guidance for redirect_uri_mismatch on Google OAuth providers
         if (
           err.message?.toLowerCase().includes("redirect_uri_mismatch") &&
-          GOOGLE_OAUTH_PROVIDERS.has(provider)
+          isGoogleOAuthProvider(provider)
         ) {
           setError(t("errorGoogleRedirectMismatch"));
         } else {
@@ -286,7 +333,16 @@ export default function OAuthModal({
         setIsExchanging(false);
       }
     },
-    [authData, provider, onSuccess, reauthConnection, projectId, t]
+    [
+      authData,
+      provider,
+      onSuccess,
+      reauthConnection,
+      projectId,
+      t,
+      customClientId,
+      customClientSecret,
+    ]
   );
 
   // Save a raw API token directly (Devin Desktop / Devin CLI import-token path).
@@ -393,11 +449,19 @@ export default function OAuthModal({
   // Start OAuth flow. `opts.grokBrowser` lets the grok-cli method tabs force a
   // specific branch synchronously (avoids reading a just-set state value through
   // a stale closure); when omitted, falls back to the grokBrowserMode state.
+  // Extension client credentials are read from refs for the same reason.
   const startOAuthFlow = useCallback(
     async (opts?: { grokBrowser?: boolean }) => {
       if (!provider) return;
       try {
         setError(null);
+
+        // Providers with an extension config step need a client ID before the flow starts.
+        const clientId = customClientIdRef.current.trim();
+        if (CustomConfigStep && !clientId) {
+          setStep(`${provider}-config`);
+          return;
+        }
 
         const grokWantsBrowser = provider === "grok-cli" && (opts?.grokBrowser ?? grokBrowserMode);
 
@@ -582,6 +646,11 @@ export default function OAuthModal({
           // Retained callback-path fallback for the retired browser flow.
           const port = window.location.port || "20128";
           redirectUri = `http://localhost:${port}/auth/callback`;
+        } else if (requiresLoopbackCallback(provider)) {
+          // Loopback-only OAuth clients (catalog `requiresLoopbackCallback`) are registered
+          // with exactly this URI, so it is used from every origin; remote users paste it.
+          const port = window.location.port || "20128";
+          redirectUri = `http://127.0.0.1:${port}${LOOPBACK_CALLBACK_PATH}`;
         } else if (GOOGLE_OAUTH_PROVIDERS.has(provider)) {
           // Google OAuth built-in credentials only accept loopback redirect URIs.
           // Even in remote deployments we use loopback — user copies the callback URL manually.
@@ -589,6 +658,11 @@ export default function OAuthModal({
           // hosted copy/paste page (codeassist.google.com/authcode) instead.
           const port = window.location.port || "20128";
           redirectUri = `http://127.0.0.1:${port}/callback`;
+        } else if (LOOPBACK_REDIRECT_PROVIDERS.has(provider)) {
+          // Same origin as the dashboard on localhost, so the /callback relay reaches it.
+          const host = isTrueLocalhost ? window.location.hostname : "localhost";
+          const port = window.location.port || "20128";
+          redirectUri = `http://${host}:${port}/callback`;
         } else if (!isLocalhost) {
           // Behind reverse proxy: use actual origin (e.g., https://omniroute.example.com/callback)
           // Supports PUBLIC_URL env var override, or falls back to window.location.origin.
@@ -604,9 +678,11 @@ export default function OAuthModal({
           redirectUri = `http://localhost:${port}/callback`;
         }
 
-        const res = await fetch(
-          `/api/oauth/${provider}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`
-        );
+        // Only the client ID goes in the query string; the client secret is sent
+        // solely in the POST /exchange body.
+        const authorizeParams = new URLSearchParams({ redirect_uri: redirectUri });
+        if (clientId) authorizeParams.set("client_id", clientId);
+        const res = await fetch(`/api/oauth/${provider}/authorize?${authorizeParams.toString()}`);
         const data = (await parseResponseBody(res)) as Record<string, unknown>;
         if (!res.ok) {
           const errMsg = getErrorMessage(data, res.status, t("errorAuthorizationFailed"));
@@ -657,6 +733,7 @@ export default function OAuthModal({
       gheUrl,
       invalidateDeviceFlow,
       grokBrowserMode,
+      CustomConfigStep,
       t,
     ]
   );
@@ -709,6 +786,10 @@ export default function OAuthModal({
     setAuthData(null);
     setCallbackUrl("");
     setProjectId("");
+    // Re-auth prefills the stored client ID; the secret always starts blank.
+    const initialCredentials = initialCustomClientCredentials(reauthConnection);
+    setCustomClientId(initialCredentials.clientId);
+    setCustomClientSecret(initialCredentials.clientSecret);
     setError(null);
     setIsDeviceCode(false);
     setDeviceData(null);
@@ -717,8 +798,21 @@ export default function OAuthModal({
       setStep("gitlab-duo-setup");
       return;
     }
+    // Extension config steps always start at the config step, even when prefilled.
+    if (CustomConfigStep) {
+      setStep(`${provider}-config`);
+      return;
+    }
     if (!startsInPasteMode) startOAuthFlow();
-  }, [isOpen, provider, startOAuthFlow]);
+  }, [
+    isOpen,
+    provider,
+    startOAuthFlow,
+    reauthConnection,
+    CustomConfigStep,
+    setCustomClientId,
+    setCustomClientSecret,
+  ]);
 
   // Listen for OAuth callback via multiple methods
   useEffect(() => {
@@ -769,7 +863,9 @@ export default function OAuthModal({
       const payload = event.data?.data;
       const hasMatchingState = !!authData?.state && payload?.state === authData.state;
       const isGoogleLoopbackRelay =
-        GOOGLE_OAUTH_PROVIDERS.has(provider) && isLoopbackOrigin && hasMatchingState;
+        (isGoogleOAuthProvider(provider) || requiresLoopbackCallback(provider)) &&
+        isLoopbackOrigin &&
+        hasMatchingState;
 
       if (
         event.origin !== window.location.origin &&
@@ -971,8 +1067,10 @@ export default function OAuthModal({
 
   const handleClose = useCallback(() => {
     invalidateDeviceFlow();
+    setCustomClientId("");
+    setCustomClientSecret("");
     onClose();
-  }, [invalidateDeviceFlow, onClose]);
+  }, [invalidateDeviceFlow, onClose, setCustomClientId, setCustomClientSecret]);
 
   const handlePasteMode = useCallback(() => {
     invalidateDeviceFlow();
@@ -1089,6 +1187,22 @@ export default function OAuthModal({
               />
             )}
 
+            {/* Extension-provided config step (none in public builds) */}
+            {CustomConfigStep && step === `${provider}-config` && (
+              <CustomConfigStep
+                provider={provider}
+                isReauth={Boolean(reauthConnection?.id)}
+                clientId={customClientId}
+                setClientId={setCustomClientId}
+                clientSecret={customClientSecret}
+                setClientSecret={setCustomClientSecret}
+                error={error}
+                setError={setError}
+                startOAuthFlow={() => void startOAuthFlow()}
+                onClose={handleClose}
+              />
+            )}
+
             {provider === "gitlab-duo" && step === "gitlab-duo-setup" && (
               <GitlabDuoSetupStep onContinue={() => void startOAuthFlow()} onClose={handleClose} />
             )}
@@ -1117,13 +1231,17 @@ export default function OAuthModal({
             {step === "input" && !isDeviceCode && (
               <OAuthManualInputPanel
                 provider={provider}
-                isGoogleOAuth={GOOGLE_OAUTH_PROVIDERS.has(provider)}
+                isGoogleOAuth={isGoogleOAuthProvider(provider)}
                 isTrueLocalhost={isTrueLocalhost}
                 isCodeAssistPaste={isCodeAssistPasteRedirect(authData?.redirectUri)}
                 googleHint={
-                  GOOGLE_OAUTH_PROVIDERS.has(provider) &&
+                  isGoogleOAuthProvider(provider) &&
                   !isCodeAssistPasteRedirect(authData?.redirectUri)
-                    ? buildGoogleLoopbackHint(provider, loopbackLocation)
+                    ? buildGoogleLoopbackHint(
+                        provider,
+                        loopbackLocation,
+                        requiresLoopbackCallback(provider) ? LOOPBACK_CALLBACK_PATH : undefined
+                      )
                     : null
                 }
                 authUrl={typeof authData?.authUrl === "string" ? authData.authUrl : ""}
@@ -1179,6 +1297,14 @@ export default function OAuthModal({
               setError(null);
               setStep("gitlab-duo-setup");
             }}
+            onReturnToConfig={
+              CustomConfigStep
+                ? () => {
+                    setError(null);
+                    setStep(`${provider}-config`);
+                  }
+                : undefined
+            }
             onTryAgain={() => void startOAuthFlow()}
             onClose={handleClose}
           />

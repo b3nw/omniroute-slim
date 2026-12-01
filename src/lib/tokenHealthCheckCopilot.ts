@@ -12,6 +12,7 @@
 
 import { getProviderConnectionById, updateProviderConnection } from "@/lib/db/providers";
 import { refreshCopilotToken } from "@omniroute/open-sse/services/tokenRefresh.ts";
+import { parseTokenExpiryMs } from "@/lib/tokenHealthCheckExpiry";
 
 type HealthCheckLogger = {
   info: (tag: string, msg: string) => void;
@@ -52,14 +53,8 @@ export async function refreshGithubCopilotSubTokenIfNeeded(params: {
   const copilotExpiresAtRaw =
     latestConn.providerSpecificData?.copilotTokenExpiresAt ??
     conn.providerSpecificData?.copilotTokenExpiresAt;
-  const copilotExpiresAtMs =
-    typeof copilotExpiresAtRaw === "number" && copilotExpiresAtRaw < 1e12
-      ? copilotExpiresAtRaw * 1000 // Unix seconds → ms
-      : typeof copilotExpiresAtRaw === "string"
-        ? new Date(copilotExpiresAtRaw).getTime()
-        : typeof copilotExpiresAtRaw === "number"
-          ? copilotExpiresAtRaw
-          : 0;
+  // Unix seconds, Unix ms, numeric TEXT or ISO-8601; 0 when unusable.
+  const copilotExpiresAtMs = parseTokenExpiryMs(copilotExpiresAtRaw);
 
   const copilotAboutToExpire =
     !copilotExpiresAtMs || copilotExpiresAtMs - Date.now() < 5 * 60 * 1000;

@@ -4,6 +4,8 @@ export const MIN_REQUEST_BODY_LIMIT_MB = 1;
 export const MAX_REQUEST_BODY_LIMIT_MB = 500;
 export const DEFAULT_REQUEST_BODY_LIMIT_BYTES =
   DEFAULT_REQUEST_BODY_LIMIT_MB * REQUEST_BODY_BYTES_PER_MB;
+/** POST /v1/decisions: Gemini Decisions multimodal uploads (base64 media) up to 145 MiB. */
+export const MAX_DECISIONS_BODY_BYTES = 145 * REQUEST_BODY_BYTES_PER_MB;
 
 export function normalizeRequestBodyLimitMb(value: unknown): number | null {
   const parsed =

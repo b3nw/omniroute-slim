@@ -7,7 +7,9 @@
       "title": "Per-connection allowedModels allowlist",
       "description": "Provider connections can restrict which models they serve; requests for models outside the allowlist skip that connection.",
       "upstream": "absent",
-      "since": { "main": "90a8db58" },
+      "since": {
+        "main": "90a8db58"
+      },
       "surfaces": ["provider.connection.allowedModels", "ui:EditConnectionModal"],
       "flags": [],
       "verify": [
@@ -21,7 +23,9 @@
       "title": "Antigravity App/Hub identity + Argon tiers",
       "description": "Antigravity requests present the App (Hub) client identity instead of the retired IDE profile; adds the Gemini 4 Argon tiers.",
       "upstream": "absent",
-      "since": { "dev": "8087fd68" },
+      "since": {
+        "dev": "8087fd68"
+      },
       "surfaces": ["provider.antigravity.clientProfile", "userAgent"],
       "flags": [],
       "verify": [
@@ -35,7 +39,10 @@
       "title": "OpenCode free-tier fingerprint + Bearer public",
       "description": "OpenCode free-tier requests carry the native opencode v2 header/request deltas and the anonymous public Bearer.",
       "upstream": "imported#15322",
-      "since": { "prod": "c1758d0b", "dev": "d29e9f26" },
+      "since": {
+        "prod": "c1758d0b",
+        "dev": "d29e9f26"
+      },
       "surfaces": ["headers.x-opencode-*", "auth.anon-bearer"],
       "flags": [],
       "verify": [
@@ -48,7 +55,9 @@
       "title": "Call-log in-memory dedupe correlation fallback",
       "description": "The call-logs API de-duplicates in-memory and persisted entries for the same request, falling back to correlation matching when ids differ.",
       "upstream": "unknown",
-      "since": { "prod": "008082e7" },
+      "since": {
+        "prod": "008082e7"
+      },
       "surfaces": ["api:/api/usage/call-logs", "lib/usage/completedRequestDetails"],
       "flags": [],
       "verify": ["tests/unit/call-logs-inmemory-dedupe.test.ts"]
@@ -58,7 +67,9 @@
       "title": "Oversized call-log artifact prompt preview",
       "description": "Retain up to CALL_LOG_ARTIFACT_PREVIEW_KB (default 8 KiB) of prompt and response preview and real error text in oversized call-log artifacts instead of wholesale omission.",
       "upstream": "absent",
-      "since": { "dev": "6ca1a9c9" },
+      "since": {
+        "dev": "6ca1a9c9"
+      },
       "surfaces": ["lib/usage/callLogArtifacts", "ui:RequestLoggerDetail"],
       "flags": [],
       "verify": ["tests/unit/call-log-artifact-preview.test.ts"]
@@ -68,7 +79,9 @@
       "title": "OmniRoute v3.8.52 Phase A core upgrades",
       "description": "Upstream v3.8.52 Phase A imports across 6 lanes: security/auth, SSE safety latch, Opus 5.5 / Codex GPT-6 specs, typed StrategyTraits, call-log last-used usage, and dashboard timeline.",
       "upstream": "imported#3.8.52",
-      "since": { "dev": "9453d225" },
+      "since": {
+        "dev": "9453d225"
+      },
       "surfaces": ["auth", "sse", "providers", "combos", "usage", "dashboard"],
       "flags": [],
       "verify": [
@@ -78,6 +91,422 @@
         "tests/unit/cc-discovery-alias-resolve.test.ts",
         "tests/unit/usage-analytics-route.test.ts",
         "tests/unit/test-all-route-skipped.test.ts"
+      ]
+    },
+    {
+      "id": "inferx-credit-monitor",
+      "title": "InferX session-cookie credit monitoring",
+      "description": "Informational InferX account credit balance monitoring in the Usage dashboard using session-cookie authenticated billing-summary.",
+      "upstream": "absent",
+      "since": {
+        "dev": "00f25041"
+      },
+      "surfaces": ["usage:inferx", "open-sse/services/usage/inferx", "ui:QuotaCard"],
+      "flags": [],
+      "verify": ["tests/unit/inferx-credit-monitor.test.ts"]
+    },
+    {
+      "id": "kilocode-credit-monitor",
+      "title": "Kilo Code OAuth credit monitoring",
+      "description": "Informational Kilo Code account credit balance monitoring in the Usage dashboard using the OAuth bearer token against api.kilo.ai/api/profile/balance.",
+      "upstream": "absent",
+      "since": {
+        "dev": "2293b325"
+      },
+      "surfaces": ["usage:kilocode", "open-sse/services/usage/kilocode", "ui:QuotaCard"],
+      "flags": [],
+      "verify": ["tests/unit/kilocode-credit-monitor.test.ts"]
+    },
+    {
+      "id": "mistral-vibe-quota-monitor",
+      "title": "Mistral Vibe and subscription quota monitoring",
+      "description": "Informational Mistral Vibe Code and API Studio monthly budget plus plan monitoring in the Usage dashboard using the connection API key against api.mistral.ai/v1/billing/budget and /v1/billing/subscription (multi-currency, PAYG overage, Team/Enterprise RBAC), with Kong per-minute rate-limit header aliases for passive pacing.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "usage:mistral",
+        "open-sse/services/usage/mistral",
+        "open-sse/services/rateLimitManager/headers",
+        "ui:QuotaCard"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/mistral-quota-monitor.test.ts",
+        "tests/unit/mistral-quota-cache-refresh.test.ts"
+      ]
+    },
+    {
+      "id": "modular-provider-extensions",
+      "title": "Modular provider extension points and custom modal step hooks",
+      "description": "Generic provider extension hooks on RegistryEntry, static fallback stub barrels across open-sse and src/extensions, per-flow OAuth client credentials from extension config steps (reused from the stored connection on re-auth), PKCE loopback callback-server support for extension providers, and auth-type-scoped edit-connection fields.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "open-sse/config/providers/shared",
+        "open-sse/extensions",
+        "src/extensions",
+        "api:/api/oauth/[provider]/[action]",
+        "ui:OAuthModal",
+        "ui:EditConnectionModal"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/core-extension-hooks.test.ts",
+        "tests/unit/edit-connection-modal-extension.test.ts",
+        "tests/unit/oauth-server-host.test.ts",
+        "tests/unit/oauth-extension-parity.test.ts"
+      ]
+    },
+    {
+      "id": "combo-nonstreaming-target-timeout",
+      "title": "Per-target non-streaming completion timeout for combos",
+      "description": "Optional nonStreamingTargetTimeoutMs combo config field bounding total per-target completion time on buffered stream:false dispatches after startup targetTimeoutMs disarms on first SSE/NDJSON chunk, returning 504 combo_target_timeout for clean intra-request failover.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "combo.config.nonStreamingTargetTimeoutMs",
+        "open-sse/services/combo/targetTimeoutRunner",
+        "open-sse/services/comboConfig"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/combo-nonstreaming-target-timeout.test.ts",
+        "tests/unit/combo-config.test.ts"
+      ]
+    },
+    {
+      "id": "codex-external-link-24h",
+      "title": "24-hour Codex external connection link",
+      "description": "Single-use external Codex connection links (device-flow tickets) stay valid for 24 hours instead of 15 minutes, decoupled from the upstream device-code expiry; the external-link modal copy is updated across the Tier-1 locales.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": ["src/lib/oauth/deviceFlowTickets", "ui:ExternalLinkModal"],
+      "flags": [],
+      "verify": ["tests/unit/codex-device-flow-tickets.test.ts"]
+    },
+    {
+      "id": "gemini-cli-504-reliability",
+      "title": "Gemini CLI 504 reliability and combo timeout failover hardening",
+      "description": "Non-streaming SSE collection with explicit deadlines, promptCacheAffinityMaxPerTarget capping, combo global-timeout 504 diagnostics, 2-strike timeout pin eviction with per-connection timeout demotion, bounded timeout-only rotation for standalone requests, idle pooled-connection split retries, and a Gemini 3 minimal-thinking clamp for models that reject it.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "open-sse/executors/geminiCli",
+        "open-sse/executors/antigravity/sseCollect",
+        "open-sse/services/combo/connectionTimeoutHealth",
+        "open-sse/services/combo/promptCacheAffinity",
+        "src/sse/handlers/postDispatchTimeoutAction",
+        "combo.config.promptCacheAffinityMaxPerTarget"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/gemini-cli-504-reliability.test.ts",
+        "tests/unit/flash-lite-combo-failover-fixes.test.ts"
+      ]
+    },
+    {
+      "id": "logs-persistent-filters",
+      "title": "Persistent visibility filters on /dashboard/logs",
+      "description": "localStorage-backed Hide internal (model-sync, connection-test, model-test, combo-test; default on), Hide embeddings and per-category hiding on /dashboard/logs, filtered server-side with SQL/in-memory parity via hideInternal and excludeCategories on GET /api/usage/call-logs. Internal test rows are tagged through AsyncLocalStorage plus a process-secret loopback token so external callers cannot hide their own traffic.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "api:/api/usage/call-logs?hideInternal&excludeCategories",
+        "ui:RequestLoggerFilterLayer",
+        "src/lib/usage/callLogs/classification",
+        "src/lib/usage/callLogRequestTypeContext",
+        "localStorage:omniroute:logs:persistentFilters:v1"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/call-logs-persistent-filters.test.ts",
+        "tests/unit/request-logger-preferences.test.ts"
+      ]
+    },
+    {
+      "id": "v1beta-agy-compat",
+      "title": "Native Gemini /v1beta compatibility for agy and @google/genai",
+      "description": "/v1beta/models/{model}:{action} parses multi-segment and models/-prefixed model ids safely (501 for unimplemented RPCs) and keeps OpenAI-format detection for antigravity ids; native thinkingConfig, generation/response-format fields, toolConfig, media parts, thoughts, thought signatures and functionResponse turns survive the OpenAI pivot to Gemini, Gemini CLI and Antigravity targets and back.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "route:/v1beta/models/[...path]",
+        "src/shared/validation/schemas/gemini",
+        "open-sse/services/provider.detectFormatFromEndpoint",
+        "open-sse/translator/helpers/geminiV1betaHints",
+        "open-sse/translator/helpers/geminiThinkingAdaptation",
+        "open-sse/translator/helpers/dataUri",
+        "open-sse/translator/helpers/geminiSchemaToJsonSchema",
+        "open-sse/translator/request/openai-to-gemini",
+        "open-sse/translator/request/geminiCli",
+        "open-sse/translator/response/openai-to-gemini-sse",
+        "open-sse/executors/antigravity"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/v1beta-model-path-parser.test.ts",
+        "tests/unit/v1beta-agy-parity.test.ts",
+        "tests/unit/v1beta-agy-parity-response.test.ts",
+        "tests/unit/v1beta-agy-parity-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r2-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r3-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r4-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r5-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r6-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r7-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r8-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r9-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r10-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r11-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r12-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r13-remediation.test.ts",
+        "tests/unit/v1beta-agy-parity-r14-remediation.test.ts"
+      ]
+    },
+    {
+      "id": "v3853-a-group-imports",
+      "title": "OmniRoute v3.8.53 A-group imports",
+      "description": "Upstream v3.8.53 A-group: OpenCode Go Kimi K3.1 Pro, Nimble Lite search cost, Grok Web 4.7 labels, Mistral Devstral retirement, CC Sonnet 5.5 pricing; remote callers can no longer make provider validation spawn the Auggie/Qoder CLIs; fetch-timeout errors no longer echo query-string credentials; public-only outbound fetch refuses names resolving to reserved ranges; pinned combo embedding dimensions; Gemini merged tool-result turns keep functionResponse parts last.",
+      "upstream": "imported#3.8.53",
+      "since": {},
+      "surfaces": [
+        "providers",
+        "pricing",
+        "search",
+        "provider.validation.allowLocalSpawn",
+        "network.safeOutboundFetch",
+        "embeddings",
+        "translator",
+        "proxySubscription",
+        "usage"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/opencode-go-kimi-k3.1-pro-5147.test.ts",
+        "tests/unit/search-nimble-cost.test.ts",
+        "tests/unit/grok-web-labels-17963.test.ts",
+        "tests/unit/mistral-devstral-retired-18755.test.ts",
+        "tests/unit/pricing-cc-claude-5-5.test.ts",
+        "tests/unit/auggie-validation-local-spawn.test.ts",
+        "tests/unit/qoder-pat-validation-local-spawn.test.ts",
+        "tests/unit/provider-models-upstream-unreachable-4843.test.ts",
+        "tests/unit/synced-effort-suffix-learned-validation.test.ts",
+        "tests/unit/proxySubscription.defaultPorts.test.ts",
+        "tests/unit/call-log-artifact-worker-exit.test.ts",
+        "tests/unit/private-host-reserved-ranges.test.ts",
+        "tests/unit/embeddings-combo-pinned-dimensions.test.ts",
+        "tests/unit/responses-gemini-developer-instructions.test.ts"
+      ]
+    },
+    {
+      "id": "embeddings-combo-metadata-attribution",
+      "title": "Embeddings combo metadata attribution",
+      "description": "POST /v1/embeddings combo requests keep the client's requested model, combo name, step, execution key and one shared correlation id on every attempt in call_logs and artifact summaries; usage_history records failed and winning attempts with the combo strategy; exhausted or dimension-conflict combos and pre-dispatch rejections write a rejected-request row; responses carry X-Correlation-Id, X-OmniRoute-Selected-Connection-Id and the X-OmniRoute-Decision strategy; the logs Combo filter (combo=1) matches every combo in both SQL and in-memory rows.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "route:/v1/embeddings",
+        "route:/v1/providers/[provider]/embeddings",
+        "src/lib/embeddings/service",
+        "src/lib/embeddings/attribution",
+        "open-sse/handlers/embeddings",
+        "src/sse/handlers/rejectedRequestUsage",
+        "api:/api/usage/call-logs?combo",
+        "src/lib/usage/callLogs/classification",
+        "headers:X-Correlation-Id"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/embeddings-combo-metadata-logging.test.ts",
+        "tests/unit/embeddings-combo-allowlist-scope.test.ts",
+        "tests/unit/embeddings-combo-abort-classification.test.ts",
+        "tests/unit/call-logs-row-filter.test.ts"
+      ]
+    },
+    {
+      "id": "gemini-web-argon",
+      "title": "Opt-in Gemini 4 Argon model support for gemini-web",
+      "description": "Adds opt-in gemini-4-argon (gweb/gemini-4-argon) registration in the gemini-web provider catalog and fail-closed UI mode selection verification behind OMNIROUTE_GEMINI_WEB_ARGON_ENABLED=1 (or true/yes), preserving Slim's pre-browser reasoning_effort guard.",
+      "upstream": "imported#16573",
+      "since": {},
+      "surfaces": [
+        "open-sse/config/providers/registry/gemini/web",
+        "open-sse/executors/gemini-web",
+        "open-sse/executors/gemini-web/modeSelection"
+      ],
+      "flags": [],
+      "verify": ["tests/unit/gemini-web.test.ts", "tests/unit/gemini-web-argon-16573.test.ts"]
+    },
+    {
+      "id": "docker-model-runner-discovery-defaults",
+      "title": "Docker Model Runner discovery defaults and keyless embeddings",
+      "description": "Uses registered local-provider base URLs for model discovery and synchronized embedding routes, aligns Docker Model Runner's default with http://localhost:12434/engines/v1, and accepts keyless DMR embedding requests while forwarding configured credentials, honoring capability checks, and preserving Slim auth/allowlist gates.",
+      "upstream": "imported#16670",
+      "since": {},
+      "surfaces": [
+        "src/shared/constants/providers/local",
+        "src/shared/utils/localProviderBaseUrl",
+        "api:/api/providers/[id]/models",
+        "src/lib/embeddings/service",
+        "open-sse/handlers/embeddings",
+        "open-sse/executors/default"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/local-provider-base-url.test.ts",
+        "tests/unit/docker-model-runner-discovery-16670.test.ts"
+      ]
+    },
+    {
+      "id": "operator-error-rules-editor",
+      "title": "Dashboard editor and catch-all for operator error cooldown rules",
+      "description": "Adds optional status/match conditions on operator error cooldown rules, an opt-in per-provider catch-all cooldown default (providerErrorDefaults) that yields to longer upstream retry hints, and the Error cooldown rules editor card under Settings → Resilience.",
+      "upstream": "imported#16734",
+      "since": {},
+      "surfaces": [
+        "open-sse/config/providerErrorRules",
+        "open-sse/services/accountFallback",
+        "src/lib/config/runtimeSettings",
+        "src/shared/validation/settingsSchemas",
+        "ui:ProviderErrorRulesCard"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/provider-error-rules-operator.test.ts",
+        "tests/unit/operator-error-rules-cooldown-guard.test.ts",
+        "tests/unit/provider-error-rules-model.test.ts"
+      ]
+    },
+    {
+      "id": "cache-write-tier-diagnostics",
+      "title": "Cache-write token pricing tiers (5m / 1h) in usage and Cache Health",
+      "description": "Preserves provider-reported 5-minute and 1-hour cache-write tiers (usage.cache_creation) through streaming and non-streaming translation, stores them with call-log rows alongside an API-equivalent known-tier price estimate, and shows reported, unknown and invalid tiers in the Analytics Cache Health panel. Legacy combined-only counters stay an explicit unknown tier and existing quota/cost deductions are unchanged.",
+      "upstream": "imported#17307",
+      "since": {},
+      "surfaces": [
+        "open-sse/utils/cacheWriteUsage",
+        "open-sse/utils/usageTracking",
+        "open-sse/utils/stream",
+        "src/lib/usage/callLogs",
+        "src/lib/usage/cacheHealth",
+        "src/lib/usage/cacheWriteEstimate",
+        "ui:CacheHealthTab"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/cache-write-diagnostics.test.ts",
+        "tests/unit/cache-write-persistence.test.ts",
+        "tests/unit/cache-write-tiers.test.ts",
+        "tests/unit/cache-write-snapshots.test.ts",
+        "tests/unit/cache-write-r2-regressions.test.ts",
+        "tests/unit/db/cache-write-tiers-migration.test.ts"
+      ]
+    },
+    {
+      "id": "renderhour-provider",
+      "title": "RenderHour image, video and speech provider",
+      "description": "Adds RenderHour (renderhour.com) as one dual-auth provider card: an rh_… API key or a PKCE OAuth sign-in (rotating refresh tokens in their own refresh lane) routes renderhour/<model> image, video and text-to-speech requests through RenderHour's async upload → generation → poll job API.",
+      "upstream": "imported#18103",
+      "since": {},
+      "surfaces": [
+        "open-sse/config/providers/registry/renderhour/mediaModels",
+        "open-sse/handlers/mediaGeneration/renderhour",
+        "open-sse/handlers/imageGeneration/providers/renderhour",
+        "open-sse/handlers/videoGeneration/renderhourHandler",
+        "open-sse/handlers/renderhourSpeech",
+        "open-sse/services/tokenRefresh/providers/renderhour",
+        "src/lib/oauth/providers/renderhour",
+        "src/sse/services/mediaConnectionDispatch",
+        "ui:OAuthModal"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/renderhour-media-provider.test.ts",
+        "tests/unit/renderhour-media-routes.test.ts",
+        "tests/unit/renderhour-oauth-provider.test.ts"
+      ]
+    },
+    {
+      "id": "github-copilot-embeddings",
+      "title": "GitHub Copilot embeddings",
+      "description": "Serves github/text-embedding-3-small and github/text-embedding-ada-002 (gh/ alias) through api.githubcopilot.com/embeddings with the exchanged copilotToken (renewed or minted and persisted before dispatch), the Copilot identity headers, and string input wrapped into a one-element array.",
+      "upstream": "imported#18291",
+      "since": {},
+      "surfaces": [
+        "open-sse/config/embeddingRegistry",
+        "open-sse/handlers/embeddings",
+        "src/lib/embeddings/copilotToken",
+        "src/lib/embeddings/service",
+        "route:/v1/providers/[provider]/embeddings"
+      ],
+      "flags": [],
+      "verify": ["tests/unit/embeddings-github-copilot.test.ts"]
+    },
+    {
+      "id": "grok-cli-catalog-refresh",
+      "title": "Grok CLI catalog refresh",
+      "description": "The grok-cli static catalog lists grok-4.7-build-fast (500k window, low–xhigh efforts) and grok-code-fast-1; GrokCliExecutor and Grok Build discovery forward a model's registry-declared efforts (xhigh on grok-4.7-build-fast) while undeclared models keep the low/medium/high baseline.",
+      "upstream": "imported#18318",
+      "since": {},
+      "surfaces": [
+        "open-sse/config/providers/registry/grok-cli",
+        "open-sse/executors/grok-cli",
+        "src/app/api/providers/[id]/models/discovery/providerModelsConfig"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/grok-cli-unadvertised-models-5134.test.ts",
+        "tests/unit/grok-cli-responses-compat.test.ts",
+        "tests/unit/grok-cli-reasoning-strip-6288.test.ts"
+      ]
+    },
+    {
+      "id": "compatible-free-only-import",
+      "title": "Free-only model import on OpenAI/Anthropic-compatible nodes",
+      "description": "The \"Import only free models\" connection option also applies to OpenAI/Anthropic-compatible nodes, keeping only models the endpoint's own /models list marks as free with no paid signal. Positive discovery prices and explicit paid flags veto free catalog entries on every provider; retired free grants were removed from the catalog while Slim's fingerprinted OpenCode free offers are kept.",
+      "upstream": "imported#18320",
+      "since": {},
+      "surfaces": [
+        "src/shared/utils/freeModels",
+        "src/lib/providerModels/modelDiscovery",
+        "open-sse/config/freeModelCatalog",
+        "ui:AddApiKeyModal",
+        "ui:EditConnectionModal"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/free-models-import-compatible.test.ts",
+        "tests/unit/free-models-paid-veto-17028.test.ts",
+        "tests/unit/free-catalog-retired-offers-17028.test.ts",
+        "tests/unit/sync-models-free-only-empty-18320.test.ts"
+      ]
+    },
+    {
+      "id": "chatgpt-siwc-provider",
+      "title": "Official Sign in with ChatGPT provider",
+      "description": "Adds the official \"Sign in with ChatGPT\" provider (chatgpt), separate from codex: dynamic registration with PKCE and a pasted loopback callback, RS256-pinned ID-token verification, live per-registration model discovery, inference through the public Responses API, and refresh that honors earliest_refresh_at. Routing fails closed to the registration whose synced catalog advertises the model, and the ChatGPT listing never inherits Cursor auto* aliases.",
+      "upstream": "imported#15201",
+      "since": {},
+      "surfaces": [
+        "open-sse/executors/chatgpt",
+        "open-sse/services/tokenRefresh/providers/chatgpt",
+        "src/lib/oauth/chatgptProtocol",
+        "src/lib/providerModels/chatgptDiscovery",
+        "src/sse/services/chatgptInventory",
+        "route:/api/oauth/chatgpt/session",
+        "route:/api/usage/local-summary",
+        "ui:ChatGptOAuthModal"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/chatgpt-siwc.test.ts",
+        "tests/unit/chatgpt-siwc-lifecycle-contract-15201.test.ts",
+        "tests/unit/chatgpt-siwc-r2-remediation-15201.test.ts",
+        "tests/unit/chatgpt-siwc-reauth-race-15201.test.ts",
+        "tests/unit/chatgpt-base-executor-reauth-race-15201.test.ts",
+        "tests/unit/chatgpt-account-routing.test.ts",
+        "tests/unit/chatgpt-manual-callback.test.ts",
+        "tests/unit/connection-local-usage.test.ts"
       ]
     }
   ]

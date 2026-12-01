@@ -8,6 +8,10 @@ export const geminiProvider: RegistryEntry = {
   executor: "default",
   baseUrl: "https://generativelanguage.googleapis.com/v1beta/models",
   urlBuilder: buildGeminiGenerateContentUrl,
+  // Flash-lite stream:false calls can stall far longer than a combo target timeout
+  // before the first byte; forcing upstream SSE lets the first chunk disarm it.
+  // A connection-level providerSpecificData.forceStream=false still opts out.
+  forceStream: true,
   authType: "apikey",
   authHeader: "x-goog-api-key",
   defaultContextLength: 1048576,

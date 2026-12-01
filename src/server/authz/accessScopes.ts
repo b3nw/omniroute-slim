@@ -34,6 +34,9 @@ export const ADMIN_SCOPE_PREFIXES: readonly string[] = [
 export const ADMIN_MUTATION_PREFIXES: readonly string[] = [
   "/api/providers", // POST add provider / rotate key = admin; GET status = read
   "/api/cli-tools/apply", // writes config onto the host filesystem
+  // Importing a key can attach the `manage` scope (full management access), so a
+  // delegated `write` token must not reach it.
+  "/api/keys/import",
 ];
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);

@@ -1,4 +1,5 @@
 import { SEARCH_PROVIDERS } from "../config/searchRegistry.ts";
+import { isDecisionsOnlyProvider } from "../config/decisionsProviders.ts";
 import { assertMicrosoftDesignerWebProviderAvailable } from "@/shared/constants/designerWebRetirement";
 import { assertRuntimeProviderAvailable } from "@/shared/constants/providerRetirement";
 import { assertCommonChatGptWebProviderAvailable } from "@/shared/constants/chatgptWebRetirement";
@@ -36,6 +37,7 @@ const lazyExecutors: Record<string, () => Promise<BaseExecutor>> = {
   "amazon-q": () => import("./kiro.ts").then((m) => new m.KiroExecutor("amazon-q")),
   bedrock: () => import("./bedrock.ts").then((m) => new m.BedrockExecutor()),
   codex: () => import("./codex.ts").then((m) => new m.CodexExecutor()),
+  chatgpt: () => import("./chatgpt.ts").then((m) => new m.ChatGptExecutor()),
   "codex-app-server": () =>
     import("./codex-app-server.ts").then(
       (m) => new m.CodexAppServerExecutor({}, "codex-app-server")
@@ -149,6 +151,7 @@ const lazyExecutors: Record<string, () => Promise<BaseExecutor>> = {
     import("./kimi.ts").then((m) => new m.KimiExecutor("kimi-coding-apikey")), // Legacy alias
   "kimi-coding": () => import("./kimi.ts").then((m) => new m.KimiExecutor()), // Alias
   moonshot: () => import("./moonshot.ts").then((m) => new m.MoonshotExecutor()),
+  "mistral-vibe": () => import("./mistralVibe.ts").then((m) => new m.MistralVibeExecutor()),
   kimi: () => import("./moonshot.ts").then((m) => new m.MoonshotExecutor("kimi")), // Hidden legacy Moonshot provider id
   cheaperinference: () =>
     import("./cheaperinference.ts").then((m) => new m.CheaperInferenceExecutor()),
@@ -232,6 +235,15 @@ export async function getExecutor(provider: string): Promise<BaseExecutor> {
   if (CHAT_UNSUPPORTED_SEARCH_PROVIDERS.has(provider)) {
     const err = new Error(
       `Provider "${provider}" is a search provider and does not support chat completions; use the /v1/search endpoint instead.`
+    );
+    (err as Error & { status?: number }).status = 400;
+    throw err;
+  }
+  // #14498 — decisions-only providers (TypeSafe Jev) register for credentials,
+  // pricing and discovery but have no chat shape; dispatch is POST /v1/systemone.
+  if (isDecisionsOnlyProvider(provider)) {
+    const err = new Error(
+      `Provider "${provider}" is a System One decisions provider and does not support chat completions; use the /v1/systemone endpoint instead.`
     );
     (err as Error & { status?: number }).status = 400;
     throw err;

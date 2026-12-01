@@ -140,6 +140,7 @@ interface ApiKey {
   usageLimitEnabled?: boolean;
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
+  fiveHourUsageLimitUsd?: number | null;
   allowedQuotas?: string[] | null;
   createdAt: string;
 }
@@ -787,6 +788,7 @@ export default function ApiManagerPageClient() {
     usageLimitEnabled: boolean,
     dailyUsageLimitUsd: number | null,
     weeklyUsageLimitUsd: number | null,
+    fiveHourUsageLimitUsd: number | null,
     blockedModels: string[],
     chaosModeEnabled: boolean,
     modelAccessMode: "all" | "restricted"
@@ -862,6 +864,7 @@ export default function ApiManagerPageClient() {
           usageLimitEnabled,
           dailyUsageLimitUsd,
           weeklyUsageLimitUsd,
+          fiveHourUsageLimitUsd,
           chaosModeEnabled,
         }),
       });
@@ -1694,6 +1697,7 @@ const PermissionsModal = memo(function PermissionsModal({
     usageLimitEnabled: boolean,
     dailyUsageLimitUsd: number | null,
     weeklyUsageLimitUsd: number | null,
+    fiveHourUsageLimitUsd: number | null,
     blockedModels: string[],
     chaosModeEnabled: boolean,
     modelAccessMode: "all" | "restricted"
@@ -1806,6 +1810,11 @@ const PermissionsModal = memo(function PermissionsModal({
   const [weeklyUsageLimitUsd, setWeeklyUsageLimitUsd] = useState(
     typeof apiKey?.weeklyUsageLimitUsd === "number" && apiKey.weeklyUsageLimitUsd > 0
       ? String(apiKey.weeklyUsageLimitUsd)
+      : ""
+  );
+  const [fiveHourUsageLimitUsd, setFiveHourUsageLimitUsd] = useState(
+    typeof apiKey?.fiveHourUsageLimitUsd === "number" && apiKey.fiveHourUsageLimitUsd > 0
+      ? String(apiKey.fiveHourUsageLimitUsd)
       : ""
   );
   const getModelDisplayName = useCallback(
@@ -1992,6 +2001,7 @@ const PermissionsModal = memo(function PermissionsModal({
       usageLimitEnabled,
       parseUsdLimitInput(dailyUsageLimitUsd),
       parseUsdLimitInput(weeklyUsageLimitUsd),
+      parseUsdLimitInput(fiveHourUsageLimitUsd),
       blockedModels,
       chaosModeEnabled,
       modelAccess.modelAccessMode
@@ -2031,6 +2041,7 @@ const PermissionsModal = memo(function PermissionsModal({
     usageLimitEnabled,
     dailyUsageLimitUsd,
     weeklyUsageLimitUsd,
+    fiveHourUsageLimitUsd,
     parseUsdLimitInput,
     blockedClaudeCodeFamilies,
     initialBlockedModels,
@@ -2634,11 +2645,13 @@ const PermissionsModal = memo(function PermissionsModal({
             enabled={usageLimitEnabled}
             dailyLimitUsd={dailyUsageLimitUsd}
             weeklyLimitUsd={weeklyUsageLimitUsd}
+            fiveHourLimitUsd={fiveHourUsageLimitUsd}
             enabledLabel={tc("enabled")}
             disabledLabel={tc("disabled")}
             onEnabledChange={setUsageLimitEnabled}
             onDailyLimitUsdChange={setDailyUsageLimitUsd}
             onWeeklyLimitUsdChange={setWeeklyUsageLimitUsd}
+            onFiveHourLimitUsdChange={setFiveHourUsageLimitUsd}
           />
         </div>
 

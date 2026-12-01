@@ -1,13 +1,22 @@
 import { z } from "zod";
 import {
   getSyncedAvailableModelsForConnection,
+  persistSyncedModelsWithDefaultHiddenSync,
   replaceSyncedAvailableModelsForConnection,
   type SyncedAvailableModel,
 } from "@/lib/db/models";
+import { getSettings } from "@/lib/db/settings";
+import { resolveProviderId } from "@/shared/constants/providers";
 import { CANONICAL_EFFORT_VALUES } from "@/shared/reasoning/effortStandardization";
 import { isObsoleteKiroModelAlias } from "@omniroute/open-sse/services/kiroModels.ts";
 import { filterSelectableModels } from "@omniroute/open-sse/services/modelLifecycle.ts";
+import { isCompatibleFreeImportProvider } from "@/shared/utils/freeModels";
 import { hasPayloadFreeEvidence, hasPayloadPaidEvidence } from "@/shared/utils/payloadFreeEvidence";
+import {
+  builtInCatalogModelIds,
+  getProviderStorageKeys,
+  isProviderDefaultHiddenModelsEnabled,
+} from "./defaultHiddenModels";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -329,12 +338,19 @@ export function normalizeDiscoveredModels(
     // models reached the catalog with no vision flag and vision-capable models
     // (which work at request time) showed up as non-vision after import.
     const supportsVision = detectVisionInput(record);
-    // #17121: SiliconFlow free-only sync depends on live economics. Persist the
-    // payload's own verdict so the cache round trip cannot drop a paid veto (which
-    // would let a :free suffix or the static catalog grant access again).
-    const isSiliconFlow = providerId === "siliconflow";
-    const explicitlyPaid = isSiliconFlow && hasPayloadPaidEvidence(record);
-    const isFree = isSiliconFlow && !explicitlyPaid && hasPayloadFreeEvidence({ ...record, id });
+    // #17121/#17028: persist the payload's own paid verdict for every provider so the
+    // cache round trip cannot drop the veto (which would let a :free suffix or the
+    // static catalog grant access again). SiliconFlow and compatible nodes (#18320)
+    // judge free-only imports by payload evidence alone, so their free verdict persists too.
+    const payloadFreeVerdict =
+      providerId === "siliconflow" || isCompatibleFreeImportProvider(providerId);
+    const explicitlyPaid =
+      hasPayloadPaidEvidence(record) ||
+      (isCompatibleFreeImportProvider(providerId) &&
+        typeof record.tier === "string" &&
+        record.tier.trim().toLowerCase() === "paid");
+    const isFree =
+      payloadFreeVerdict && !explicitlyPaid && hasPayloadFreeEvidence({ ...record, id });
 
     deduped.set(id, {
       id,
@@ -381,19 +397,41 @@ export async function getCachedDiscoveredModels(
     : models;
 }
 
-export async function persistDiscoveredModels(
+/** Normalized, selectable discovery rows — what persistDiscoveredModels would store. */
+export function prepareSelectableDiscoveredModels(
   providerId: string,
-  connectionId: string,
   models: unknown
-): Promise<SyncedAvailableModel[]> {
+): SyncedAvailableModel[] {
   // #11088 (option 1): the synced store is endpoint-agnostic — images/embeddings
   // models must persist so per-connection endpoint routing (#11088) and the
   // /v1/models catalog can see them. Chat selectability is applied at read time
   // (auto-pool expansion, chat projections), not at write time.
-  const normalized = filterSelectableModels(
+  return filterSelectableModels(providerId, normalizeDiscoveredModels(models, providerId));
+}
+
+export const prepareDiscoveredModels = prepareSelectableDiscoveredModels;
+
+export async function persistDiscoveredModels(
+  providerId: string,
+  connectionId: string,
+  models: unknown,
+  options?: { skipDefaultHidden?: boolean }
+): Promise<SyncedAvailableModel[]> {
+  const normalized = prepareSelectableDiscoveredModels(providerId, models);
+  if (options?.skipDefaultHidden) {
+    await replaceSyncedAvailableModelsForConnection(providerId, connectionId, normalized);
+    return normalized;
+  }
+  const settings = (await getSettings()) as Record<string, unknown>;
+  const shouldDefaultHide = isProviderDefaultHiddenModelsEnabled(settings, providerId);
+  persistSyncedModelsWithDefaultHiddenSync({
     providerId,
-    normalizeDiscoveredModels(models, providerId)
-  );
-  await replaceSyncedAvailableModelsForConnection(providerId, connectionId, normalized);
+    connectionId,
+    canonicalId: resolveProviderId(providerId),
+    providerKeys: getProviderStorageKeys(providerId),
+    models: normalized,
+    shouldDefaultHide,
+    builtInIds: shouldDefaultHide ? builtInCatalogModelIds(providerId) : undefined,
+  });
   return normalized;
 }

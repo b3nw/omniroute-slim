@@ -3,6 +3,7 @@ import { getCachedProviderConnectionById } from "@/lib/db/readCache";
 import {
   deleteImportedCustomModels,
   deleteSyncedAvailableModelsForProvider,
+  getSyncedAvailableModels,
   getSyncedAvailableModelsForConnection,
 } from "@/lib/db/models";
 import { selectModelsForImport } from "@/shared/utils/freeModels";
@@ -10,6 +11,7 @@ import {
   importManagedModels,
   type ManagedModelImportMode,
 } from "@/lib/providerModels/managedModelImport";
+import { persistDiscoveredModels } from "@/lib/providerModels/modelDiscovery";
 import { saveCallLog } from "@/lib/usage/callLogs";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 import {
@@ -19,11 +21,11 @@ import {
   isModelSyncInternalRequest,
 } from "@/shared/services/modelSyncScheduler";
 import { providerUsesCuratedModelsOnly } from "@/lib/providers/modelListingCapability";
+import { isSelfHostedChatProvider } from "@/shared/constants/providers";
 import {
   fetchVolcPlanModels,
   providerToVolcPlanKind,
 } from "@/lib/providers/volcenginePlanModelDiscovery";
-import { replaceSyncedAvailableModelsForConnection } from "@/lib/db/models";
 import { GET as getProviderModels } from "../models/route";
 import { isDegradedDiscovery } from "./degradedLocalCatalog";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
@@ -355,15 +357,23 @@ export async function selfFetchWithRetry(
 // fetchProviderModelsForSync — private orchestrator (uses selfFetchWithRetry)
 // ---------------------------------------------------------------------------
 
-async function fetchProviderModelsForSync(request: Request, connectionId: string) {
+async function fetchProviderModelsForSync(
+  request: Request,
+  connectionId: string,
+  providerId?: string
+) {
   const safeOrigin = getModelSyncInternalBaseUrl();
   const modelsPath =
     `/api/providers/${encodeURIComponent(connectionId)}/models` +
     "?refresh=true&excludeCustom=true";
+  // #11088: self-hosted hosts persist every endpoint (embeddings/images too) and
+  // filter chat at read time; asking for the chat surface would strip them here.
   const headers = {
     cookie: request.headers.get("cookie") || "",
-    "x-omniroute-model-surface": "chat",
+    ...(isSelfHostedChatProvider(providerId) ? {} : { "x-omniroute-model-surface": "chat" }),
     ...buildModelSyncInternalHeaders(),
+    // /models only reads upstream; this route persists after its chat / free-only filtering.
+    "x-omniroute-sync-fetch-only": "1",
   };
 
   const targetUrl = `${safeOrigin}${modelsPath}`;
@@ -461,7 +471,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
         );
       }
       const previous = await getSyncedAvailableModelsForConnection(logProvider, id);
-      const synced = await replaceSyncedAvailableModelsForConnection(logProvider, id, discovered);
+      await persistDiscoveredModels(logProvider, id, discovered);
+      const synced = await getSyncedAvailableModels(logProvider);
       const prevIds = new Set(previous.map((m) => String(m.id)));
       const added = synced.filter((m) => !prevIds.has(String(m.id))).length;
       const removed = previous.filter(
@@ -525,8 +536,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       logProvider,
       id
     );
-
-    const modelsRes = await fetchProviderModelsForSync(request, id);
+    const modelsRes = await fetchProviderModelsForSync(request, id, logProvider);
 
     const duration = Date.now() - start;
     const { data: modelsData, parseError } = await readJsonResponse(modelsRes);
@@ -601,7 +611,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       );
     }
 
-    const allFetchedModels = modelsData.models || [];
+    // A successful explicit list (even `[]` or all-filtered) replaces this connection's
+    // synced rows; a payload without `models` keeps them.
+    const explicitModelsList = Array.isArray(modelsData.models) ? modelsData.models : null;
+    const allFetchedModels = explicitModelsList ?? [];
     const importFreeOnly = Boolean(
       (connection.providerSpecificData as Record<string, unknown> | undefined)?.importFreeModelsOnly
     );
@@ -625,10 +638,15 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
       fetchedModels,
       mode,
       previousSyncedAvailableModels: previousSyncedAvailableModelsForConnection,
+      clearSyncedOnEmpty: explicitModelsList !== null,
+      // #18320: when free-only filtering leaves zero qualifying models, clear this
+      // connection's synced catalog (and prune stale managed aliases in sync mode)
+      // instead of leaving prior or unfiltered paid rows routable.
+      clearSyncedModelsOnEmpty: importFreeOnly,
     });
 
     const effectiveAvailableModels =
-      discoveredModels.length > 0 ? discoveredModels : syncedAvailableModels;
+      discoveredModels.length > 0 || importFreeOnly ? discoveredModels : syncedAvailableModels;
     const modelChanges = summarizeModelChanges(
       previousSyncedAvailableModels,
       effectiveAvailableModels

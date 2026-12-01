@@ -25,7 +25,30 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { NextIntlClientProvider } from "next-intl";
 import ts from "typescript";
+
+const { default: QuotaCardGrid } =
+  await import("../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/QuotaCardGrid.tsx");
+const geminiAggregation = await import("../../src/shared/utils/geminiModelAggregation.ts");
+const { GEMINI_AI_STUDIO_QUOTA_SOURCE } =
+  await import("../../src/shared/utils/geminiAiStudioQuota.ts");
+
+const EN_MESSAGES = JSON.parse(
+  fs.readFileSync(new URL("../../src/i18n/messages/en.json", import.meta.url), "utf8")
+) as Record<string, unknown>;
+
+function renderGrid(element: React.ReactElement): string {
+  return renderToStaticMarkup(
+    React.createElement(
+      NextIntlClientProvider,
+      { locale: "en", timeZone: "UTC", messages: EN_MESSAGES },
+      element
+    )
+  );
+}
 
 const COMPONENT_PATH = path.resolve(
   import.meta.dirname,
@@ -161,4 +184,104 @@ test("QuotaCardGrid (#3520) — cards follow actual group width with a narrow-co
 test("QuotaCardGrid (#3520) — early-returns null when there are no connections", () => {
   const sourceText = fs.readFileSync(COMPONENT_PATH, "utf8");
   assert.match(sourceText, /if\s*\(\s*connections\.length\s*===\s*0\s*\)\s*return\s*null;/);
+});
+
+test("QuotaCardGrid — mixed Gemini pool renders model cards AND fallback QuotaCard for unrepresented errored/empty accounts in both full and compact layouts", () => {
+  const connections = [
+    {
+      id: "gem-ok",
+      provider: "gemini",
+      authType: "apikey",
+      name: "Healthy Gemini Key",
+      isActive: true,
+    },
+    {
+      id: "gem-err",
+      provider: "gemini",
+      authType: "apikey",
+      name: "Errored Gemini Key",
+      isActive: true,
+    },
+    {
+      id: "gem-empty",
+      provider: "gemini",
+      authType: "apikey",
+      name: "Empty Gemini Key",
+      isActive: false,
+    },
+  ];
+  const makeWin = (name: "rpm" | "tpm" | "rpd", used: number, total: number) => ({
+    name,
+    displayName: name.toUpperCase(),
+    model: "gemini-3.5-flash-lite",
+    used,
+    total,
+    remaining: Math.max(0, total - used),
+    remainingPercentage: ((total - used) / total) * 100,
+    resetAt: "2026-11-26T00:00:00.000Z",
+    unlimited: false,
+    fractionReported: true,
+    quotaSource: GEMINI_AI_STUDIO_QUOTA_SOURCE,
+  });
+  const quotaData = {
+    "gem-ok": {
+      plan: "Google AI Studio",
+      model: "gemini-3.5-flash-lite",
+      modelQuotas: {
+        "gemini-3.5-flash-lite": {
+          rpm: makeWin("rpm", 2, 15),
+          tpm: makeWin("tpm", 10_000, 250_000),
+          rpd: makeWin("rpd", 50, 500),
+        },
+      },
+      quotas: [makeWin("rpm", 2, 15), makeWin("tpm", 10_000, 250_000), makeWin("rpd", 50, 500)],
+    },
+    "gem-err": { quotas: [], message: null },
+    "gem-empty": { quotas: [], message: "Waiting for first snapshot" },
+  };
+  const errors = { "gem-ok": null, "gem-err": "HTTP 401: invalid API key", "gem-empty": null };
+
+  const cards = geminiAggregation.aggregateGeminiModelCards(connections, quotaData, { errors });
+  assert.equal(cards.length, 1);
+  const unrepresented = geminiAggregation.getUnrepresentedGeminiConnections(connections, cards);
+  assert.deepEqual(
+    unrepresented.map((c: { id: string }) => c.id),
+    ["gem-err", "gem-empty"]
+  );
+
+  for (const compact of [false, true]) {
+    const html = renderGrid(
+      React.createElement(QuotaCardGrid, {
+        connections,
+        quotaData,
+        loading: {},
+        errors,
+        lastRefreshedAt: {},
+        emailsVisible: true,
+        providerLabels: { gemini: "Gemini" },
+        onRefresh: () => {},
+        onOpenCutoff: () => {},
+        onToggleActive: () => {},
+        togglingActiveId: null,
+        quotaVisibility: { gemini: { hidden: ["tpm"] } },
+        onHideQuota: () => {},
+        onShowQuota: () => {},
+        compact,
+      })
+    );
+    const label = compact ? "compact" : "full";
+    assert.ok(html.includes('data-testid="gemini-model-card-gemini-3.5-flash-lite"'), label);
+    assert.ok(html.includes("Errored Gemini Key"), `${label}: errored fallback card visible`);
+    assert.ok(html.includes("HTTP 401: invalid API key"), `${label}: error banner visible`);
+    assert.ok(html.includes("Empty Gemini Key"), `${label}: empty fallback card visible`);
+    assert.ok(html.includes("Waiting for first snapshot"), `${label}: message-only card visible`);
+    assert.ok(
+      html.includes('data-testid="gemini-show-quota-gemini-3.5-flash-lite-tpm"'),
+      `${label}: forwards quotaVisibility & restore chip to GeminiModelQuotaCard`
+    );
+    assert.ok(
+      html.includes('data-testid="gemini-hide-quota-gemini-3.5-flash-lite-rpm"'),
+      `${label}: forwards onHideQuota to GeminiModelQuotaCard`
+    );
+  }
 });

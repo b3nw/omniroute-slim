@@ -168,8 +168,12 @@ test("shared set size includes live REGISTRY and retired Designer + Felo + Qwen 
   // live-REGISTRY contribution was 1 unique member; retiring it removes that
   // 1 and adds 2 distinct tombstones "qwen-web"/"qw", a net +1) on top of the
   // live REGISTRY walk, minus the 3 GPL-derived Raycast/Hailuo Web
-  // ids/aliases removed from REGISTRY by #11691's migration 166.
-  assert.equal(RESERVED_PREFIX_COUNT, 398);
+  // ids/aliases removed from REGISTRY by #11691's migration 166. Later REGISTRY
+  // additions brought the live walk to 401; the built-in `inferx` provider,
+  // `mistral-vibe` (#57) and `chatgpt` (#15201) (id and alias are the same
+  // string) add 1 more each.
+  assert.equal(RESERVED_PREFIX_COUNT, 404);
+  assert.equal(RESERVED_PROVIDER_PREFIXES.has("chatgpt"), true);
 });
 
 test("isReservedProviderPrefix rejects non-string input", () => {
@@ -381,4 +385,151 @@ test("provider nodes update route rejects renaming prefix to a reserved one", as
   assert.equal(after.status, 200);
   const afterBody = asNodeBody(await after.json());
   assert.equal(afterBody.node?.prefix, "original-prefix");
+});
+
+// ──── Legacy compatible-node prefixes (inferx promoted to a built-in) ────
+
+const { createUpdateProviderNodeSchema } = await import("../../src/shared/validation/schemas.ts");
+
+async function seedLegacyInferxNode(id = "openai-compatible-chat-legacy-inferx") {
+  // Seeded straight into the DB: the create schema rejects `inferx` now, but
+  // installs created before the built-in provider existed still own it.
+  await providerNodesDb.createProviderNode({
+    id,
+    type: "openai-compatible",
+    name: "InferX",
+    prefix: "inferx",
+    apiType: "chat",
+    baseUrl: "https://model.inferx.net/v1",
+  });
+  return id;
+}
+
+test("createProviderNodeSchema still rejects the legacy 'inferx' prefix", () => {
+  const result = createProviderNodeSchema.safeParse({
+    name: "InferX",
+    prefix: "inferx",
+    apiType: "chat",
+    baseUrl: "https://model.inferx.net/v1",
+  });
+  assert.equal(result.success, false);
+});
+
+test("standalone updateProviderNodeSchema (no currentPrefix) rejects 'inferx'", () => {
+  const result = updateProviderNodeSchema.safeParse({
+    name: "InferX",
+    prefix: "inferx",
+    baseUrl: "https://model.inferx.net/v1",
+  });
+  assert.equal(result.success, false);
+});
+
+test("createUpdateProviderNodeSchema keeps an unchanged legacy prefix only", () => {
+  const base = { name: "InferX", baseUrl: "https://model.inferx.net/v1" };
+  assert.equal(
+    createUpdateProviderNodeSchema("inferx").safeParse({ ...base, prefix: "inferx" }).success,
+    true
+  );
+  // Switching onto inferx from another prefix stays rejected.
+  assert.equal(
+    createUpdateProviderNodeSchema("my-node").safeParse({ ...base, prefix: "inferx" }).success,
+    false
+  );
+  // A legacy owner cannot move onto a non-legacy reserved prefix.
+  assert.equal(
+    createUpdateProviderNodeSchema("inferx").safeParse({ ...base, prefix: "openai" }).success,
+    false
+  );
+  // Non-legacy reserved prefixes are never grandfathered, even if "unchanged".
+  assert.equal(
+    createUpdateProviderNodeSchema("openai").safeParse({ ...base, prefix: "openai" }).success,
+    false
+  );
+  // currentPrefix in the parse input is honored by the standalone schema...
+  assert.equal(
+    updateProviderNodeSchema.safeParse({ ...base, prefix: "inferx", currentPrefix: "inferx" })
+      .success,
+    true
+  );
+  // ...but a server-derived factory argument always wins over it.
+  assert.equal(
+    createUpdateProviderNodeSchema("my-node").safeParse({
+      ...base,
+      prefix: "inferx",
+      currentPrefix: "inferx",
+    }).success,
+    false
+  );
+});
+
+test("provider nodes update route keeps an existing 'inferx' node editable", async () => {
+  const nodeId = await seedLegacyInferxNode();
+  const response = await providerNodesIdRoute.PUT(
+    makeUpdateRequest(nodeId, {
+      name: "InferX (renamed)",
+      prefix: "inferx",
+      apiType: "chat",
+      baseUrl: "https://model.inferx.net/v1",
+    }),
+    { params: Promise.resolve({ id: nodeId }) }
+  );
+  assert.equal(response.status, 200);
+  const body = asNodeBody(await response.json());
+  assert.equal(body.node?.prefix, "inferx");
+});
+
+test("provider nodes update route rejects switching another node to 'inferx'", async () => {
+  const createResponse = await providerNodesRoute.POST(
+    makeCreateRequest({
+      name: "Other Node",
+      prefix: "other-node",
+      apiType: "chat",
+      baseUrl: "https://other.example.com/v1",
+    })
+  );
+  const nodeId = asNodeBody(await createResponse.json()).node?.id ?? "";
+
+  const response = await providerNodesIdRoute.PUT(
+    // A client-supplied currentPrefix must not unlock the legacy prefix.
+    makeUpdateRequest(nodeId, {
+      name: "Other Node",
+      prefix: "inferx",
+      currentPrefix: "inferx",
+      apiType: "chat",
+      baseUrl: "https://other.example.com/v1",
+    }),
+    { params: Promise.resolve({ id: nodeId }) }
+  );
+  assert.equal(response.status, 400);
+  const detail = findPrefixDetail(await response.json());
+  assert.ok(detail, "expected a prefix validation detail");
+  assert.match(detail.message, /reserved/i);
+});
+
+test("provider nodes update route rejects moving an 'inferx' node to 'openai'", async () => {
+  const nodeId = await seedLegacyInferxNode();
+  const response = await providerNodesIdRoute.PUT(
+    makeUpdateRequest(nodeId, {
+      name: "InferX",
+      prefix: "openai",
+      apiType: "chat",
+      baseUrl: "https://model.inferx.net/v1",
+    }),
+    { params: Promise.resolve({ id: nodeId }) }
+  );
+  assert.equal(response.status, 400);
+  assert.ok(findPrefixDetail(await response.json()), "expected a prefix validation detail");
+});
+
+test("provider nodes create route rejects a new 'inferx' node", async () => {
+  const response = await providerNodesRoute.POST(
+    makeCreateRequest({
+      name: "InferX",
+      prefix: "inferx",
+      apiType: "chat",
+      baseUrl: "https://model.inferx.net/v1",
+    })
+  );
+  assert.equal(response.status, 400);
+  assert.ok(findPrefixDetail(await response.json()), "expected a prefix validation detail");
 });

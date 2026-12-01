@@ -31,9 +31,12 @@ import { extractSessionAffinityKey } from "@/sse/services/auth";
 import { isMicrosoftDesignerWebRetiredProviderId } from "@/shared/constants/designerWebRetirement";
 import { isRuntimeRetiredProviderId } from "@/shared/constants/providerRetirement";
 import { isCommonChatGptWebRetiredProviderId } from "@/shared/constants/chatgptWebRetirement";
+import { isHiddenModelMatch, resolveProviderHiddenSet } from "@/shared/utils/hiddenModelMatch";
+import { getProviderStorageKeysRequestedFirst } from "@/shared/utils/providerStorageKeys";
 import { filterChatSelectableModels } from "../modelEndpointPolicy.ts";
 import { DEFAULT_INTENT_CONFIG, type IntentClassifierConfig } from "../intentClassifier.ts";
 import { getTaskFitness } from "../autoCombo/taskFitness.ts";
+import { normalizeTaskCategory, type TierCategory } from "../autoCombo/tierFitness.ts";
 import {
   calculateFactors,
   calculateScore,
@@ -45,7 +48,7 @@ import type { RoutingHint } from "../manifestAdapter";
 import { getCachedProviderConnections } from "../../../src/lib/db/readCache";
 import {
   getSyncedAvailableModels,
-  getCustomModels,
+  getCustomModelsAcrossKeys,
   getHiddenModelsByProvider,
 } from "../../../src/lib/db/models";
 import { getProviderModels } from "../../config/providerModels.ts";
@@ -177,18 +180,8 @@ export function extractPromptForIntent(body: Record<string, unknown> | null | un
   return "";
 }
 
-export function mapIntentToTaskType(intent: string): "coding" | "analysis" | "default" {
-  switch (intent) {
-    case "code":
-      return "coding";
-    case "reasoning":
-      return "analysis";
-    case "simple":
-      return "default";
-    case "medium":
-    default:
-      return "default";
-  }
+export function mapIntentToTaskType(intent: string): TierCategory {
+  return normalizeTaskCategory(intent);
 }
 
 function toStringArray(input: unknown): string[] {
@@ -389,7 +382,7 @@ export function scoreAutoTargets(
       const factors = calculateFactors(
         candidate as ProviderCandidate,
         activeCandidates as unknown as ProviderCandidate[],
-        taskType ?? "general",
+        normalizeTaskCategory(taskType),
         getTaskFitness,
         manifestHint ?? undefined,
         poolMaxima
@@ -492,17 +485,22 @@ export async function expandAutoComboCandidatePool(
       // chat combo pools must keep filtering them out at read time.
       const [syncedModelsRaw, customModels] = await Promise.all([
         getSyncedAvailableModels(providerId),
-        getCustomModels(providerId),
+        getCustomModelsAcrossKeys(getProviderStorageKeysRequestedFirst(providerId)),
       ]);
       const syncedModels = filterChatSelectableModels(providerId, syncedModelsRaw);
-      const hiddenModels = hiddenModelsMap.get(providerId);
-      const userVisibleIds = new Set<string>();
-      for (const m of syncedModels) if (m.id && !hiddenModels?.has(m.id)) userVisibleIds.add(m.id);
-      for (const m of customModels) if (m.id && !hiddenModels?.has(m.id)) userVisibleIds.add(m.id);
-      const hasUserModels = userVisibleIds.size > 0;
-      const expandIds = hasUserModels
-        ? Array.from(userVisibleIds)
-        : getProviderModels(providerId).map((m) => m.id);
+      const hiddenModels = resolveProviderHiddenSet(hiddenModelsMap, providerId);
+      const visibleIds = (items: Array<{ id?: string }>) =>
+        items
+          .map((m) => m.id)
+          .filter(
+            (id): id is string =>
+              typeof id === "string" && id.length > 0 && !isHiddenModelMatch(hiddenModels, id)
+          );
+      const userVisibleIds = new Set([...visibleIds(syncedModels), ...visibleIds(customModels)]);
+      const expandIds =
+        userVisibleIds.size > 0
+          ? Array.from(userVisibleIds)
+          : visibleIds(getProviderModels(providerId));
       for (const modelId of expandIds) {
         const modelStr = `${providerId}/${modelId}`;
         if (!seenModelStrs.has(modelStr)) {

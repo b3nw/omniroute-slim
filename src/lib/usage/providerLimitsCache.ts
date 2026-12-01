@@ -20,9 +20,21 @@ export function toProviderLimitsCacheEntry(
   fetchedAt = new Date().toISOString()
 ): ProviderLimitsCacheEntry {
   const bankedResetCredits = Number(usage.bankedResetCredits);
+  const model =
+    typeof usage.model === "string" && usage.model.trim() ? usage.model.trim() : undefined;
+  let modelQuotas: Record<string, JsonRecord> | undefined;
+  if (isRecord(usage.modelQuotas)) {
+    const cleaned: Record<string, JsonRecord> = {};
+    for (const [k, v] of Object.entries(usage.modelQuotas)) {
+      if (k.trim() && isRecord(v)) cleaned[k.trim()] = v;
+    }
+    if (Object.keys(cleaned).length > 0) modelQuotas = cleaned;
+  }
   return {
     quotas: isRecord(usage.quotas) ? usage.quotas : null,
     plan: usage.plan ?? null,
+    ...(model ? { model } : {}),
+    ...(modelQuotas ? { modelQuotas } : {}),
     message: typeof usage.message === "string" ? usage.message : null,
     fetchedAt,
     source,

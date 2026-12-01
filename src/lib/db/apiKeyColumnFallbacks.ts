@@ -51,6 +51,10 @@ export const API_KEY_COLUMN_FALLBACKS = [
     definition: "weekly_usage_limit_usd REAL",
   },
   {
+    name: "five_hour_usage_limit_usd",
+    definition: "five_hour_usage_limit_usd REAL",
+  },
+  {
     name: "chaos_mode_enabled",
     definition: "chaos_mode_enabled INTEGER NOT NULL DEFAULT 0",
   },
@@ -59,3 +63,19 @@ export const API_KEY_COLUMN_FALLBACKS = [
     definition: "compression_enabled INTEGER NOT NULL DEFAULT 1",
   },
 ] as const;
+
+interface ApiKeySchemaDb {
+  prepare: (sql: string) => { all: (...params: unknown[]) => unknown[] };
+  exec: (sql: string) => void;
+}
+
+/** Adds every api_keys column from API_KEY_COLUMN_FALLBACKS that the table still lacks. */
+export function ensureApiKeyFallbackColumns(db: ApiKeySchemaDb): void {
+  const columns = db.prepare("PRAGMA table_info(api_keys)").all() as Array<{ name?: unknown }>;
+  const columnNames = new Set(columns.map((column) => String(column.name ?? "")));
+  for (const column of API_KEY_COLUMN_FALLBACKS) {
+    if (columnNames.has(column.name)) continue;
+    db.exec(`ALTER TABLE api_keys ADD COLUMN ${column.definition}`);
+    console.log(`[DB] Added api_keys.${column.name} column`);
+  }
+}

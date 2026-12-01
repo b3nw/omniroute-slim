@@ -57,13 +57,14 @@ test("cleanup: has background scheduler (startCleanupScheduler)", () => {
     source.includes("startCleanupScheduler"),
     "must export startCleanupScheduler for periodic background cleanup"
   );
+  assert.ok(source.includes("CLEANUP_INTERVAL_MS"), "must have a cleanup interval constant");
   assert.ok(
-    source.includes("CLEANUP_INTERVAL_MS"),
-    "must have a cleanup interval constant"
+    !/db\.exec\(\s*["'`]VACUUM["'`]\s*\)/i.test(source),
+    'scheduler must NOT run synchronous db.exec("VACUUM") after deletes'
   );
   assert.ok(
-    source.includes("VACUUM"),
-    "scheduler must run VACUUM after deletes to reclaim disk space"
+    source.includes("vacuumScheduler"),
+    "cleanup scheduler must delegate full VACUUM to vacuumScheduler"
   );
 });
 
@@ -114,10 +115,7 @@ test("cleanup: a2a_task_events uses correct table name (not 'a2a_events')", () =
 });
 
 test("cleanup: memories uses correct table name (not 'memory_entries')", () => {
-  assert.ok(
-    source.includes("DELETE FROM memories WHERE"),
-    "must use correct table name memories"
-  );
+  assert.ok(source.includes("DELETE FROM memories WHERE"), "must use correct table name memories");
   assert.ok(
     !source.includes("DELETE FROM memory_entries WHERE"),
     "must NOT use non-existent table name memory_entries"

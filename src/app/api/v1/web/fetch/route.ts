@@ -19,10 +19,12 @@ import { HTTP_STATUS } from "@omniroute/open-sse/config/constants.ts";
 import {
   handleWebFetch,
   type WebFetchCredentials,
+  type WebFetchFormat,
   type WebFetchResult,
   WEB_FETCH_PROVIDERS as SHARED_WEB_FETCH_PROVIDERS,
   EXPLICIT_ONLY_WEB_FETCH_PROVIDERS,
   ANONYMOUS_CAPABLE_WEB_FETCH_PROVIDERS,
+  supportsWebFetchFormat,
   type WebFetchProviderId,
 } from "@omniroute/open-sse/handlers/webFetch.ts";
 import * as log from "@/sse/utils/logger";
@@ -58,8 +60,8 @@ const EXPLICIT_ONLY_PROVIDERS = EXPLICIT_ONLY_WEB_FETCH_PROVIDERS;
 const ANONYMOUS_CAPABLE_PROVIDERS = ANONYMOUS_CAPABLE_WEB_FETCH_PROVIDERS;
 
 // Providers whose free/low tiers surface quota exhaustion as 402/403 instead
-// of (or in addition to) 429. jina-reader has no such quota-status signal —
-// a 402/403 there is a real auth/bad-request failure, not exhaustion.
+// of (or in addition to) 429. Jina uses 402 for insufficient balance, but
+// its 403 remains an authorization failure and must not trigger fallback.
 const QUOTA_STATUS_PROVIDERS = new Set<WebFetchProviderId>([
   "firecrawl",
   "tavily-search",
@@ -88,18 +90,21 @@ async function resolveCredentials(providerId: WebFetchProviderId): Promise<Crede
 /** A request-time upstream status that means "try the next provider" instead of giving up. */
 function isRetryableWebFetchStatus(providerId: WebFetchProviderId, status?: number): boolean {
   if (status === HTTP_STATUS.RATE_LIMITED) return true;
+  if (providerId === "jina-reader" && status === HTTP_STATUS.PAYMENT_REQUIRED) return true;
   if (status === HTTP_STATUS.PAYMENT_REQUIRED || status === HTTP_STATUS.FORBIDDEN) {
     return QUOTA_STATUS_PROVIDERS.has(providerId);
   }
   return false;
 }
 
-/** Find the next untried, non-rate-limited, credentialed provider in pool order. */
+/** Find the next untried, format-compatible, non-rate-limited, credentialed provider in pool order. */
 async function findNextFallbackProvider(
-  tried: Set<WebFetchProviderId>
+  tried: Set<WebFetchProviderId>,
+  format: WebFetchFormat
 ): Promise<{ providerId: WebFetchProviderId; credentials: WebFetchCredentials } | null> {
   for (const pid of WEB_FETCH_PROVIDERS) {
     if (EXPLICIT_ONLY_PROVIDERS.has(pid)) continue;
+    if (!supportsWebFetchFormat(pid, format)) continue;
     if (tried.has(pid)) continue;
     const creds = await resolveCredentials(pid);
     tried.add(pid);
@@ -112,7 +117,7 @@ async function findNextFallbackProvider(
 
 interface WebFetchExecutionInput {
   url: string;
-  format: "markdown" | "html" | "links" | "screenshot";
+  format: WebFetchFormat;
   depth: 0 | 1 | 2;
   wait_for_selector?: string;
   include_metadata?: boolean;
@@ -145,7 +150,7 @@ async function executeWithFallback(
   }
 
   while (!result.success && isRetryableWebFetchStatus(provider, result.status)) {
-    const next = await findNextFallbackProvider(triedProviders);
+    const next = await findNextFallbackProvider(triedProviders, reqBody.format);
     if (!next) {
       return { result, provider, poolExhausted: true };
     }
@@ -208,9 +213,9 @@ async function resolveExplicitTarget(
 
 /**
  * Auto-select: walk the pool in fixed priority order (fill-first), skipping
- * rate-limited stubs instead of letting them short-circuit the loop (#8297).
+ * format-incompatible and rate-limited stubs instead of letting them short-circuit the loop (#8297).
  */
-async function resolveAutoSelectTarget(): Promise<ResolvedWebFetchTarget> {
+async function resolveAutoSelectTarget(format: WebFetchFormat): Promise<ResolvedWebFetchTarget> {
   let firstRateLimited: {
     providerId: WebFetchProviderId;
     credentials: RateLimitedCredentials;
@@ -218,6 +223,7 @@ async function resolveAutoSelectTarget(): Promise<ResolvedWebFetchTarget> {
 
   for (const pid of WEB_FETCH_PROVIDERS) {
     if (EXPLICIT_ONLY_PROVIDERS.has(pid)) continue;
+    if (!supportsWebFetchFormat(pid, format)) continue;
     const creds = await resolveCredentials(pid);
     if (isAllRateLimitedCredentials(creds)) {
       firstRateLimited ??= { providerId: pid, credentials: creds };
@@ -243,24 +249,31 @@ async function resolveAutoSelectTarget(): Promise<ResolvedWebFetchTarget> {
       ),
     };
   }
+  const eligibleProviders = WEB_FETCH_PROVIDERS.filter(
+    (pid) => !EXPLICIT_ONLY_PROVIDERS.has(pid) && supportsWebFetchFormat(pid, format)
+  );
   return {
     ok: false,
     response: errorResponse(
       HTTP_STATUS.BAD_REQUEST,
-      `No credentials configured for any web-fetch provider. ` +
-        `Add an API key for one of: ${WEB_FETCH_PROVIDERS.join(", ")}.`
+      format === "markdown"
+        ? `No credentials configured for any web-fetch provider. ` +
+            `Add an API key for one of: ${WEB_FETCH_PROVIDERS.join(", ")}.`
+        : `No credentials configured for any web-fetch provider supporting format "${format}". ` +
+            `Add an API key for one of: ${eligibleProviders.join(", ")}.`
     ),
   };
 }
 
 /** Resolve the provider + credentials to use for this request (explicit or auto-select). */
 async function resolveWebFetchTarget(
-  requestedProvider: string | undefined
+  requestedProvider: string | undefined,
+  format: WebFetchFormat
 ): Promise<ResolvedWebFetchTarget> {
   if (requestedProvider) {
     return resolveExplicitTarget(requestedProvider as WebFetchProviderId);
   }
-  return resolveAutoSelectTarget();
+  return resolveAutoSelectTarget(format);
 }
 
 export async function POST(request: Request) {
@@ -294,7 +307,7 @@ export async function POST(request: Request) {
   if (policy.rejection) return policy.rejection;
 
   // Resolve provider + credentials (explicit provider never falls back; #8297)
-  const target = await resolveWebFetchTarget(body.provider);
+  const target = await resolveWebFetchTarget(body.provider, body.format);
   if (!target.ok) return target.response;
 
   log.info("WEB_FETCH", `${target.provider} | ${body.url} | format=${body.format}`);

@@ -23,19 +23,60 @@ export function createBodyTimeoutError(timeoutMs: number): Error {
 
 export function readStreamChunkWithTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal | null
 ): Promise<{ done: boolean; value?: Uint8Array }> {
-  if (timeoutMs <= 0) return reader.read();
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  if (timeoutMs <= 0 && !signal) return reader.read();
 
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(createBodyTimeoutError(timeoutMs)), timeoutMs);
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+
+    const cleanup = () => {
+      if (timeout !== null) {
+        clearTimeout(timeout);
+        timeout = null;
+      }
+      if (onAbort && signal) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+    };
+
+    if (timeoutMs > 0) {
+      timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(createBodyTimeoutError(timeoutMs));
+      }, timeoutMs);
+    }
+
+    if (signal) {
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(createAbortError(signal));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     reader.read().then(
       (value) => {
-        clearTimeout(timeout);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(value);
       },
       (error) => {
-        clearTimeout(timeout);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(error);
       }
     );

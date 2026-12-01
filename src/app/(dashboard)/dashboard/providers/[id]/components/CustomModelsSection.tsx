@@ -8,7 +8,7 @@
  *
  * Never imports from ProviderDetailPageClient.
  */
-import React, { useState, useEffect, useCallback, useMemo } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { Button } from "@/shared/components";
 import {
@@ -32,6 +32,12 @@ import {
   type CompatByProtocolMap,
 } from "../providerPageHelpers";
 import ModelCompatPopover from "./ModelCompatPopover";
+import { parseContextWindowOverrideInput } from "./ContextWindowOverrideEditor";
+import {
+  buildContextOverridesMap,
+  notifyProviderContextOverridesChanged,
+  subscribeProviderContextOverridesChanged,
+} from "../hooks/useProviderContextOverrides";
 
 // ---------------------------------------------------------------------------
 // Props
@@ -79,19 +85,6 @@ function endpointLabel(endpoint: ModelSupportedEndpoint, t: (key: string) => str
   return labels[endpoint] || endpoint;
 }
 
-/**
- * #4125: parse the free-text "Context Window Override" field. Blank → no override
- * (`value: null`, not an error). A non-empty value must be a positive whole number of
- * tokens; anything else is rejected. Pulled out of saveEdit so its own branching stays
- * off that handler's cyclomatic complexity.
- */
-function parseContextWindowOverrideInput(raw: string): { value: number | null; invalid: boolean } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { value: null, invalid: false };
-  if (!/^\d+$/.test(trimmed) || Number(trimmed) <= 0) return { value: null, invalid: true };
-  return { value: Number(trimmed), invalid: false };
-}
-
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -124,11 +117,17 @@ export default function CustomModelsSection({
   // custom model record.
   const [editingTargetFormat, setEditingTargetFormat] = useState("");
   const [newTargetFormat, setNewTargetFormat] = useState("");
+  // #4125: manual context-window override on the ADD form (previously only the EDIT
+  // form had it) — free text so it can be left blank (no override).
+  const [newContextWindowOverride, setNewContextWindowOverride] = useState("");
   const [savingModelId, setSavingModelId] = useState<string | null>(null);
   const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
   // #4125: manual context-window override (Feature 5004 table) — free text so the
   // field can be left blank (no override) without fighting a number input's "0".
   const [editingContextWindowOverride, setEditingContextWindowOverride] = useState("");
+  const [editingContextWindowDirty, setEditingContextWindowDirty] = useState(false);
+  const editingModelIdRef = useRef<string | null>(null);
+  const editingContextWindowDirtyRef = useRef(false);
   // #1904: manual vision-capability override — some self-hosted/local OpenAI-compatible
   // backends don't self-report an image input modality, so the user needs a way to flag
   // the model as vision-capable by hand (read back by getCustomVisionCapabilityFields()).
@@ -141,27 +140,65 @@ export default function CustomModelsSection({
   const overrideMap = useMemo(() => buildCompatMap(modelCompatOverrides), [modelCompatOverrides]);
   const syncedModelIdSet = useMemo(() => new Set(syncedModelIds), [syncedModelIds]);
 
-  const fetchCustomModels = useCallback(async () => {
+  useEffect(() => {
+    editingModelIdRef.current = editingModelId;
+    editingContextWindowDirtyRef.current = editingContextWindowDirty;
+  }, [editingModelId, editingContextWindowDirty]);
+
+  const fetchCustomModels = useCallback(async (): Promise<Record<string, number> | undefined> => {
     try {
-      const res = await fetch(`/api/provider-models?provider=${encodeURIComponent(providerId)}`);
+      const res = await fetch(`/api/provider-models?provider=${encodeURIComponent(providerId)}`, {
+        cache: "no-store",
+      });
       if (res.ok) {
         const data = await res.json();
-        setCustomModels(data.models || []);
+        const nextModels: CompatModelRow[] = data.models || [];
+        setCustomModels(nextModels);
         setModelCompatOverrides(data.modelCompatOverrides || []);
+        const nextOverrides = Array.isArray(data.modelContextOverrides)
+          ? buildContextOverridesMap(data.modelContextOverrides)
+          : undefined;
+        const openModelId = editingModelIdRef.current;
+        if (openModelId && !editingContextWindowDirtyRef.current) {
+          const liveVal =
+            nextOverrides !== undefined
+              ? nextOverrides[openModelId]
+              : nextModels.find((m) => m.id === openModelId)?.contextWindowOverride;
+          setEditingContextWindowOverride(typeof liveVal === "number" ? String(liveVal) : "");
+        }
+        return nextOverrides;
       }
     } catch (e) {
       console.error("Failed to fetch custom models:", e);
     } finally {
       setLoading(false);
     }
+    return undefined;
   }, [providerId]);
 
   useEffect(() => {
-    fetchCustomModels();
+    void fetchCustomModels();
   }, [fetchCustomModels]);
+
+  useEffect(() => {
+    return subscribeProviderContextOverridesChanged(providerId, (event) => {
+      if (event.source === "custom-models") return;
+      const openModelId = editingModelIdRef.current;
+      if (openModelId && !editingContextWindowDirtyRef.current && event.overrides) {
+        const liveVal = event.overrides[openModelId];
+        setEditingContextWindowOverride(typeof liveVal === "number" ? String(liveVal) : "");
+      }
+      void fetchCustomModels();
+    });
+  }, [providerId, fetchCustomModels]);
 
   const handleAdd = async () => {
     if (!newModelId.trim() || adding) return;
+    const contextOverride = parseContextWindowOverrideInput(newContextWindowOverride);
+    if (contextOverride.invalid) {
+      notify.error(t("contextWindowOverrideInvalid"));
+      return;
+    }
     setAdding(true);
     try {
       const res = await fetch("/api/provider-models", {
@@ -175,6 +212,9 @@ export default function CustomModelsSection({
           supportedEndpoints: newEndpoints,
           ...(newTargetFormat ? { targetFormat: newTargetFormat } : {}),
           ...(newSupportsVision ? { supportsVision: true } : {}),
+          ...(contextOverride.value != null
+            ? { contextWindowOverride: contextOverride.value }
+            : {}),
           ...(newIsFree ? { isFree: true } : {}),
         }),
       });
@@ -185,8 +225,10 @@ export default function CustomModelsSection({
         setNewEndpoints(["chat"]);
         setNewTargetFormat("");
         setNewSupportsVision(false);
+        setNewContextWindowOverride("");
         setNewIsFree(false);
-        await fetchCustomModels();
+        const overrides = await fetchCustomModels();
+        notifyProviderContextOverridesChanged(providerId, "custom-models", overrides);
         onModelsChanged?.();
       }
     } catch (e) {
@@ -204,7 +246,8 @@ export default function CustomModelsSection({
           method: "DELETE",
         }
       );
-      await fetchCustomModels();
+      const overrides = await fetchCustomModels();
+      notifyProviderContextOverridesChanged(providerId, "custom-models", overrides);
       onModelsChanged?.();
     } catch (e) {
       console.error("Failed to remove custom model:", e);
@@ -220,7 +263,8 @@ export default function CustomModelsSection({
       if (!res.ok) {
         throw new Error("Failed to reset model override");
       }
-      await fetchCustomModels();
+      const overrides = await fetchCustomModels();
+      notifyProviderContextOverridesChanged(providerId, "custom-models", overrides);
       onModelsChanged?.();
       notify.success(
         providerText(t, "resetToUpstreamDefaultsSuccess", "Restored upstream model defaults")
@@ -260,7 +304,10 @@ export default function CustomModelsSection({
   };
 
   const beginEdit = (model: CompatModelRow) => {
-    setEditingModelId(model.id ?? null);
+    const nextModelId = model.id ?? null;
+    editingModelIdRef.current = nextModelId;
+    editingContextWindowDirtyRef.current = false;
+    setEditingModelId(nextModelId);
     setEditingApiFormat(model.apiFormat || "chat-completions");
     setEditingEndpoints(
       Array.isArray(model.supportedEndpoints) && model.supportedEndpoints.length
@@ -271,16 +318,20 @@ export default function CustomModelsSection({
     setEditingContextWindowOverride(
       typeof model.contextWindowOverride === "number" ? String(model.contextWindowOverride) : ""
     );
+    setEditingContextWindowDirty(false);
     setEditingSupportsVision(model.supportsVision === true);
     setEditingIsFree(model.isFree === true);
   };
 
   const cancelEdit = () => {
+    editingModelIdRef.current = null;
+    editingContextWindowDirtyRef.current = false;
     setEditingModelId(null);
     setEditingApiFormat("chat-completions");
     setEditingEndpoints(["chat"]);
     setEditingTargetFormat("");
     setEditingContextWindowOverride("");
+    setEditingContextWindowDirty(false);
     setEditingSupportsVision(false);
     setEditingIsFree(false);
     setSavingModelId(null);
@@ -321,7 +372,10 @@ export default function CustomModelsSection({
   // Split out of saveEdit (which only validates + delegates) so the #4125 context-window
   // validation stays a single early-return in the caller instead of adding a branch to
   // this already-large PUT/fetch/error-handling body.
-  const performSaveEdit = async (modelId: string, contextWindowOverride: number | null) => {
+  const performSaveEdit = async (
+    modelId: string,
+    contextWindowOverride: number | null | undefined
+  ) => {
     setSavingModelId(modelId);
     try {
       const model = customModels.find((m) => m.id === modelId);
@@ -339,8 +393,9 @@ export default function CustomModelsSection({
           // as optional. Sending an empty string would fail Zod's enum check,
           // so we omit it entirely when the user picks "Default (auto)".
           ...(editingTargetFormat ? { targetFormat: editingTargetFormat } : {}),
-          // #4125: manual context-window override — number to set, null to clear.
-          contextWindowOverride,
+          // #4125: only send contextWindowOverride when the operator modified
+          // the edit input so untouched drafts never clobber inline catalog saves.
+          ...(contextWindowOverride !== undefined ? { contextWindowOverride } : {}),
           supportsVision: editingSupportsVision ? true : null,
           isFree: editingIsFree ? true : null,
         }),
@@ -358,7 +413,8 @@ export default function CustomModelsSection({
         );
       }
 
-      await fetchCustomModels();
+      const overrides = await fetchCustomModels();
+      notifyProviderContextOverridesChanged(providerId, "custom-models", overrides);
       onModelsChanged?.();
       notify.success(
         providerText(t, "savedModelEndpointSettings", "Saved model endpoint settings")
@@ -389,13 +445,17 @@ export default function CustomModelsSection({
       return;
     }
 
-    const contextOverride = parseContextWindowOverrideInput(editingContextWindowOverride);
-    if (contextOverride.invalid) {
-      notify.error(t("contextWindowOverrideInvalid"));
-      return;
+    let contextWindowOverride: number | null | undefined;
+    if (editingContextWindowDirty) {
+      const contextOverride = parseContextWindowOverrideInput(editingContextWindowOverride);
+      if (contextOverride.invalid) {
+        notify.error(t("contextWindowOverrideInvalid"));
+        return;
+      }
+      contextWindowOverride = contextOverride.value;
     }
 
-    await performSaveEdit(modelId, contextOverride.value);
+    await performSaveEdit(modelId, contextWindowOverride);
   };
 
   return (
@@ -487,6 +547,25 @@ export default function CustomModelsSection({
               <option value="antigravity">{t("targetFormatAntigravity")}</option>
             </select>
           </div>
+          <div className="w-40">
+            <label
+              htmlFor="custom-model-context-window"
+              className="text-xs text-text-muted mb-1 block"
+            >
+              {t("contextWindowOverrideLabel")}
+            </label>
+            <input
+              id="custom-model-context-window"
+              type="text"
+              inputMode="numeric"
+              value={newContextWindowOverride}
+              onChange={(e) => setNewContextWindowOverride(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleAdd()}
+              placeholder={t("contextWindowOverridePlaceholder")}
+              title={t("contextWindowOverrideHint")}
+              className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
+            />
+          </div>
           <div className="flex-1">
             <span className="text-xs text-text-muted mb-1 block">
               {t("supportedEndpointsLabel")}
@@ -545,8 +624,8 @@ export default function CustomModelsSection({
               FREE
             </label>
           </div>
-          </div>
         </div>
+      </div>
 
       {/* List */}
       {loading ? (
@@ -742,7 +821,11 @@ export default function CustomModelsSection({
                             type="text"
                             inputMode="numeric"
                             value={editingContextWindowOverride}
-                            onChange={(e) => setEditingContextWindowOverride(e.target.value)}
+                            onChange={(e) => {
+                              editingContextWindowDirtyRef.current = true;
+                              setEditingContextWindowDirty(true);
+                              setEditingContextWindowOverride(e.target.value);
+                            }}
                             placeholder={t("contextWindowOverridePlaceholder")}
                             title={t("contextWindowOverrideHint")}
                             className="w-full px-2.5 py-2 text-xs border border-border rounded-lg bg-background text-text-main focus:outline-none focus:border-primary"

@@ -1,4 +1,8 @@
-import { getAllCustomModels, getAllSyncedAvailableModels, getModelIsHidden } from "@/lib/db/models";
+import {
+  createProviderHiddenModelChecker,
+  getAllCustomModels,
+  getAllSyncedAvailableModels,
+} from "@/lib/db/models";
 import { getCombos } from "@/lib/db/combos";
 import { getProviderConnections, getProviderNodes } from "@/lib/db/providers";
 import { getSettings } from "@/lib/db/settings";
@@ -7,6 +11,11 @@ import { getCompatibleFallbackModels } from "@/lib/providers/managedAvailableMod
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { getSyncedCapabilities } from "@/lib/modelsDevSync";
 import { getModelsByProviderId } from "@/shared/constants/models";
+import { getImageProvider } from "@omniroute/open-sse/config/imageRegistry.ts";
+import {
+  getSpeechProvider,
+  getTranscriptionProvider,
+} from "@omniroute/open-sse/config/audioRegistry.ts";
 import {
   AI_PROVIDERS,
   NOAUTH_PROVIDERS,
@@ -15,6 +24,7 @@ import {
   isOpenAICompatibleProvider,
 } from "@/shared/constants/providers";
 import type { RegistryModel } from "@omniroute/open-sse/config/providerRegistry.ts";
+import { getVideoProvider } from "@omniroute/open-sse/config/videoRegistry.ts";
 import { appendSyncedEffortVariants } from "@omniroute/open-sse/utils/syncedEffortVariants";
 
 type JsonRecord = Record<string, unknown>;
@@ -180,6 +190,30 @@ function getCompatibleProviderVisual(providerNodeType: string | null): ProviderV
   return { icon: "api", color: "#6B7280", source: "provider-node" };
 }
 
+function isDefaultChatRoutingMetadata(input: {
+  supportedEndpoints?: string[];
+  apiFormat?: string | null;
+}): boolean {
+  const endpoints = input.supportedEndpoints;
+  return (
+    Array.isArray(endpoints) &&
+    endpoints.length === 1 &&
+    endpoints[0] === "chat" &&
+    (!toStringOrNull(input.apiFormat) || input.apiFormat === "chat-completions")
+  );
+}
+
+function hasStaticMediaRoutingMetadata(model: ComboBuilderModelOption): boolean {
+  return (
+    model.source === "system" &&
+    Boolean(
+      model.supportedEndpoints?.some((endpoint) =>
+        ["images", "videos", "audio-speech", "audio-transcriptions"].includes(endpoint)
+      )
+    )
+  );
+}
+
 function getProviderVisual(
   providerId: string,
   providerNode: ProviderNodeLike | null
@@ -283,6 +317,7 @@ function buildConnectionOption(
 function addModelOption(
   modelMap: Map<string, ComboBuilderModelOption>,
   providerId: string,
+  isModelHidden: (modelId: string) => boolean,
   input: {
     id: string | null;
     name?: string | null;
@@ -297,7 +332,7 @@ function addModelOption(
 ) {
   const modelId = toStringOrNull(input.id);
   if (!modelId) return;
-  if (getModelIsHidden(providerId, modelId)) return;
+  if (isModelHidden(modelId)) return;
 
   const nextSourcePriority = getSourcePriority(input.source);
   const existing = modelMap.get(modelId);
@@ -331,8 +366,18 @@ function addModelOption(
   }
   if (input.customPrecedence) {
     existing.name = toStringOrNull(input.name) || existing.name;
-    if (input.supportedEndpoints?.length) existing.supportedEndpoints = input.supportedEndpoints;
-    if (toStringOrNull(input.apiFormat)) existing.apiFormat = input.apiFormat || undefined;
+    // A custom row created before media metadata existed carries the form's
+    // historical defaults (`chat-completions` + `["chat"]`).  Those defaults
+    // are not an intentional reclassification and must not erase a same-id
+    // image/video/audio registry entry.  Keep explicit non-default custom
+    // routing metadata authoritative, while still allowing all other custom
+    // fields (display name, token limits, thinking support) to take precedence.
+    const preserveStaticMediaRouting =
+      hasStaticMediaRoutingMetadata(existing) && isDefaultChatRoutingMetadata(input);
+    if (!preserveStaticMediaRouting) {
+      if (input.supportedEndpoints?.length) existing.supportedEndpoints = input.supportedEndpoints;
+      if (toStringOrNull(input.apiFormat)) existing.apiFormat = input.apiFormat || undefined;
+    }
     if (typeof input.contextLength === "number") existing.contextLength = input.contextLength;
     if (typeof input.outputTokenLimit === "number") {
       existing.outputTokenLimit = input.outputTokenLimit;
@@ -365,11 +410,59 @@ function addModelOption(
   );
 }
 
+/**
+ * The chat provider registry deliberately does not include models whose only
+ * route is a media endpoint.  Combos, however, are endpoint-agnostic routing
+ * plans, so an account that can serve a static image/video/audio model must be
+ * able to select it without entering its id manually.  Keep this local to the
+ * builder rather than broadening the chat catalog used by provider pages.
+ */
+function addStaticMediaModelOptions(
+  modelMap: Map<string, ComboBuilderModelOption>,
+  providerId: string,
+  isModelHidden: (modelId: string) => boolean
+): void {
+  const append = (models: unknown, apiFormat: string, supportedEndpoint: string) => {
+    if (!Array.isArray(models)) return;
+    for (const model of models) {
+      if (!model || typeof model !== "object" || Array.isArray(model)) continue;
+      const entry = model as { id?: unknown; name?: unknown };
+      addModelOption(modelMap, providerId, isModelHidden, {
+        id: toStringOrNull(entry.id),
+        name: toStringOrNull(entry.name),
+        source: "system",
+        apiFormat,
+        supportedEndpoints: [supportedEndpoint],
+      });
+    }
+  };
+
+  const imageProvider = getImageProvider(providerId) as { models?: unknown } | null;
+  append(imageProvider?.models, "images", "images");
+
+  // Some registries intentionally retain a diagnostic-only provider definition
+  // for unsupported transports.  It must not become a selectable combo target.
+  const videoProvider = getVideoProvider(providerId) as {
+    models?: unknown;
+    unsupported?: boolean;
+  } | null;
+  if (!videoProvider?.unsupported) {
+    append(videoProvider?.models, "video", "videos");
+  }
+
+  const speechProvider = getSpeechProvider(providerId);
+  append(speechProvider?.models, "audio", "audio-speech");
+
+  const transcriptionProvider = getTranscriptionProvider(providerId);
+  append(transcriptionProvider?.models, "audio", "audio-transcriptions");
+}
+
 function buildModelOptions(
   providerId: string,
   builtInModels: RegistryModel[],
   syncedModels: SyncedModelLike[],
-  customModels: CustomModelLike[]
+  customModels: CustomModelLike[],
+  isModelHidden: (modelId: string) => boolean
 ): Map<string, ComboBuilderModelOption> {
   const modelMap = new Map<string, ComboBuilderModelOption>();
   const fallbackModels = getCompatibleFallbackModels(providerId, builtInModels);
@@ -379,7 +472,7 @@ function buildModelOptions(
       provider: providerId,
       model: toStringOrNull(model.id),
     });
-    addModelOption(modelMap, providerId, {
+    addModelOption(modelMap, providerId, isModelHidden, {
       id: toStringOrNull(model.id),
       name: toStringOrNull(model.name),
       source: "imported",
@@ -398,20 +491,26 @@ function buildModelOptions(
   // Convert synced models with supportedThinkingEfforts into catalog-shaped
   // entries, run the shared appendSyncedEffortVariants utility, and add any
   // new variant ids that aren't already in the model map.
-  const catalogShaped = syncedModels
-    .filter(
-      (m): m is SyncedModelLike & { id: string; supportedThinkingEfforts: string[] } =>
-        typeof m.id === "string" &&
-        Array.isArray(m.supportedThinkingEfforts) &&
-        m.supportedThinkingEfforts.length > 0
-    )
-    .map((m) => ({
-      id: `${providerId}/${m.id}`,
-      owned_by: providerId,
-      root: m.id,
-      name: m.name || m.id,
-      capabilities: { effort_tiers: m.supportedThinkingEfforts },
-    }));
+  const catalogShaped = syncedModels.flatMap((m) => {
+    const modelId = toStringOrNull(m.id);
+    if (
+      !modelId ||
+      isModelHidden(modelId) ||
+      !Array.isArray(m.supportedThinkingEfforts) ||
+      m.supportedThinkingEfforts.length === 0
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: `${providerId}/${modelId}`,
+        owned_by: providerId,
+        root: modelId,
+        name: toStringOrNull(m.name) || modelId,
+        capabilities: { effort_tiers: m.supportedThinkingEfforts },
+      },
+    ];
+  });
   if (catalogShaped.length > 0) {
     // Track each tier variant's true base model id (the synced model's own raw,
     // unsuffixed id) directly while iterating tiers here. We can't re-derive the
@@ -439,7 +538,7 @@ function buildModelOptions(
       if (modelMap.has(rawId)) continue;
       const baseId = baseRawIdByVariantId.get(variant.id) ?? rawId;
       const base = modelMap.get(baseId);
-      addModelOption(modelMap, providerId, {
+      addModelOption(modelMap, providerId, isModelHidden, {
         id: rawId,
         name: base ? `${base.name} (${rawId.slice(baseId.length + 1)})` : rawId,
         source: "imported",
@@ -456,7 +555,7 @@ function buildModelOptions(
       provider: providerId,
       model: toStringOrNull(model.id),
     });
-    addModelOption(modelMap, providerId, {
+    addModelOption(modelMap, providerId, isModelHidden, {
       id: toStringOrNull(model.id),
       name: toStringOrNull(model.name),
       source: "system",
@@ -466,24 +565,32 @@ function buildModelOptions(
     });
   }
 
+  addStaticMediaModelOptions(modelMap, providerId, isModelHidden);
+
   // #9485: static registry models can declare provider-specific effort tiers even
   // when a connection's synced row does not include supportedThinkingEfforts.
   // Feed those declarations through the same catalog variant utility, while
   // copying the merged base option so aliases retain its metadata and source.
-  const staticCatalogShaped = builtInModels
-    .filter(
-      (m): m is RegistryModel & { supportedThinkingEfforts: readonly string[] } =>
-        typeof m.id === "string" &&
-        Array.isArray(m.supportedThinkingEfforts) &&
-        m.supportedThinkingEfforts.length > 0
-    )
-    .map((m) => ({
-      id: `${providerId}/${m.id}`,
-      owned_by: providerId,
-      root: m.id,
-      name: m.name,
-      capabilities: { effort_tiers: m.supportedThinkingEfforts },
-    }));
+  const staticCatalogShaped = builtInModels.flatMap((m) => {
+    const modelId = toStringOrNull(m.id);
+    if (
+      !modelId ||
+      isModelHidden(modelId) ||
+      !Array.isArray(m.supportedThinkingEfforts) ||
+      m.supportedThinkingEfforts.length === 0
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: `${providerId}/${modelId}`,
+        owned_by: providerId,
+        root: modelId,
+        name: m.name,
+        capabilities: { effort_tiers: m.supportedThinkingEfforts },
+      },
+    ];
+  });
   if (staticCatalogShaped.length > 0) {
     const baseRawIdByVariantId = new Map<string, string>();
     for (const shaped of staticCatalogShaped) {
@@ -503,7 +610,7 @@ function buildModelOptions(
       if (modelMap.has(rawId)) continue;
       const baseId = baseRawIdByVariantId.get(variant.id) ?? rawId;
       const base = modelMap.get(baseId);
-      addModelOption(modelMap, providerId, {
+      addModelOption(modelMap, providerId, isModelHidden, {
         id: rawId,
         name: base ? `${base.name} (${rawId.slice(baseId.length + 1)})` : rawId,
         source: base?.source ?? "system",
@@ -516,13 +623,12 @@ function buildModelOptions(
   }
 
   for (const model of customModels) {
-    if (model.isHidden === true) continue;
     const source = ["api-sync", "auto-sync", "imported"].includes(
       toStringOrNull(model.source)?.toLowerCase() || ""
     )
       ? "imported"
       : ("custom" as BuilderModelSource);
-    addModelOption(modelMap, providerId, {
+    addModelOption(modelMap, providerId, isModelHidden, {
       id: toStringOrNull(model.id),
       name: toStringOrNull(model.name),
       source,
@@ -542,7 +648,7 @@ function buildModelOptions(
         provider: providerId,
         model: toStringOrNull(model.id),
       });
-      addModelOption(modelMap, providerId, {
+      addModelOption(modelMap, providerId, isModelHidden, {
         id: toStringOrNull(model.id),
         name: toStringOrNull(model.name),
         source: "fallback",
@@ -676,6 +782,15 @@ export async function getComboBuilderOptions(): Promise<ComboBuilderOptionsPaylo
   }
 
   const providers: ComboBuilderProviderOption[] = [];
+  const hiddenCheckers = new Map<string, (modelId: string) => boolean>();
+  const getHiddenChecker = (providerId: string) => {
+    let checker = hiddenCheckers.get(providerId);
+    if (!checker) {
+      checker = createProviderHiddenModelChecker(providerId);
+      hiddenCheckers.set(providerId, checker);
+    }
+    return checker;
+  };
 
   for (const [providerId, providerConnections] of connectionsByProvider) {
     const providerNode = providerNodeMap.get(providerId) || null;
@@ -696,7 +811,8 @@ export async function getComboBuilderOptions(): Promise<ComboBuilderOptionsPaylo
       providerId,
       builtInModels as RegistryModel[],
       syncedModels,
-      customModels
+      customModels,
+      getHiddenChecker(providerId)
     );
 
     // #2901 follow-up: a configured OpenCode connection shadows the no-auth
@@ -762,7 +878,8 @@ export async function getComboBuilderOptions(): Promise<ComboBuilderOptionsPaylo
       providerId,
       builtInModels as RegistryModel[],
       syncedModels,
-      customModels
+      customModels,
+      getHiddenChecker(providerId)
     );
 
     // #2901: no-auth providers must route under their alias (e.g. "oc"), not

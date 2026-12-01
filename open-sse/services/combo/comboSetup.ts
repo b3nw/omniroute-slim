@@ -17,7 +17,11 @@ import {
 } from "../contextHandoff.ts";
 import { getLastSessionModel } from "../../../src/lib/db/contextHandoffs.ts";
 import { applyComboAgentMiddleware } from "../comboAgentMiddleware.ts";
-import { resolveComboSetupConfig, resolveComboTargetTimeoutMsForCombo } from "../comboConfig.ts";
+import {
+  resolveComboSetupConfig,
+  resolveComboTargetTimeoutMsForCombo,
+  resolveComboNonStreamingTargetTimeoutMs,
+} from "../comboConfig.ts";
 import { resolveResilienceSettings } from "../../../src/lib/resilience/settings";
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { deriveComboSessionKey } from "./autoStrategy.ts";
@@ -34,6 +38,7 @@ export interface ComboSetup {
   clientRequestedStream: boolean;
   config: ReturnType<typeof resolveComboSetupConfig>;
   comboTargetTimeoutMs: number;
+  comboNonStreamingTargetTimeoutMs: number;
   comboTimeoutMs: number;
   reasoningTokenBufferEnabled: boolean;
 }
@@ -116,6 +121,10 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
     strategy,
     resilienceSettings.comboCooldownWait
   );
+  const comboNonStreamingTargetTimeoutMs = resolveComboNonStreamingTargetTimeoutMs(
+    config,
+    FETCH_TIMEOUT_MS
+  );
   const comboTimeoutMs = config.comboTimeoutMs || 0;
   const reasoningTokenBufferEnabled = config.reasoningTokenBufferEnabled !== false;
 
@@ -129,6 +138,7 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
     clientRequestedStream,
     config,
     comboTargetTimeoutMs,
+    comboNonStreamingTargetTimeoutMs,
     comboTimeoutMs,
     reasoningTokenBufferEnabled,
   };

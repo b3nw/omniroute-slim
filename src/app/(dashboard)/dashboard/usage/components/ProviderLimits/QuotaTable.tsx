@@ -1,6 +1,12 @@
 "use client";
 
-import { calculatePercentage, formatResetTime, shouldShowQuotaUsageCount } from "./utils";
+import {
+  calculatePercentage,
+  clampRemainingPercent,
+  formatQuotaAmountPair,
+  formatResetTime,
+  shouldShowQuotaUsageCount,
+} from "./utils";
 import { useLocale, useTranslations } from "next-intl";
 
 /**
@@ -88,10 +94,12 @@ export default function QuotaTable({ quotas = [] }) {
         </colgroup>
         <tbody>
           {quotas.map((quota, index) => {
-            const remaining =
+            const remaining = clampRemainingPercent(
               quota.remainingPercentage !== undefined
                 ? Math.round(quota.remainingPercentage)
-                : calculatePercentage(quota.used, quota.total);
+                : calculatePercentage(quota.used, quota.total),
+              quota.overPlan
+            );
             const staleAfterReset = quota.staleAfterReset === true;
 
             const colors = getColorClasses(remaining);
@@ -132,9 +140,16 @@ export default function QuotaTable({ quotas = [] }) {
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-text-muted">
                         {shouldShowQuotaUsageCount(quota)
-                          ? `${quota.used.toLocaleString()} / ${
-                              quota.total > 0 ? quota.total.toLocaleString() : "∞"
-                            }`
+                          ? quota.currency
+                            ? formatQuotaAmountPair(
+                                quota.used,
+                                quota.total,
+                                quota.currency,
+                                quota.quotaSource
+                              )
+                            : `${quota.used.toLocaleString()} / ${
+                                quota.total > 0 ? quota.total.toLocaleString() : "∞"
+                              }`
                           : null}
                       </span>
                       <span className={`font-medium ${colors.text}`}>{remaining}%</span>

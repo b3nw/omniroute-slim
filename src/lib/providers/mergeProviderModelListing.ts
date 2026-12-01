@@ -7,6 +7,7 @@
 import { ensureCursorAutoCatalogEntry } from "@/lib/providerModels/cursorAutoCatalog";
 import { mergeModelsWithCustomPrecedence } from "@/lib/providers/modelMetadataPrecedence";
 import {
+  providerIsCursor,
   providerUsesCuratedModelsOnly,
   providerUsesExclusiveSyncedListing,
 } from "@/lib/providers/modelListingCapability";
@@ -49,15 +50,16 @@ export function mergeProviderModelListing(
   const exclusive = providerUsesExclusiveSyncedListing(input.providerId) && synced.length > 0;
 
   if (exclusive) {
-    const withAuto = ensureCursorAutoCatalogEntry(
-      synced.map((model) => ({
-        ...model,
-        id: model.id,
-        name: model.name || model.id,
-        owned_by: "cursor",
-        source: "imported",
-      }))
-    );
+    // #15201: only Cursor gets the `cursor` owner and the synthetic `auto*` router rows.
+    const cursor = providerIsCursor(input.providerId);
+    const liveModels = synced.map((model) => ({
+      ...model,
+      id: model.id,
+      name: model.name || model.id,
+      owned_by: cursor ? "cursor" : String(model.owned_by || input.providerId),
+      source: "imported",
+    }));
+    const withAuto = cursor ? ensureCursorAutoCatalogEntry(liveModels) : liveModels;
     const normalizedCustom = custom.map((model) => ({
       ...model,
       id: model.id,

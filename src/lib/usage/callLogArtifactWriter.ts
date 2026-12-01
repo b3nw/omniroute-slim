@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
+import { registerMemoryStoreInspector } from "@omniroute/open-sse/utils/heapPressure.ts";
 
 import { MAX_CALL_LOG_ARTIFACT_BYTES } from "./callLogArtifacts.ts";
 import type { CallLogArtifact, CallLogArtifactWriteResult } from "./callLogArtifacts.ts";
@@ -40,6 +41,11 @@ let closing = false;
 let closeWaiters: Array<() => void> = [];
 let lastWarningAt = 0;
 let queuedBytes = 0;
+registerMemoryStoreInspector("callLogArtifactWriter.queuedBytes", () => ({
+  entries: queue.length + (active ? 1 : 0),
+  bytes: queuedBytes,
+  cap: MAX_QUEUED_JOBS,
+}));
 
 /**
  * Cheap, bounded size estimate of an artifact (no JSON.stringify). Walks the
@@ -156,6 +162,9 @@ function notifyCloseWaiters(): void {
 function scheduleIdleTermination(): void {
   clearIdleTimer();
   if (!worker || active || queue.length > 0) return;
+  // An idle worker must not keep the process alive for IDLE_TIMEOUT_MS after its last write
+  // (a CLI or test process would otherwise linger 30 s). pump() refs it again for the next write.
+  worker.unref();
   idleTimer = setTimeout(terminateWorker, IDLE_TIMEOUT_MS);
   idleTimer.unref?.();
 }
@@ -180,10 +189,24 @@ function failOpen(warn = false): void {
   notifyCloseWaiters();
 }
 
+let workerFileOverride: { workerFile: string; execArgv: string[] } | null = null;
+
+/**
+ * Test-only hook: force the next ensureWorker() call to spawn an arbitrary worker
+ * script/execArgv instead of the real callLogArtifactWorker file. Lets regression tests
+ * trigger a genuine worker_threads `error`/`exit` event without editing the production
+ * worker script. Never called from production code paths.
+ */
+export function __setCallLogWorkerOverrideForTests(
+  override: { workerFile: string; execArgv: string[] } | null
+): void {
+  workerFileOverride = override;
+}
+
 function ensureWorker(): Worker {
   if (worker) return worker;
 
-  const { workerFile, execArgv } = resolveCallLogArtifactWorker();
+  const { workerFile, execArgv } = workerFileOverride ?? resolveCallLogArtifactWorker();
   // Reflect.construct keeps Next/Turbopack from interpreting the runtime-selected
   // worker path as a build-time glob and tracing tens of thousands of unrelated files.
   const created = Reflect.construct(Worker, [pathToFileURL(workerFile), { execArgv }]) as Worker;
@@ -218,7 +241,10 @@ function pump(): void {
   active = next;
   clearIdleTimer();
   try {
-    ensureWorker().postMessage({
+    const current = ensureWorker();
+    // Hold the process open until this write's reply arrives, even if the worker was idle.
+    current.ref();
+    current.postMessage({
       id: next.id,
       artifact: next.artifact,
       environment: next.environment,

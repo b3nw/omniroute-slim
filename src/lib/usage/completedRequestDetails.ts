@@ -1,19 +1,88 @@
+import {
+  getGlobalSingleton,
+  registerMemoryPressureEvictor,
+  registerMemoryStoreInspector,
+} from "@omniroute/open-sse/utils/heapPressure.ts";
 import { getDbInstance } from "../db/core";
 import type { PendingRequestDetail } from "./usageHistory";
+import { truncatePendingPreview } from "./usageHistory/helpers";
 
 const COMPLETED_DETAIL_TTL_MS = 120_000;
 const MAX_COMPLETED_DETAILS = 256;
+/**
+ * JON-562: completed details are a short-lived dashboard bridge, not a second payload store.
+ * The 16 MiB estimated cache payload budget keeps room for normal bridge entries while bounding
+ * the strings and object fields this module accounts for. It is not a process-memory ceiling.
+ */
+export const MAX_COMPLETED_DETAILS_BYTES = 16 * 1024 * 1024;
+/** #13621: stream diagnostics are a dashboard preview, so each stage keeps a bounded chunk count. */
+const MAX_COMPLETED_STREAM_CHUNKS_PER_STAGE = 64;
 // Max distance between a persisted row's timestamp and a correlation-fallback candidate.
 const CORRELATION_FALLBACK_WINDOW_MS = 5_000;
 
-const completedDetails = new Map<string, PendingRequestDetail>();
-const completedDetailAliases = new Map<string, string>();
-const callLogByDetailId = new Map<string, string>();
-const detailPairDelta = new Map<string, number>();
-const completedDetailTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// #51: anchored on globalThis so sibling Next.js route chunks share ONE set of maps (and
+// timers, and byte accounting) instead of each retaining its own payload-heavy details.
+const state = getGlobalSingleton("omniroute.usage.completedDetails", () => ({
+  completedDetails: new Map<string, PendingRequestDetail>(),
+  completedDetailAliases: new Map<string, string>(),
+  callLogByDetailId: new Map<string, string>(),
+  detailPairDelta: new Map<string, number>(),
+  completedDetailTimers: new Map<string, ReturnType<typeof setTimeout>>(),
+  completedDetailBytes: new Map<string, number>(),
+  totalCompletedDetailBytes: 0,
+}));
+const {
+  completedDetails,
+  completedDetailAliases,
+  callLogByDetailId,
+  detailPairDelta,
+  completedDetailTimers,
+  completedDetailBytes,
+} = state;
+
+function estimateRetainedBytes(value: unknown, seen = new WeakSet<object>()): number {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+  if (typeof value === "number" || typeof value === "bigint") return 8;
+  if (typeof value === "boolean") return 4;
+  if (typeof value !== "object" || seen.has(value)) return 0;
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    return 32 + value.reduce((total, entry) => total + estimateRetainedBytes(entry, seen), 0);
+  }
+
+  let bytes = 64;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    bytes += Buffer.byteLength(key, "utf8") + estimateRetainedBytes(entry, seen);
+  }
+  return bytes;
+}
+
+function capStreamChunkList(values?: string[]): string[] | undefined {
+  if (!values || values.length <= MAX_COMPLETED_STREAM_CHUNKS_PER_STAGE) return values;
+  const kept = values.slice(0, MAX_COMPLETED_STREAM_CHUNKS_PER_STAGE);
+  kept.push(`[TRUNCATED_STREAM_CHUNKS: ${values.length - MAX_COMPLETED_STREAM_CHUNKS_PER_STAGE}]`);
+  return kept;
+}
+
+function capStreamChunks(detail: PendingRequestDetail): PendingRequestDetail {
+  const chunks = detail.streamChunks;
+  if (!chunks) return detail;
+  const capped = { ...chunks };
+  for (const stage of ["provider", "openai", "client"] as const) {
+    if (capped[stage]) capped[stage] = capStreamChunkList(capped[stage]);
+  }
+  return { ...detail, streamChunks: capped };
+}
 
 function deleteCompletedDetail(id: string) {
   completedDetails.delete(id);
+  state.totalCompletedDetailBytes = Math.max(
+    0,
+    state.totalCompletedDetailBytes - (completedDetailBytes.get(id) ?? 0)
+  );
+  completedDetailBytes.delete(id);
   const existingTimer = completedDetailTimers.get(id);
   if (existingTimer) {
     clearTimeout(existingTimer);
@@ -28,7 +97,10 @@ function deleteCompletedDetail(id: string) {
 }
 
 function trimCompletedDetails() {
-  while (completedDetails.size > MAX_COMPLETED_DETAILS) {
+  while (
+    completedDetails.size > MAX_COMPLETED_DETAILS ||
+    state.totalCompletedDetailBytes > MAX_COMPLETED_DETAILS_BYTES
+  ) {
     const oldestId = completedDetails.keys().next().value;
     if (!oldestId) break;
     deleteCompletedDetail(oldestId);
@@ -37,6 +109,30 @@ function trimCompletedDetails() {
 
 export function getCompletedDetails(): Map<string, PendingRequestDetail> {
   return completedDetails;
+}
+
+/**
+ * Read the estimated payload bytes currently accounted to the completed-detail cache.
+ * @returns The cache's estimated payload-byte total.
+ */
+export function getCompletedDetailsByteSize(): number {
+  return state.totalCompletedDetailBytes;
+}
+
+/**
+ * Read the completed-detail cache counters.
+ * @returns Entry, cleanup-timer and estimated payload-byte counts.
+ */
+export function getCompletedDetailsCacheStats(): {
+  entries: number;
+  cleanupTimers: number;
+  bytes: number;
+} {
+  return {
+    entries: completedDetails.size,
+    cleanupTimers: completedDetailTimers.size,
+    bytes: state.totalCompletedDetailBytes,
+  };
 }
 
 export function getEstablishedCallLogId(detailId: string): string | undefined {
@@ -81,12 +177,45 @@ export function linkCompletedDetailToCallLog(
   }
 }
 
-export function storeCompletedDetail(detail: PendingRequestDetail) {
-  completedDetails.set(detail.id, detail);
+/**
+ * Store a detached completed-request preview.
+ * @param input - Completed request detail to cap, detach and cache.
+ * @returns `true` only when the entry remains cached after count and byte-budget eviction.
+ */
+export function storeCompletedDetail(input: PendingRequestDetail): boolean {
+  const detail = capStreamChunks(input);
+  if (estimateRetainedBytes(detail) > MAX_COMPLETED_DETAILS_BYTES) {
+    deleteCompletedDetail(detail.id);
+    return false;
+  }
+
+  // A structured clone gives the cache its own storage: nothing it holds (sliced strings,
+  // nested request objects, the stream-chunk arrays) can keep the caller's pending graph alive.
+  let detached: PendingRequestDetail;
+  try {
+    detached = structuredClone(detail);
+  } catch {
+    // An uncloneable value must not throw out of request finalization (the caller still has
+    // to release the pending slot); the dashboard bridge just skips this entry.
+    deleteCompletedDetail(detail.id);
+    return false;
+  }
+  const detachedBytes = estimateRetainedBytes(detached);
+  state.totalCompletedDetailBytes -= completedDetailBytes.get(detail.id) ?? 0;
+  completedDetails.set(detail.id, detached);
+  completedDetailBytes.set(detail.id, detachedBytes);
+  state.totalCompletedDetailBytes += detachedBytes;
   trimCompletedDetails();
+  return completedDetails.has(detail.id);
 }
 
+/**
+ * Arm (or re-arm) the TTL cleanup timer for a cached completed detail.
+ * @param id - Completed detail id; a no-op unless that id is currently cached, so a rejected
+ *   or already-evicted entry never holds a timer that no cache bound can reach (#51).
+ */
 export function scheduleCompletedDetailCleanup(id: string) {
+  if (!completedDetails.has(id)) return;
   const existingTimer = completedDetailTimers.get(id);
   if (existingTimer) clearTimeout(existingTimer);
   const timer = setTimeout(() => {
@@ -204,10 +333,20 @@ export function clearCompletedDetails() {
   for (const timer of completedDetailTimers.values()) clearTimeout(timer);
   completedDetailTimers.clear();
   completedDetails.clear();
+  completedDetailBytes.clear();
+  state.totalCompletedDetailBytes = 0;
   completedDetailAliases.clear();
   callLogByDetailId.clear();
   detailPairDelta.clear();
 }
+
+// Disposable dashboard cache: the persisted call_logs rows + artifacts stay authoritative.
+registerMemoryPressureEvictor("usage.completedRequestDetails", clearCompletedDetails);
+registerMemoryStoreInspector("usage.completedDetails", () => ({
+  entries: completedDetails.size,
+  bytes: state.totalCompletedDetailBytes,
+  cap: MAX_COMPLETED_DETAILS,
+}));
 
 export function maybeEnrichCompletedDetail(updated: PendingRequestDetail, connectionId: string) {
   void (async () => {
@@ -231,20 +370,24 @@ export function maybeEnrichCompletedDetail(updated: PendingRequestDetail, connec
         if (art.state !== "ready" || !art.artifact) continue;
         const pipeline = art.artifact.pipeline as
           { providerResponse?: unknown; clientResponse?: unknown } | undefined;
+        // #51: keep only a bounded preview in RAM — the artifact (up to 512 KiB) stays on disk.
         if (missingProvider && pipeline?.providerResponse) {
-          updated.providerResponse = pipeline.providerResponse;
+          updated.providerResponse = truncatePendingPreview(pipeline.providerResponse);
         }
         if (missingClient && pipeline?.clientResponse) {
-          updated.clientResponse = pipeline.clientResponse;
+          updated.clientResponse = truncatePendingPreview(pipeline.clientResponse);
         }
         if (
           (missingProvider && art.artifact.responseBody) ||
           (missingClient && art.artifact.responseBody)
         ) {
-          if (missingProvider) updated.providerResponse = art.artifact.responseBody;
-          if (missingClient) updated.clientResponse = art.artifact.responseBody;
+          const responsePreview = truncatePendingPreview(art.artifact.responseBody);
+          if (missingProvider) updated.providerResponse = responsePreview;
+          if (missingClient) updated.clientResponse = responsePreview;
         }
         if (updated.providerResponse || updated.clientResponse) {
+          // The finalized request is backed by its artifact now; drop the stream chunk copy.
+          updated.streamChunks = null;
           if (completedDetails.has(updated.id)) storeCompletedDetail(updated);
           break;
         }

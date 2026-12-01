@@ -84,6 +84,22 @@ export function isReservedProviderPrefix(value: unknown): boolean {
 }
 
 /**
+ * Reserved prefixes that were promoted to built-in REGISTRY ids AFTER operators
+ * could already create compatible nodes with them (e.g. `inferx`, long reached
+ * through an openai-compatible node). For these, an EXISTING compatible node with
+ * the prefix keeps winning at runtime — so its credentials and custom base URL are
+ * not silently swapped for the built-in provider — and the built-in provider only
+ * answers when no such node exists. New nodes still cannot claim the prefix
+ * (write-path validation keeps rejecting it via `isReservedProviderPrefix`).
+ */
+export const LEGACY_COMPATIBLE_NODE_PREFIXES: ReadonlySet<string> = new Set(["inferx"]);
+
+/** True when an existing compatible node may still own this reserved prefix. */
+export function isLegacyCompatibleNodePrefix(value: unknown): boolean {
+  return typeof value === "string" && LEGACY_COMPATIBLE_NODE_PREFIXES.has(value);
+}
+
+/**
  * Zod-friendly rejection message for a reserved prefix. Names the colliding
  * prefix and tells the operator what to pick instead.
  */

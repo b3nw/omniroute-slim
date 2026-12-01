@@ -9,6 +9,7 @@
 
 import { getProviderAlias } from "@/shared/constants/providers";
 import { hasUnsafeModelIdSyntax } from "../utils/modelIdSafety.ts";
+import { RENDERHOUR_SPEECH_PROVIDER } from "./providers/registry/renderhour/mediaModels.ts";
 
 interface AudioModel {
   id: string;
@@ -583,6 +584,7 @@ export const AUDIO_SPEECH_PROVIDERS: Record<string, AudioProvider> = {
       { id: "tts-1", name: "TTS 1" },
     ],
   },
+  renderhour: RENDERHOUR_SPEECH_PROVIDER,
 };
 
 /**

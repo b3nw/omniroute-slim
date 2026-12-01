@@ -230,9 +230,9 @@ for (const [label, clientStream] of [
   });
 }
 
-// ── d. combo startup timeout disarmed at headers, not after body drain ───────
+// ── d. combo startup timeout disarmed on first SSE data event, not bare headers ──
 
-test("combo target startup timeout is disarmed on 200 headers, before the SSE body is drained", async () => {
+test("combo target startup timeout is disarmed on first SSE data chunk, before the rest of the SSE body is drained", async () => {
   const controller = new AbortController();
   const events = [];
   registerComboTargetTimeoutDisarm(controller.signal, () => events.push("disarm"));
@@ -251,10 +251,106 @@ test("combo target startup timeout is disarmed on 200 headers, before the SSE bo
   assert.equal(result.success, true);
   const json = await result.response.json();
   assert.equal(json.choices[0].message.content, "Hello");
-  // The disarmer is reachable from both the client signal and the derived stream
-  // signal (propagateComboTargetTimeoutDisarm), so it may run more than once —
-  // the real runner disarm is idempotent. What matters is that it ran first.
-  assert.equal(events[0], "disarm", `disarm must precede body chunks, got ${events.join(",")}`);
+  // The disarmer fires as soon as the first SSE `data:` chunk (chunk0) is received,
+  // before the remaining chunks (chunk1, chunk2/[DONE]) are drained.
+  const firstDisarmIdx = events.indexOf("disarm");
+  const chunk0Idx = events.indexOf("chunk0");
+  const chunk1Idx = events.indexOf("chunk1");
+  assert.ok(firstDisarmIdx > chunk0Idx, `disarm must follow first SSE data chunk, got ${events.join(",")}`);
+  assert.ok(firstDisarmIdx < chunk1Idx, `disarm must precede remaining SSE body chunks, got ${events.join(",")}`);
+});
+
+test("combo target startup timeout is NOT disarmed on bare 200 SSE headers or keep-alive comments, and aborts reader on timeout", async () => {
+  const controller = new AbortController();
+  const events = [];
+  let streamCancelled = false;
+  registerComboTargetTimeoutDisarm(controller.signal, () => events.push("disarm"));
+
+  const { result } = await invokeChatCore({
+    provider: "nvidia",
+    body: { ...BASE_BODY, stream: false },
+    signal: controller.signal,
+    respond: () => {
+      let sentKeepAlive = false;
+      const body = new ReadableStream({
+        pull(streamController) {
+          if (!sentKeepAlive) {
+            sentKeepAlive = true;
+            streamController.enqueue(encoder.encode(": keep-alive\n\n"));
+            setTimeout(() => controller.abort(new Error("Combo per-target startup timeout")), 25);
+            return;
+          }
+          return new Promise(() => {});
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+
+  assert.equal(result.success, false);
+  assert.equal(result.status, 499);
+  assert.deepEqual(events, [], "stalled/keepalive-only SSE response must NOT disarm startup timer");
+  assert.equal(streamCancelled, true, "upstream SSE reader must be cancelled on abort");
+});
+
+test("combo target startup timeout is NOT disarmed when a 200 SSE stream closes with 0 data events", async () => {
+  const controller = new AbortController();
+  const events = [];
+  registerComboTargetTimeoutDisarm(controller.signal, () => events.push("disarm"));
+
+  const { result } = await invokeChatCore({
+    provider: "nvidia",
+    body: { ...BASE_BODY, stream: false },
+    signal: controller.signal,
+    respond: () =>
+      new Response(": keep-alive\n\n", {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      }),
+  });
+
+  assert.equal(result.success, false);
+  assert.equal(result.status, 502);
+  assert.deepEqual(events, [], "empty 200 SSE response must NOT disarm startup timer");
+});
+
+test("aborting signal mid-SSE-drain cancels upstream reader and returns 499 instead of draining in background", async () => {
+  const controller = new AbortController();
+  const events = [];
+  let streamCancelled = false;
+  registerComboTargetTimeoutDisarm(controller.signal, () => events.push("disarm"));
+
+  const { result } = await invokeChatCore({
+    provider: "nvidia",
+    body: { ...BASE_BODY, stream: false },
+    signal: controller.signal,
+    respond: () => {
+      let step = 0;
+      const body = new ReadableStream({
+        pull(streamController) {
+          step += 1;
+          if (step === 1) {
+            streamController.enqueue(encoder.encode(SSE_CHUNKS[0]));
+            setTimeout(() => controller.abort(new Error("Combo global timeout")), 25);
+            return;
+          }
+          return new Promise(() => {});
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+
+  assert.equal(result.success, false);
+  assert.equal(result.status, 499);
+  assert.ok(events.includes("disarm"), "first data chunk disarms per-target startup timer");
+  assert.equal(streamCancelled, true, "mid-drain abort must cancel the upstream reader");
 });
 
 test("combo target startup timeout is NOT disarmed early when upstream headers are an error", async () => {

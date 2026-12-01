@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import { cn } from "@/shared/utils/cn";
-import { formatResetTime } from "./utils";
+import { formatQuotaAmountPair, formatResetTime } from "./utils";
 import { translateUsageOrFallback } from "./i18nFallback";
 
 // Calculate color based on remaining percentage
@@ -75,6 +75,8 @@ export default function QuotaProgressBar({
   resetTime = null,
   staleAfterReset = false,
   showUsageCount = true,
+  currency = "",
+  quotaSource = "",
 }) {
   const t = useTranslations("usage");
   const colors = getColorClasses(percentage);
@@ -105,7 +107,7 @@ export default function QuotaProgressBar({
         <div className={cn("h-2 rounded-full overflow-hidden", colors.bgLight)}>
           <div
             className={cn("h-full transition-all duration-300", colors.bg)}
-            style={{ width: `${Math.min(remaining, 100)}%` }}
+            style={{ width: `${remainingPercentage}%` }}
           />
         </div>
       )}
@@ -113,7 +115,11 @@ export default function QuotaProgressBar({
       {/* Usage details and countdown */}
       <div className="flex items-center justify-between text-xs text-text-muted">
         <span>
-          {showUsageCount ? `${used.toLocaleString()} / ${total.toLocaleString()} requests` : null}
+          {showUsageCount
+            ? currency
+              ? formatQuotaAmountPair(used, total, currency, quotaSource)
+              : `${used.toLocaleString()} / ${total.toLocaleString()} requests`
+            : null}
         </span>
         {staleAfterReset ? (
           <div className="flex items-center gap-1">

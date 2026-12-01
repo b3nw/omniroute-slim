@@ -730,12 +730,12 @@ test("Tier 2: Thought Signature Caching & Single-Signature Cardinality", () => {
 // ============================================================================
 
 test("Tier 3: Reasoning Parameter Mapping for Gemini 2.5 vs Gemini 3", () => {
-  // Gemini 3 Flash maps to thinkingLevel
-  const gem3FlashMinimal = handleReasoningParameters(
+  // Gemini 3 Flash maps to thinkingLevel; gemini-3-flash accepts THINKING_LEVEL_MINIMAL.
+  const gem3FlashDisabled = handleReasoningParameters(
     { reasoning_effort: "none" },
     "gemini-3-flash"
   );
-  assert.deepEqual(gem3FlashMinimal, {
+  assert.deepEqual(gem3FlashDisabled, {
     thinkingLevel: "minimal",
     include_thoughts: true,
   });
@@ -807,13 +807,51 @@ test("Tier 3: Reasoning Parameter Mapping for Gemini 2.5 vs Gemini 3", () => {
     else process.env.GEMINI_CLI_DEFAULT_FLASH_THINKING_LEVEL = savedFlashLevel;
   }
 
-  // Gemini 3.8 Flash & Gemini 3.1/3.5 Flash-Lite recognized as isGem3Flash
+  // Gemini 3.8 Flash & Gemini 3.1/3.5 Flash-Lite recognized as isGem3Flash. "none" and
+  // "minimal" keep MINIMAL where the model accepts it and clamp to "low" where it is a 400.
+  const minimalLevels: Record<string, string> = {
+    "gemini-3.8-flash": "low",
+    "gemini-3.5-flash": "minimal",
+    "gemini-3.1-flash-lite": "minimal",
+    "gemini-3.5-flash-lite": "minimal",
+  };
+  for (const [flashModel, expected] of Object.entries(minimalLevels)) {
+    for (const effort of ["none", "minimal"]) {
+      assert.deepEqual(
+        handleReasoningParameters({ reasoning_effort: effort }, flashModel),
+        { thinkingLevel: expected, include_thoughts: true },
+        `${flashModel} ${effort} -> ${expected}`
+      );
+    }
+  }
+  // Pro rejects MINIMAL too.
+  assert.equal(
+    handleReasoningParameters({ reasoning_effort: "none" }, "gemini-3-pro-preview")?.thinkingLevel,
+    "low"
+  );
+  // A MINIMAL env default and a client thinkingConfig passthrough are clamped the same way.
+  const savedMinimalDefault = process.env.GEMINI_CLI_DEFAULT_FLASH_THINKING_LEVEL;
+  try {
+    process.env.GEMINI_CLI_DEFAULT_FLASH_THINKING_LEVEL = "minimal";
+    assert.equal(handleReasoningParameters({}, "gemini-3.8-flash")?.thinkingLevel, "low");
+    assert.equal(handleReasoningParameters({}, "gemini-3.5-flash")?.thinkingLevel, "minimal");
+  } finally {
+    if (savedMinimalDefault === undefined) {
+      delete process.env.GEMINI_CLI_DEFAULT_FLASH_THINKING_LEVEL;
+    } else {
+      process.env.GEMINI_CLI_DEFAULT_FLASH_THINKING_LEVEL = savedMinimalDefault;
+    }
+  }
+  assert.deepEqual(
+    handleReasoningParameters({ thinkingConfig: { thinkingLevel: "MINIMAL" } }, "gemini-3.8-flash"),
+    { thinkingLevel: "LOW" }
+  );
+  assert.deepEqual(
+    handleReasoningParameters({ thinkingConfig: { thinkingLevel: "MINIMAL" } }, "gemini-3.5-flash"),
+    { thinkingLevel: "MINIMAL" }
+  );
+
   for (const flashModel of ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]) {
-    assert.deepEqual(
-      handleReasoningParameters({ reasoning_effort: "none" }, flashModel),
-      { thinkingLevel: "minimal", include_thoughts: true },
-      `${flashModel} none -> minimal`
-    );
     assert.deepEqual(
       handleReasoningParameters({ reasoning_effort: "medium" }, flashModel),
       { thinkingLevel: "medium", include_thoughts: true },
@@ -1300,7 +1338,9 @@ test("Phase 3: translateChatRequestToGeminiCli scrubs 3rd-party system prompts, 
   assert.equal(decls[0].description, "Reads a file from disk");
   assert.equal(decls[1].name, "bash");
   assert.equal(decls[1].description, "Executes a bash command");
-  assert.deepEqual(reqPayload.toolConfig?.functionCallingConfig.allowedFunctionNames, ["read_file"]);
+  assert.deepEqual(reqPayload.toolConfig?.functionCallingConfig.allowedFunctionNames, [
+    "read_file",
+  ]);
 
   // 3. Clean functionCall and functionResponse names + thoughtSignature on first functionCall only
   const modelTurn = reqPayload.contents.find((c) => c.role === "model");
@@ -1514,5 +1554,9 @@ test("Phase 3: authentic @google/gemini-cli functionResponse contract with { id,
   // Verify user_prompt_id matches session_id on tool response turn
   const sessionId = translated.body.request.session_id as string;
   const userPromptId = translated.body.user_prompt_id as string;
-  assert.equal(userPromptId, sessionId, "user_prompt_id on tool-response turn must stay identical to sessionId");
+  assert.equal(
+    userPromptId,
+    sessionId,
+    "user_prompt_id on tool-response turn must stay identical to sessionId"
+  );
 });

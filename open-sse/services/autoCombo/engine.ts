@@ -18,6 +18,7 @@ import {
   type ScoredProvider,
 } from "./scoring";
 import { getTaskFitness } from "./taskFitness";
+import { normalizeTaskCategory } from "./tierFitness";
 import { getModePack } from "./modePacks";
 import { getSelfHealingManager } from "./selfHealing";
 import { classifyPromptIntent } from "../intentClassifier";
@@ -225,7 +226,7 @@ export function selectProvider(
   // ── Intent classification (ClawRouter Feature #10/11) ────────────────────
   // When taskType is generic ('default'), attempt to classify the prompt intent
   // using the multilingual intentClassifier for better task fitness scoring.
-  let effectiveTaskType = taskType;
+  let effectiveTaskType = normalizeTaskCategory(taskType);
   if ((taskType === "default" || taskType === "") && promptMessages?.length) {
     // Extract text from last user message for classification
     const lastUserMsg = [...promptMessages].reverse().find((m) => m.role === "user");
@@ -241,7 +242,7 @@ export function selectProvider(
             : "";
       if (text.length > 10) {
         const intent = classifyPromptIntent(text);
-        effectiveTaskType = intent; // 'code' | 'reasoning' | 'simple' | 'medium'
+        effectiveTaskType = normalizeTaskCategory(intent);
       }
     }
   }

@@ -73,6 +73,25 @@ export const USAGE_FETCHER_PROVIDERS = [
   "cnl",
   // AgentRouter (New-API) console balance (GET /api/user/self)
   "agentrouter",
+  // InferX tenant billing summary (session cookie, informational credit balance).
+  // Deliberately not mirrored into services/usage.ts USAGE_FETCHER_PROVIDERS, which
+  // also wires quota-preflight routing — InferX must stay out of routing decisions.
+  "inferx",
+  // Kilo Code OAuth credit balance (GET api.kilo.ai/api/profile/balance). Informational
+  // only for the same reason as inferx — Kilo also serves free/anonymous models, so a
+  // $0 balance must never gate routing. Dispatched in services/usage.ts but not in its
+  // USAGE_FETCHER_PROVIDERS.
+  "kilocode",
+  // Mistral Vibe / API Studio monthly budget (GET api.mistral.ai/v1/billing/budget +
+  // /subscription). Informational only for the same reason as inferx/kilocode: dispatched
+  // in services/usage.ts but not in its USAGE_FETCHER_PROVIDERS, so it never registers a
+  // quota-preflight fetcher. `mistral-vibe` (#57) reads the same budget with its Vibe key.
+  "mistral",
+  "mistral-vibe",
+  // Google AI Studio self-tracked RPM/TPM/RPD usage (local usage_history vs
+  // geminiRateLimits.json). Visibility-only for Provider Limits: dispatched in
+  // services/usage.ts but intentionally not in its USAGE_FETCHER_PROVIDERS.
+  "gemini",
 ] as const;
 
 export type UsageFetcherProvider = (typeof USAGE_FETCHER_PROVIDERS)[number];

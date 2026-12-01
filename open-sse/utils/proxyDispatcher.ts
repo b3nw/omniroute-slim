@@ -1,5 +1,5 @@
 import "./setupPolyfill.ts";
-import { Agent, ProxyAgent, type Dispatcher } from "undici";
+import { Agent, Pool, ProxyAgent, type buildConnector, type Dispatcher } from "undici";
 import { getUpstreamTimeoutConfig } from "@/shared/utils/runtimeTimeouts";
 import { stripIpv6Brackets, detectIpLiteralFamily, parseProxyFamily } from "./proxyFamily.ts";
 import { createSocksDispatcherWithFamily } from "./socksConnectorWithFamily.ts";
@@ -498,6 +498,11 @@ function buildProxyDispatcher(
   // `{ family, autoSelectFamily }` pin. At runtime undici merges these options into
   // net.connect (the uri already carries the host:port), so the partial pin is
   // valid; the cast suppresses the spurious missing-`port` error.
+  // ProxyAgent always sends the proxy hostname as TLS SNI, which Node rejects for an IP literal
+  // (RFC 6066 forbids it). For an IP-literal HTTPS proxy, drop that SNI on the proxy socket: the
+  // certificate is still verified against the IP SAN. A named proxy keeps SNI + DNS-SAN checks.
+  const isIpLiteralHttpsProxy =
+    parsed.protocol === "https:" && detectIpLiteralFamily(parsed.hostname) !== null;
   return new ProxyAgent({
     uri: cleanUri,
     // undici 8.6+ forwards plain-HTTP requests through the proxy as an origin
@@ -509,6 +514,27 @@ function buildProxyDispatcher(
     ...options,
     ...(family !== null
       ? { proxyTls: { family, autoSelectFamily: false } as ProxyAgent.Options["proxyTls"] }
+      : {}),
+    ...(isIpLiteralHttpsProxy
+      ? {
+          clientFactory: (proxyOrigin: URL, clientOpts: object) => {
+            const innerConnect = (clientOpts as { connect?: buildConnector.connector }).connect;
+            const connect: buildConnector.connector | undefined =
+              typeof innerConnect === "function"
+                ? (connectOpts, callback) => {
+                    if (
+                      connectOpts &&
+                      typeof connectOpts.servername === "string" &&
+                      detectIpLiteralFamily(connectOpts.servername) !== null
+                    ) {
+                      return innerConnect({ ...connectOpts, servername: undefined }, callback);
+                    }
+                    return innerConnect(connectOpts, callback);
+                  }
+                : innerConnect;
+            return new Pool(proxyOrigin, { ...clientOpts, connect });
+          },
+        }
       : {}),
   });
 }

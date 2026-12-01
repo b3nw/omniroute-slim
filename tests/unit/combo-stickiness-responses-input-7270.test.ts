@@ -79,13 +79,15 @@ function responsesBody(combo: Record<string, unknown>, firstMessage: string) {
 
 async function dispatchConnection(
   combo: Record<string, unknown>,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  endpointPath = "/v1/responses"
 ): Promise<string> {
   let conn = "?";
   await handleComboChat({
     body,
     combo,
     allCombos: [combo],
+    endpointPath,
     isModelAvailable: async () => true,
     relayOptions: undefined,
     signal: undefined,
@@ -124,23 +126,32 @@ test("normalizeStickinessMessages: covers .messages, .input array and .input str
   });
   assert.deepEqual(fromMessages, [{ role: "user", content: "hi" }]);
 
-  const fromInputArray = stick.normalizeStickinessMessages({
-    input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
-  });
+  const fromInputArray = stick.normalizeStickinessMessages(
+    {
+      input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
+    },
+    "/v1/responses"
+  );
   assert.ok(Array.isArray(fromInputArray) && fromInputArray.length === 1);
 
-  const fromInputString = stick.normalizeStickinessMessages({ input: "plain string turn" });
+  const fromInputString = stick.normalizeStickinessMessages(
+    { input: "plain string turn" },
+    "/v1/responses"
+  );
   assert.deepEqual(fromInputString, [{ role: "user", content: "plain string turn" }]);
 
   // .messages wins over .input when both present (Chat Completions precedence).
-  const both = stick.normalizeStickinessMessages({
-    messages: [{ role: "user", content: "from messages" }],
-    input: "from input",
-  });
+  const both = stick.normalizeStickinessMessages(
+    {
+      messages: [{ role: "user", content: "from messages" }],
+      input: "from input",
+    },
+    "/v1/responses"
+  );
   assert.deepEqual(both, [{ role: "user", content: "from messages" }]);
 
-  assert.equal(stick.normalizeStickinessMessages({}), null);
-  assert.equal(stick.normalizeStickinessMessages(null), null);
+  assert.equal(stick.normalizeStickinessMessages({}, "/v1/responses"), null);
+  assert.equal(stick.normalizeStickinessMessages(null, "/v1/responses"), null);
 });
 
 test("normalizeStickinessMessages: .input array of PLAIN STRINGS maps to user messages (#7270 bare-string-array gap)", () => {
@@ -151,9 +162,12 @@ test("normalizeStickinessMessages: .input array of PLAIN STRINGS maps to user me
   // Array.isArray(input) branch cast the array straight through unmapped, so
   // deriveMessageHash's `messages.find(m => m?.role === "user")` never matched a bare
   // string and the key stayed null (fail-open), same bug as #7270 for this narrower shape.
-  const fromPlainStringArray = stick.normalizeStickinessMessages({
-    input: ["First turn of the conversation, plain string item"],
-  });
+  const fromPlainStringArray = stick.normalizeStickinessMessages(
+    {
+      input: ["First turn of the conversation, plain string item"],
+    },
+    "/v1/responses"
+  );
   assert.deepEqual(fromPlainStringArray, [
     { role: "user", content: "First turn of the conversation, plain string item" },
   ]);
@@ -164,9 +178,12 @@ test("normalizeStickinessMessages: .input array of PLAIN STRINGS maps to user me
 
   // Mixed arrays (bare string turn followed by a structured item) must only map the
   // bare-string entries, leaving object items untouched.
-  const mixed = stick.normalizeStickinessMessages({
-    input: ["plain turn", { role: "user", content: [{ type: "input_text", text: "hi" }] }],
-  });
+  const mixed = stick.normalizeStickinessMessages(
+    {
+      input: ["plain turn", { role: "user", content: [{ type: "input_text", text: "hi" }] }],
+    },
+    "/v1/responses"
+  );
   assert.deepEqual(mixed?.[0], { role: "user", content: "plain turn" });
   assert.deepEqual(mixed?.[1], { role: "user", content: [{ type: "input_text", text: "hi" }] });
 });
@@ -179,12 +196,52 @@ test("an .input-shaped Responses body yields a stable, non-null stickiness key",
     null,
     "body.messages is absent on the Responses API — the old key source is null"
   );
-  // New behavior: the normalized view produces a stable key.
-  const key1 = stick.deriveMessageHash(stick.normalizeStickinessMessages(body));
-  const key2 = stick.deriveMessageHash(stick.normalizeStickinessMessages(body));
+  // New behavior: the normalized view produces a stable key on /v1/responses.
+  const key1 = stick.deriveMessageHash(stick.normalizeStickinessMessages(body, "/v1/responses"));
+  const key2 = stick.deriveMessageHash(stick.normalizeStickinessMessages(body, "/v1/responses"));
   assert.ok(key1 !== null, "normalized Responses body must yield a key");
   assert.match(key1!, /^[a-f0-9]{16}$/);
   assert.equal(key1, key2, "stable across calls");
+});
+
+test("normalizeStickinessMessages: exempts /v1/embeddings and scopes .input coercion to /v1/responses (#46)", () => {
+  assert.equal(
+    stick.normalizeStickinessMessages({ input: ["healthcheck"] }, "/v1/embeddings"),
+    null
+  );
+  assert.equal(stick.normalizeStickinessMessages({ input: "healthcheck" }, "/v1/embeddings"), null);
+  assert.equal(
+    stick.normalizeStickinessMessages(
+      { messages: [{ role: "user", content: "healthcheck" }] },
+      "/v1/embeddings"
+    ),
+    null
+  );
+  assert.equal(
+    stick.normalizeStickinessMessages({ input: ["healthcheck"] }, "/v1/chat/completions"),
+    null
+  );
+  assert.equal(stick.normalizeStickinessMessages({ input: ["healthcheck"] }), null);
+});
+
+test("normalizeStickinessMessages: coerces .input on the /codex Responses alias (#46)", () => {
+  // next.config.mjs rewrites /codex/:path* → /api/v1/responses, but handleChat forwards
+  // the original pathname, so /codex and /codex/<sub> must keep Responses stickiness.
+  for (const endpoint of ["/codex", "/codex/", "/codex/v1", "codex", "codex/v1"]) {
+    assert.deepEqual(
+      stick.normalizeStickinessMessages({ input: "codex turn" }, endpoint),
+      [{ role: "user", content: "codex turn" }],
+      `${endpoint} must coerce .input string`
+    );
+    assert.deepEqual(
+      stick.normalizeStickinessMessages({ input: ["codex turn"] }, endpoint),
+      [{ role: "user", content: "codex turn" }],
+      `${endpoint} must coerce .input array`
+    );
+  }
+  // Lookalike prefixes are not the alias, and embeddings stays exempt even under /codex.
+  assert.equal(stick.normalizeStickinessMessages({ input: "x" }, "/codexfoo"), null);
+  assert.equal(stick.normalizeStickinessMessages({ input: ["x"] }, "/codex/v1/embeddings"), null);
 });
 
 test("round-robin: a sessionless Responses-API conversation re-pins across turns (#7270)", async () => {
@@ -203,6 +260,27 @@ test("round-robin: a sessionless Responses-API conversation re-pins across turns
     `turns 2..5 must stick to one connection, got: ${conns.join(", ")}`
   );
   assert.equal(conns[1], conns[0], "turn 2 must reuse turn 1's connection");
+});
+
+test("round-robin: a sessionless Responses-API conversation on the /codex alias re-pins across turns (#46)", async () => {
+  for (const endpoint of ["/codex", "/codex/v1"]) {
+    const combo = rrCombo(`rr-resp-stick-codex-${endpoint.replaceAll("/", "_")}`);
+    const conns: string[] = [];
+    for (let turn = 0; turn < 5; turn++) {
+      conns.push(
+        await dispatchConnection(
+          combo,
+          responsesBody(combo, `Refactor the streaming handler via ${endpoint}.`),
+          endpoint
+        )
+      );
+    }
+    assert.equal(
+      new Set(conns).size,
+      1,
+      `${endpoint} turns must stick to one connection, got: ${conns.join(", ")}`
+    );
+  }
 });
 
 // Responses-API shape variant: `.input` is an array of PLAIN STRING items (each string
@@ -253,4 +331,103 @@ test("round-robin: distinct Responses-API conversations still spread (#7270 spre
     Object.keys(hist).length > 1,
     `distinct conversations must spread across connections, got: ${JSON.stringify(hist)}`
   );
+});
+
+test("/v1/embeddings: handleComboChat skips stickiness, never records a binding, and ignores pre-existing bindings (#46)", async () => {
+  // 1. Round-robin combo on /v1/embeddings must rotate across connections even for identical input
+  const rr = rrCombo("rr-embed-exempt");
+  const rrEmbedBody = { model: rr.name, input: ["healthcheck"] };
+
+  // Seed a pre-existing sticky binding for the same combo + input text (as if recorded on /v1/responses)
+  const seededProbe = await stick.applySessionStickiness(
+    [
+      {
+        kind: "model",
+        stepId: "s0",
+        executionKey: "k0",
+        modelStr: "codex/m-a",
+        provider: "codex",
+        providerId: "codex",
+        connectionId: "conn-A",
+        weight: 1,
+        label: null,
+      },
+      {
+        kind: "model",
+        stepId: "s1",
+        executionKey: "k1",
+        modelStr: "codex/m-b",
+        provider: "codex",
+        providerId: "codex",
+        connectionId: "conn-B",
+        weight: 1,
+        label: null,
+      },
+    ],
+    [{ role: "user", content: "healthcheck" }],
+    rr.name
+  );
+  assert.ok(seededProbe.messageHash, "expected scoped hash for seeded binding");
+  stick.recordStickyBinding(seededProbe.messageHash!, "conn-C", rr.name);
+
+  const rrConns: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    rrConns.push(await dispatchConnection(rr, rrEmbedBody, "/v1/embeddings"));
+  }
+  assert.ok(
+    new Set(rrConns).size > 1,
+    `round-robin /v1/embeddings must rotate rather than stick to pre-existing binding, got: ${rrConns.join(", ")}`
+  );
+  // Pre-existing binding for the shared combo name must not be overwritten or wiped by /v1/embeddings
+  assert.equal(stick.peekStickyConnectionId(seededProbe.messageHash!), "conn-C");
+
+  // 2. Priority combo on /v1/embeddings must never record a sticky binding and must ignore pre-existing bindings
+  const priorityCombo = {
+    ...rrCombo("priority-embed-exempt"),
+    strategy: "priority",
+  };
+  const priorityEmbedBody = { model: priorityCombo.name, input: ["healthcheck"] };
+  const prioProbe = await stick.applySessionStickiness(
+    [
+      {
+        kind: "model",
+        stepId: "p0",
+        executionKey: "pk0",
+        modelStr: "codex/m-a",
+        provider: "codex",
+        providerId: "codex",
+        connectionId: "conn-A",
+        weight: 1,
+        label: null,
+      },
+      {
+        kind: "model",
+        stepId: "p1",
+        executionKey: "pk1",
+        modelStr: "codex/m-b",
+        provider: "codex",
+        providerId: "codex",
+        connectionId: "conn-B",
+        weight: 1,
+        label: null,
+      },
+    ],
+    [{ role: "user", content: "healthcheck" }],
+    priorityCombo.name
+  );
+  assert.ok(prioProbe.messageHash);
+
+  const firstConn = await dispatchConnection(priorityCombo, priorityEmbedBody, "/v1/embeddings");
+  assert.equal(firstConn, "conn-A");
+  assert.equal(
+    stick.peekStickyConnectionId(prioProbe.messageHash!),
+    null,
+    "/v1/embeddings must not record a sticky binding"
+  );
+
+  // Even if a pre-existing binding points to conn-C, /v1/embeddings ignores it and still dispatches conn-A
+  stick.recordStickyBinding(prioProbe.messageHash!, "conn-C", priorityCombo.name);
+  const secondConn = await dispatchConnection(priorityCombo, priorityEmbedBody, "/v1/embeddings");
+  assert.equal(secondConn, "conn-A");
+  assert.equal(stick.peekStickyConnectionId(prioProbe.messageHash!), "conn-C");
 });

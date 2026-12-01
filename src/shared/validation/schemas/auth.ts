@@ -121,9 +121,12 @@ export const importAgyAuthBulkSchema = z.object({
 export const oauthExchangeSchema = z.object({
   code: z.string().trim().min(1),
   redirectUri: z.string().trim().min(1),
+  connectionId: z.string().trim().min(1).optional(),
   codeVerifier: z.string().trim().min(1).optional(),
   state: z.string().nullable().optional(),
   projectId: z.string().trim().optional(),
+  clientId: z.string().trim().optional(),
+  clientSecret: z.string().trim().optional(),
 });
 
 export const oauthPollSchema = z.object({
@@ -155,6 +158,23 @@ export const oauthDeviceCompleteSchema = z.object({
   id_token: z.string().trim().optional(),
   expires_in: z.number().int().positive().optional(),
   connectionId: z.string().optional(),
+});
+
+/**
+ * Create a single-use public remote auth link (`POST /api/oauth/[provider]/public-link`).
+ * Optional `connectionId` binds the link to re-authenticate an existing connection.
+ */
+export const oauthPublicLinkSchema = z.object({
+  connectionId: z.string().trim().min(1).optional(),
+});
+
+/**
+ * Complete a public `code_paste` remote auth link (`POST /api/connect/[provider]/[token]`).
+ * Accepts either `{ code: "CODE#STATE" }` or `{ code: "CODE", state: "STATE" }`.
+ */
+export const oauthRemoteCodeCompleteSchema = z.object({
+  code: z.string().trim().min(1, "Authorization code is required"),
+  state: z.string().trim().min(1).optional(),
 });
 
 /**

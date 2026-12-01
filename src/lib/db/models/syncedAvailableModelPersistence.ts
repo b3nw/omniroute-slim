@@ -21,7 +21,7 @@ type ModelNormalizer<T> = (models: unknown) => T[];
 // `getAllSyncedAvailableModels`, so a static import would be circular).
 let reconcileAfterSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
-function scheduleReconcileAfterSyncWrite(): void {
+export function scheduleReconcileAfterSyncWrite(): void {
   if (reconcileAfterSyncTimer) return; // debounce bursty multi-connection writes
   reconcileAfterSyncTimer = setTimeout(() => {
     reconcileAfterSyncTimer = null;
@@ -39,7 +39,13 @@ export function finishSyncedAvailableModelsWrite(): void {
   invalidateModelCatalogCache();
 }
 
-export function persistCanonicalSyncedAvailableModels<T>(
+/**
+ * Pure synchronous SQLite read-diff-write for connection-scoped synced models.
+ * Callers running inside a larger `db.transaction` invoke this directly and run
+ * {@link finishSyncedAvailableModelsWrite} + {@link scheduleReconcileAfterSyncWrite}
+ * strictly post-commit when it returns `true`.
+ */
+export function writeCanonicalSyncedAvailableModelsSync<T>(
   key: string,
   normalizedModels: T[],
   normalizeModels: ModelNormalizer<T>
@@ -74,6 +80,16 @@ export function persistCanonicalSyncedAvailableModels<T>(
       "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('syncedAvailableModels', ?, ?)"
     ).run(key, JSON.stringify(normalizedModels));
   }
+  return true;
+}
+
+export function persistCanonicalSyncedAvailableModels<T>(
+  key: string,
+  normalizedModels: T[],
+  normalizeModels: ModelNormalizer<T>
+): boolean {
+  const changed = writeCanonicalSyncedAvailableModelsSync(key, normalizedModels, normalizeModels);
+  if (!changed) return false;
   finishSyncedAvailableModelsWrite();
   scheduleReconcileAfterSyncWrite();
   return true;

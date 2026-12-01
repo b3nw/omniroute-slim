@@ -158,7 +158,16 @@ export function upsertTokenLimit(input: UpsertTokenLimitInput): TokenLimit {
                    reset_time     = excluded.reset_time,
                    enabled        = excluded.enabled,
                    updated_at     = datetime('now')`
-  ).run({ id, apiKeyId: input.apiKeyId, scopeType, scopeValue, tokenLimit, resetInterval, resetTime, enabled });
+  ).run({
+    id,
+    apiKeyId: input.apiKeyId,
+    scopeType,
+    scopeValue,
+    tokenLimit,
+    resetInterval,
+    resetTime,
+    enabled,
+  });
 
   const row = db
     .prepare(
@@ -255,6 +264,62 @@ export function getWindowUsage(limit: TokenLimit, now = Date.now()): number {
 }
 
 /**
+ * Read-only sum of billable tokens in usage_history for this limit's API key
+ * within the active window, filtered by scope (model / provider / global).
+ * Mirrors tokenLimitCounter.seedWindowUsageFromHistory without mutating
+ * api_key_token_counters (safe for GET status endpoints).
+ */
+export function getWindowUsageFromHistory(limit: TokenLimit, now = Date.now()): number {
+  const { periodStartAt } = resetWindowIfElapsed(limit, now);
+  const lowerBound = new Date(periodStartAt).toISOString();
+  const db = getDbInstance();
+
+  // Canonical billable total = input + output + reasoning. tokens_cache_read and
+  // tokens_cache_creation are already included in tokens_input (migration 012).
+  const tokenSum = `COALESCE(SUM(
+      COALESCE(tokens_input, 0) + COALESCE(tokens_output, 0)
+      + COALESCE(tokens_reasoning, 0)
+    ), 0) AS total`;
+
+  let row: unknown;
+  if (limit.scopeType === "model") {
+    row = db
+      .prepare(
+        `SELECT ${tokenSum} FROM usage_history
+         WHERE api_key_id = ? AND model = ? AND timestamp >= ?`
+      )
+      .get(limit.apiKeyId, limit.scopeValue, lowerBound);
+  } else if (limit.scopeType === "provider") {
+    row = db
+      .prepare(
+        `SELECT ${tokenSum} FROM usage_history
+         WHERE api_key_id = ? AND provider = ? AND timestamp >= ?`
+      )
+      .get(limit.apiKeyId, limit.scopeValue, lowerBound);
+  } else {
+    row = db
+      .prepare(
+        `SELECT ${tokenSum} FROM usage_history
+         WHERE api_key_id = ? AND timestamp >= ?`
+      )
+      .get(limit.apiKeyId, lowerBound);
+  }
+
+  const total = toNumber(asRecord(row).total);
+  return total > 0 ? Math.floor(total) : 0;
+}
+
+/**
+ * Read-only effective window usage: reads api_key_token_counters first and
+ * falls back to usage_history when the counter is cold (0), without writing.
+ */
+export function getEffectiveWindowUsage(limit: TokenLimit, now = Date.now()): number {
+  const counterUsage = getWindowUsage(limit, now);
+  if (counterUsage > 0) return counterUsage;
+  return getWindowUsageFromHistory(limit, now);
+}
+
+/**
  * Atomically add `tokens` to the counter for (limitId, windowStart) and return
  * the new running total. Uses UPSERT (no read-then-write) so concurrent
  * increments under WAL cannot lose updates.
@@ -281,11 +346,7 @@ export function incrementWindowTokens(
 }
 
 /** Append a window-reset audit log row. */
-export function logTokenLimitReset(
-  limitId: string,
-  prevTokens: number,
-  windowStart: string
-): void {
+export function logTokenLimitReset(limitId: string, prevTokens: number, windowStart: string): void {
   ensureSchema();
   const db = getDbInstance();
   db.prepare(

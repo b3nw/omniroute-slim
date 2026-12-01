@@ -13,6 +13,7 @@ import {
 } from "@/lib/db/backup";
 import { isAuthRequired, isAuthenticated } from "@/shared/utils/apiAuth";
 import { getSettings } from "@/lib/db/settings";
+import { clearApiKeySelfServiceSettingsCache } from "@/lib/db/apiKeySelfServiceSettings";
 import { setSystemPromptConfig } from "@omniroute/open-sse/services/systemPrompt.ts";
 import { sanitizeErrorMessage } from "@omniroute/open-sse/utils/error";
 
@@ -29,9 +30,7 @@ const MAX_UPLOAD_MB_CEILING = 4096;
  * via `OMNIROUTE_DB_IMPORT_MAX_MB`. Invalid / out-of-range values fall back to the 100 MB
  * default and are clamped to a 4 GB ceiling.
  */
-export function resolveMaxUploadSizeBytes(
-  env: NodeJS.ProcessEnv = process.env
-): number {
+export function resolveMaxUploadSizeBytes(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.OMNIROUTE_DB_IMPORT_MAX_MB;
   const parsed = raw === undefined ? NaN : Number(raw);
   const mb =
@@ -185,6 +184,7 @@ export async function POST(request: Request) {
 
     // Reopen and verify
     getDbInstance();
+    clearApiKeySelfServiceSettingsCache();
     const { connCount, nodeCount, comboCount, keyCount } = countImportedRows();
 
     console.log(

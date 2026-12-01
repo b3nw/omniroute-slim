@@ -2,7 +2,8 @@
 
 // Phase 1t.6 extraction — Issue #3501
 import { Button } from "@/shared/components";
-import type { ProviderMessageTranslator } from "../providerPageHelpers";
+import { supportsRemoteAuthLink } from "@/shared/constants/remoteAuthLinks";
+import { providerText, type ProviderMessageTranslator } from "../providerPageHelpers";
 
 interface CommandCodeAuthState {
   phase: string;
@@ -20,6 +21,7 @@ interface EmptyConnectionsPlaceholderProps {
   gateConnectionFlow: (callback: () => void) => void;
   openApiKeyAddFlow: () => void;
   openPrimaryAddFlow: () => void;
+  openExternalLinkFlow?: () => void;
   handleOpenCommandCodeConnect: () => void;
   onOpenOAuthModal: () => void;
   onOpenImportCodex: () => void;
@@ -40,6 +42,7 @@ export default function EmptyConnectionsPlaceholder({
   gateConnectionFlow,
   openApiKeyAddFlow,
   openPrimaryAddFlow,
+  openExternalLinkFlow,
   handleOpenCommandCodeConnect,
   onOpenOAuthModal,
   onOpenImportCodex,
@@ -91,6 +94,15 @@ export default function EmptyConnectionsPlaceholder({
               {providerId === "qoder" && (
                 <Button variant="secondary" onClick={() => gateConnectionFlow(onOpenOAuthModal)}>
                   Experimental OAuth
+                </Button>
+              )}
+              {supportsRemoteAuthLink(providerId) && openExternalLinkFlow && (
+                <Button
+                  variant="secondary"
+                  icon="share"
+                  onClick={() => gateConnectionFlow(openExternalLinkFlow)}
+                >
+                  {providerText(t, "remoteAuthLinkButton", "Generate Auth Link")}
                 </Button>
               )}
               {providerId === "codex" && (

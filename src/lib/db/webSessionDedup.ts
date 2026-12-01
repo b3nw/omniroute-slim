@@ -74,24 +74,41 @@ function fieldMatch(incoming: string | null, existing: string | null): boolean |
 
 /**
  * Decide whether `row` (an existing `provider_connections` record) is the
- * same OAuth identity as an incoming connection carrying `incomingUsername`
- * and `incomingProfileArn` (#10815).
+ * same OAuth identity as an incoming connection carrying
+ * `incomingProviderSpecificData` (#10815, #26).
  *
- * Two independent disambiguators, either of which can prove "different
- * account": `providerSpecificData.username` (generic username/IdP fallback) and
- * `providerSpecificData.profileArn` (Kiro/AWS profile dedup — Kiro never
- * sets `username`). A field only rules a match IN/OUT when both the
- * incoming and existing record carry it; when neither carries either field
- * the legacy bare-email match still applies unchanged.
+ * Four independent two-sided disambiguators, each of which can prove "different
+ * account": `providerSpecificData.username` (generic username/IdP fallback),
+ * `providerSpecificData.profileArn` (Kiro/AWS profile dedup — Kiro never sets
+ * `username`), and `providerSpecificData.organizationUUID` /
+ * `providerSpecificData.accountUUID` (Claude/Anthropic org + account
+ * disambiguation, #26). A field decides whenever at least one side carries it
+ * (mismatch or one-sided presence rules out a match); when neither side
+ * carries these fields, the legacy bare-email match still applies unchanged.
  */
 export function isMatchingOauthIdentity(
   row: { provider_specific_data?: unknown },
-  incomingUsername: string | null,
-  incomingProfileArn: string | null
+  incomingProviderSpecificData: Record<string, unknown> | null | undefined
 ): boolean {
   const existingPsd = parseProviderSpecificData(row.provider_specific_data);
-  const usernameMatch = fieldMatch(incomingUsername, nonEmptyString(existingPsd?.username));
-  const profileArnMatch = fieldMatch(incomingProfileArn, nonEmptyString(existingPsd?.profileArn));
-  if (usernameMatch === false || profileArnMatch === false) return false;
+  const usernameMatch = fieldMatch(
+    nonEmptyString(incomingProviderSpecificData?.username),
+    nonEmptyString(existingPsd?.username)
+  );
+  const profileArnMatch = fieldMatch(
+    nonEmptyString(incomingProviderSpecificData?.profileArn),
+    nonEmptyString(existingPsd?.profileArn)
+  );
+  const organizationMatch = fieldMatch(
+    nonEmptyString(incomingProviderSpecificData?.organizationUUID),
+    nonEmptyString(existingPsd?.organizationUUID)
+  );
+  const accountMatch = fieldMatch(
+    nonEmptyString(incomingProviderSpecificData?.accountUUID),
+    nonEmptyString(existingPsd?.accountUUID)
+  );
+  if ([usernameMatch, profileArnMatch, organizationMatch, accountMatch].includes(false)) {
+    return false;
+  }
   return true;
 }
