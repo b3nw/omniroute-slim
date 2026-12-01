@@ -74,8 +74,8 @@ OmniRoute-Slim v3.8.55 upstream fast-follow release (BAND-A). Ports the v3.8.54 
 - **feat(api-keys):** rolling 5-hour USD budget per API key, enforced next to the daily/weekly limits and reported on the API key endpoints ([#18362](https://github.com/cheaper-inference/OmniRoute/pull/18362)) — thanks @sajjadsaharkhan
 - **feat(services):** the in-memory session TTL is now configurable via `OMNIROUTE_SESSION_TTL_MIN` (minutes; default stays 15 and invalid values keep the default) ([#18394](https://github.com/cheaper-inference/OmniRoute/pull/18394)) — thanks @jjxyxsjr
 - **feat(search):** Add AnySearch free web search + URL extract (webFetch) with typed results, credential validation, REST routing, and MCP selection - fallback-only
-- **feat(dashboard):** display clamped `[0, 100]%` cached input token ratio in request logs table ([#PR_NUMBER](https://github.com/diegosouzapw/OmniRoute/pull/PR_NUMBER))
-- **feat(catalog):** add `OMNIROUTE_DISABLE_THINKING_LEVEL_VARIANTS` feature flag to optionally filter out thinking level variants from model catalog ([#PR_NUMBER](https://github.com/diegosouzapw/OmniRoute/pull/PR_NUMBER))
+- **feat(dashboard):** display clamped `[0, 100]%` cached input token ratio in request logs table ([#16452](https://github.com/diegosouzapw/OmniRoute/pull/16452))
+- **feat(catalog):** add `OMNIROUTE_DISABLE_THINKING_LEVEL_VARIANTS` feature flag to optionally filter out thinking level variants from model catalog ([#11971](https://github.com/diegosouzapw/OmniRoute/pull/11971))
 - **feat(dashboard):** continuously export call logs to external analytics stores. A pluggable
   destination registry ships the full Logs-tab record set on an hourly `JobRegistry` cron, with
   a persisted per-destination cursor, batched inserts, a config UI rendered from each
@@ -94,7 +94,7 @@ OmniRoute-Slim v3.8.55 upstream fast-follow release (BAND-A). Ports the v3.8.54 
   approves with 2FA) and `direct` (token) remain available on `workflow_dispatch`.
 - **feat(providers):** Add **Opper** as an API-key gateway provider — EU-hosted AI gateway with 700+ models from 30+ providers behind one OpenAI-compatible API and one key (`OPPER_API_KEY`); model ids use `provider/model` format (e.g. `anthropic/claude-sonnet-4-6`, `openai/gpt-5`); live model catalog at `https://api.opper.ai/v3/compat/models`; entry mirrors `requesty` (same shape, `passthroughModels: true`, no static seed)
 - **feat(providers):** add a Perplexity Agent API provider (`perplexity-agent` / `pplx-agent`) for Perplexity `/v1/responses`, including the documented Anthropic, OpenAI, Google, xAI, DeepSeek, Z.AI, Moonshot/Kimi, NVIDIA, and Perplexity model IDs plus Anthropic-model `max_output_tokens` compatibility.
-- **feat(providers):** add RPD (Requests Per Day) limit to provider rate limit overrides across UI, schemas, DB, and i18n ([#PR_NUMBER](https://github.com/diegosouzapw/OmniRoute/pull/PR_NUMBER))
+- **feat(providers):** add RPD (Requests Per Day) limit to provider rate limit overrides across UI, schemas, DB, and i18n ([#12147](https://github.com/diegosouzapw/OmniRoute/pull/12147))
 - Added a dedicated, sortable TTFT (Time to First Token) column next to TPS in RequestLoggerV2 with end-to-end telemetry and SQLite persistence.
 
 ### 🐛 Bug Fixes
