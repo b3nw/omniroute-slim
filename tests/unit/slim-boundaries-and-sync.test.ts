@@ -14,6 +14,7 @@ import {
   runBoundaryChecks,
 } from "../../scripts/check/check-slim-boundaries.mjs";
 import {
+  assertSafeTargetPath,
   classifyFileChange,
   DEFAULT_ANCESTOR_REFS,
   DEFAULT_TARGET_REF,
@@ -23,8 +24,10 @@ import {
   loadSlimExclusions,
   matchesPathPrefixes,
   parseCliArgs,
+  parseGitStatusPorcelainZ,
   parseLsTreeOutput,
   runSync,
+  validateGitSymlinkTarget,
 } from "../../scripts/upstream/sync-filtered-upstream.mjs";
 import { ciTokens } from "@omniroute/ui-kit/tokens";
 
@@ -363,6 +366,276 @@ describe("sync-filtered-upstream", () => {
       assert.equal(applyRes.applied.clean3WayConflicted[0].path, "src/conflict.ts");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts apply without mutating any file when target paths have unstaged, staged, or untracked local edits", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slim-sync-dirty-"));
+    try {
+      const git = (...args) =>
+        execFileSync("git", ["-C", tmp, ...args], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "b3nw",
+            GIT_AUTHOR_EMAIL: "189466+b3nw@users.noreply.github.com",
+            GIT_COMMITTER_NAME: "b3nw",
+            GIT_COMMITTER_EMAIL: "189466+b3nw@users.noreply.github.com",
+          },
+        }).trim();
+
+      const write = (rel, content) => {
+        const p = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, content, "utf8");
+      };
+
+      git("init", "-b", "main");
+      write(
+        "ops/slim-exclusions.json",
+        fs.readFileSync(path.join(ROOT, "ops/slim-exclusions.json"), "utf8")
+      );
+      write("src/clean-ff.ts", "export const clean = 1;\n");
+      write("src/dirty-ff.ts", "export const dirty = 1;\n");
+      write("src/staged-merge.ts", "a\nb\nc\nd\n");
+      git("add", "-A");
+      git("commit", "-m", "base");
+      git("branch", "anc-50");
+
+      git("checkout", "-b", "up-55", "anc-50");
+      write("src/clean-ff.ts", "export const clean = 2;\n");
+      write("src/dirty-ff.ts", "export const dirty = 2;\n");
+      write("src/new-collision.ts", "export const fromUpstream = true;\n");
+      write("src/staged-merge.ts", "a\nb\nc\nd-upstream\n");
+      git("add", "-A");
+      git("commit", "-m", "upstream 55");
+
+      git("checkout", "main");
+      write("src/staged-merge.ts", "a-slim\nb\nc\nd\n");
+      git("add", "src/staged-merge.ts");
+      git("commit", "-m", "slim head");
+
+      // 1. Unstaged edit on dirty-ff.ts must abort before clean-ff.ts is touched
+      write("src/dirty-ff.ts", "export const dirty = 'local-unstaged';\n");
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /Aborting apply: destination path\(s\) have uncommitted, staged, or untracked local changes/
+      );
+      assert.equal(
+        fs.readFileSync(path.join(tmp, "src/clean-ff.ts"), "utf8"),
+        "export const clean = 1;\n"
+      );
+      assert.equal(
+        fs.readFileSync(path.join(tmp, "src/dirty-ff.ts"), "utf8"),
+        "export const dirty = 'local-unstaged';\n"
+      );
+      git("checkout", "--", "src/dirty-ff.ts");
+
+      // 2. Staged edit on staged-merge.ts must abort clean-3way (and fast-forward) atomically
+      write("src/staged-merge.ts", "a-slim\nb-local-staged\nc\nd\n");
+      git("add", "src/staged-merge.ts");
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src",
+              "--apply-fast-forward",
+              "--apply-clean-3way",
+            ]),
+            tmp
+          ),
+        /src\/staged-merge\.ts/
+      );
+      assert.equal(
+        fs.readFileSync(path.join(tmp, "src/clean-ff.ts"), "utf8"),
+        "export const clean = 1;\n"
+      );
+      git("reset", "HEAD", "--", "src/staged-merge.ts");
+      git("checkout", "--", "src/staged-merge.ts");
+
+      // 3. Untracked file collision on upstream-new target must abort atomically
+      write("src/new-collision.ts", "export const localUntracked = true;\n");
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /src\/new-collision\.ts/
+      );
+      assert.equal(
+        fs.readFileSync(path.join(tmp, "src/new-collision.ts"), "utf8"),
+        "export const localUntracked = true;\n"
+      );
+      assert.equal(
+        fs.readFileSync(path.join(tmp, "src/clean-ff.ts"), "utf8"),
+        "export const clean = 1;\n"
+      );
+
+      // Verify porcelain -z parser handles rename records cleanly
+      const parsed = parseGitStatusPorcelainZ("R  src/new.ts\0src/old.ts\0 M src/dirty.ts\0");
+      assert.deepEqual(parsed, [
+        { path: "src/new.ts", status: "R " },
+        { path: "src/old.ts", status: "R " },
+        { path: "src/dirty.ts", status: " M" },
+      ]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects symlink destination paths, symlinked parent directories, and escaping 120000 symlink blobs", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slim-sync-symlink-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "slim-outside-"));
+    try {
+      const outsideTarget = path.join(outsideDir, "secret.txt");
+      fs.writeFileSync(outsideTarget, "DO_NOT_OVERWRITE", "utf8");
+
+      const git = (...args) =>
+        execFileSync("git", ["-C", tmp, ...args], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "b3nw",
+            GIT_AUTHOR_EMAIL: "189466+b3nw@users.noreply.github.com",
+            GIT_COMMITTER_NAME: "b3nw",
+            GIT_COMMITTER_EMAIL: "189466+b3nw@users.noreply.github.com",
+          },
+        }).trim();
+
+      const write = (rel, content) => {
+        const p = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, content, "utf8");
+      };
+
+      assert.throws(() => assertSafeTargetPath(tmp, "../escape.ts"), /unsafe relative path/i);
+      assert.throws(() => assertSafeTargetPath(tmp, "/etc/passwd"), /absolute target path/i);
+      assert.throws(
+        () => validateGitSymlinkTarget("src/link", Buffer.from("../../outside\n")),
+        /pointing outside repository/i
+      );
+      assert.throws(
+        () => validateGitSymlinkTarget("src/link", Buffer.from("/etc/passwd\n")),
+        /absolute symlink target/i
+      );
+      assert.equal(
+        validateGitSymlinkTarget("src/sub/link", Buffer.from("../target.ts\n")),
+        "../target.ts"
+      );
+
+      git("init", "-b", "main");
+      write(
+        "ops/slim-exclusions.json",
+        fs.readFileSync(path.join(ROOT, "ops/slim-exclusions.json"), "utf8")
+      );
+      fs.mkdirSync(path.join(tmp, "src/nested"), { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(tmp, "src/nested/file.ts"));
+      git("add", "-A");
+      git("commit", "-m", "base with leaf symlink");
+      git("branch", "anc-50");
+
+      git("checkout", "-b", "up-55", "anc-50");
+      fs.unlinkSync(path.join(tmp, "src/nested/file.ts"));
+      write("src/nested/file.ts", "upstream-updated\n");
+      write("src/parent-escape/child.ts", "should-not-escape\n");
+      git("add", "-A");
+      git("commit", "-m", "upstream 55");
+
+      git("checkout", "main");
+      // Also create a symlinked parent directory committed on main
+      fs.symlinkSync(outsideDir, path.join(tmp, "src/parent-escape"));
+      git("add", "-A");
+      git("commit", "-m", "add parent symlink");
+
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/nested",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /Refusing to write through symlink at "src\/nested\/file\.ts"/
+      );
+      assert.equal(fs.readFileSync(outsideTarget, "utf8"), "DO_NOT_OVERWRITE");
+
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/parent-escape",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /Refusing to write through symlink at "src\/parent-escape\/child\.ts"/
+      );
+      assert.equal(fs.existsSync(path.join(outsideDir, "child.ts")), false);
+
+      // Test escaping 120000 symlink blob in upstream target
+      git("checkout", "up-55");
+      fs.symlinkSync("../../outside-secret", path.join(tmp, "src/bad-link"));
+      git("add", "src/bad-link");
+      git("commit", "-m", "add escaping 120000 symlink");
+
+      git("checkout", "main");
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/bad-link",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /pointing outside repository/i
+      );
+      assert.equal(fs.readFileSync(outsideTarget, "utf8"), "DO_NOT_OVERWRITE");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 });

@@ -476,8 +476,184 @@ function createVendorCommit(repoRoot, treeSha, parentSha, message) {
   }).trim();
 }
 
+/**
+ * Validates that `relPath` is a safe relative path within `repoRoot` and that
+ * no existing path component (intermediate directory or target leaf) is a
+ * symlink or invalid file/directory collision.
+ * @param {string} repoRoot
+ * @param {string} relPath
+ * @returns {string} Absolute destination path inside `repoRoot`
+ */
+export function assertSafeTargetPath(repoRoot, relPath) {
+  if (typeof relPath !== "string" || !relPath) {
+    throw new Error(`Unsafe empty target path: ${String(relPath)}`);
+  }
+  if (relPath.includes("\0") || relPath.includes("\\")) {
+    throw new Error(`Unsafe characters in target path: "${relPath}"`);
+  }
+  if (path.posix.isAbsolute(relPath) || path.isAbsolute(relPath)) {
+    throw new Error(`Refusing absolute target path: "${relPath}"`);
+  }
+  const segments = relPath.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new Error(`Refusing unsafe relative path segment in "${relPath}"`);
+    }
+  }
+
+  const realRoot = fs.realpathSync(repoRoot);
+  let cur = realRoot;
+  for (let i = 0; i < segments.length; i++) {
+    cur = path.join(cur, segments[i]);
+    const isLeaf = i === segments.length - 1;
+    let stat;
+    try {
+      stat = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+    if (stat.isSymbolicLink()) {
+      const partial = segments.slice(0, i + 1).join("/");
+      throw new Error(
+        `Refusing to write through symlink at "${relPath}" (symlink component "${partial}")`
+      );
+    }
+    if (!isLeaf && !stat.isDirectory()) {
+      const partial = segments.slice(0, i + 1).join("/");
+      throw new Error(`Expected directory at "${partial}" when writing "${relPath}"`);
+    }
+    if (isLeaf && stat.isDirectory()) {
+      throw new Error(`Refusing to overwrite directory at destination "${relPath}"`);
+    }
+  }
+
+  const absTarget = path.resolve(realRoot, relPath);
+  const relFromRoot = path.relative(realRoot, absTarget);
+  if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+    throw new Error(`Target path escapes repository root: "${relPath}"`);
+  }
+  return absTarget;
+}
+
+/**
+ * Validates that a Git symlink blob (`mode === "120000"`) resolves strictly
+ * inside `repoRoot` and does not escape via absolute paths or `..` traversal.
+ * @param {string} relPath
+ * @param {Buffer} buf
+ * @returns {string}
+ */
+export function validateGitSymlinkTarget(relPath, buf) {
+  const linkTarget = buf.toString("utf8").replace(/\r?\n$/, "");
+  if (!linkTarget || linkTarget.includes("\0") || linkTarget.includes("\\")) {
+    throw new Error(`Refusing unsafe symlink target for "${relPath}"`);
+  }
+  if (linkTarget.startsWith("/") || path.isAbsolute(linkTarget)) {
+    throw new Error(`Refusing absolute symlink target "${linkTarget}" for "${relPath}"`);
+  }
+  const parentDir = path.posix.dirname(normalizeRepoPath(relPath));
+  const resolved = path.posix.normalize(
+    parentDir === "." ? linkTarget : path.posix.join(parentDir, linkTarget)
+  );
+  if (
+    !resolved ||
+    resolved === "." ||
+    resolved === ".." ||
+    resolved.startsWith("../") ||
+    path.posix.isAbsolute(resolved)
+  ) {
+    throw new Error(
+      `Refusing symlink entry "${relPath}" pointing outside repository: "${linkTarget}"`
+    );
+  }
+  return linkTarget;
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z` output into `{ path, status }` entries,
+ * handling rename/copy second-path records accurately.
+ * @param {string} raw
+ * @returns {Array<{ path: string, status: string }>}
+ */
+export function parseGitStatusPorcelainZ(raw) {
+  if (!raw) return [];
+  const tokens = raw.split("\0");
+  const entries = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+    if (token.length < 4) continue;
+    const status = token.slice(0, 2);
+    const filePath = normalizeRepoPath(token.slice(3));
+    if (filePath) entries.push({ path: filePath, status });
+    if ((status[0] === "R" || status[0] === "C") && i + 1 < tokens.length) {
+      const origPath = normalizeRepoPath(tokens[++i]);
+      if (origPath) entries.push({ path: origPath, status });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Checks whether any planned destination path has staged, unstaged, or untracked
+ * local changes (or an existing untracked/ignored file on disk for new files).
+ * @param {string} repoRoot
+ * @param {string[]} candidatePaths
+ * @param {Map<string, object>} headMap
+ * @returns {Array<{ path: string, status: string }>}
+ */
+export function findDirtyTargetConflicts(repoRoot, candidatePaths, headMap) {
+  const raw = gitText(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  const dirtyEntries = parseGitStatusPorcelainZ(raw);
+  const conflicts = [];
+  const seen = new Set();
+
+  for (const rawCandidate of candidatePaths) {
+    const candidate = normalizeRepoPath(rawCandidate);
+    for (const dirty of dirtyEntries) {
+      const collides =
+        dirty.path === candidate ||
+        dirty.path.startsWith(`${candidate}/`) ||
+        candidate.startsWith(`${dirty.path}/`);
+      if (collides && !seen.has(candidate)) {
+        seen.add(candidate);
+        conflicts.push({ path: candidate, status: dirty.status });
+      }
+    }
+    if (!seen.has(candidate) && !headMap.has(candidate)) {
+      const absCandidate = path.resolve(repoRoot, candidate);
+      try {
+        fs.lstatSync(absCandidate);
+        seen.add(candidate);
+        conflicts.push({ path: candidate, status: "?? (existing-on-disk)" });
+      } catch (err) {
+        if (!err || err.code !== "ENOENT") throw err;
+      }
+    }
+  }
+
+  return conflicts;
+}
+
 function writeWorkingTreeFile(repoRoot, filePath, buf, mode) {
-  const absPath = path.join(repoRoot, filePath);
+  const absPath = assertSafeTargetPath(repoRoot, filePath);
+  if (mode === "120000") {
+    const linkTarget = validateGitSymlinkTarget(filePath, buf);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    try {
+      const st = fs.lstatSync(absPath);
+      if (st.isFile() || st.isSymbolicLink()) fs.unlinkSync(absPath);
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+    fs.symlinkSync(linkTarget, absPath);
+    return;
+  }
+  if (mode !== "100644" && mode !== "100755") {
+    throw new Error(`Refusing unsupported git tree mode "${mode}" for "${filePath}"`);
+  }
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
   fs.writeFileSync(absPath, buf);
   if (mode === "100755") {
@@ -690,6 +866,9 @@ export function runSync(opts, repoRoot = process.cwd()) {
     clean3WayConflicted: [],
   };
 
+  /** @type {Array<{ path: string, buf: Buffer, mode: string }>} */
+  const plannedWrites = [];
+
   if (opts.applyFastForward) {
     const ffCandidates = [...buckets.fastForward, ...buckets.upstreamNew];
     for (const item of ffCandidates) {
@@ -707,7 +886,7 @@ export function runSync(opts, repoRoot = process.cwd()) {
       const targetEntry = targetMap.get(item.path);
       if (!opts.dryRun) {
         const buf = gitBuffer(repoRoot, ["cat-file", "-p", targetEntry.sha]);
-        writeWorkingTreeFile(repoRoot, item.path, buf, targetEntry.mode);
+        plannedWrites.push({ path: item.path, buf, mode: targetEntry.mode });
       }
       applied.fastForwardApplied.push({
         path: item.path,
@@ -728,6 +907,15 @@ export function runSync(opts, repoRoot = process.cwd()) {
       }
       const headEntry = headMap.get(item.path);
       const targetEntry = targetMap.get(item.path);
+      if (headEntry.mode === "120000" || targetEntry.mode === "120000") {
+        applied.clean3WayConflicted.push({
+          path: item.path,
+          reason: "symlink_entry",
+          conflicts: null,
+          bestAncestorRef: null,
+        });
+        continue;
+      }
       const seenShas = new Set();
       const ancestorShas = [];
       for (const anc of orderedAncestorsNewToOld) {
@@ -747,7 +935,7 @@ export function runSync(opts, repoRoot = process.cwd()) {
       });
       if (mergeRes.ok || mergeRes.wroteConflictMarkers) {
         if (!opts.dryRun) {
-          writeWorkingTreeFile(repoRoot, item.path, mergeRes.mergedBuf, headEntry.mode);
+          plannedWrites.push({ path: item.path, buf: mergeRes.mergedBuf, mode: headEntry.mode });
         }
         applied.clean3WayApplied.push({
           path: item.path,
@@ -764,6 +952,33 @@ export function runSync(opts, repoRoot = process.cwd()) {
           bestAncestorRef: mergeRes.ancestorRef ?? null,
         });
       }
+    }
+  }
+
+  if (!opts.dryRun && plannedWrites.length > 0) {
+    const dirtyConflicts = findDirtyTargetConflicts(
+      repoRoot,
+      plannedWrites.map((w) => w.path),
+      headMap
+    );
+    if (dirtyConflicts.length > 0) {
+      const details = dirtyConflicts.map((c) => `  - ${c.path} [${c.status}]`).join("\n");
+      throw new Error(
+        `Aborting apply: destination path(s) have uncommitted, staged, or untracked local changes:\n${details}`
+      );
+    }
+
+    for (const write of plannedWrites) {
+      assertSafeTargetPath(repoRoot, write.path);
+      if (write.mode === "120000") {
+        validateGitSymlinkTarget(write.path, write.buf);
+      } else if (write.mode !== "100644" && write.mode !== "100755") {
+        throw new Error(`Refusing unsupported git tree mode "${write.mode}" for "${write.path}"`);
+      }
+    }
+
+    for (const write of plannedWrites) {
+      writeWorkingTreeFile(repoRoot, write.path, write.buf, write.mode);
     }
   }
 
@@ -834,27 +1049,32 @@ function main() {
     return;
   }
 
-  const report = runSync(opts, process.cwd());
-  if (report.vendorBranch) {
-    console.log(JSON.stringify(report.vendorBranch, null, 2));
-  } else {
-    console.log(
-      JSON.stringify(
-        {
-          targetRef: report.targetRef,
-          dryRun: report.dryRun,
-          counts: report.counts,
-          appliedCounts: {
-            fastForwardApplied: report.applied.fastForwardApplied.length,
-            fastForwardSkipped: report.applied.fastForwardSkipped.length,
-            clean3WayApplied: report.applied.clean3WayApplied.length,
-            clean3WayConflicted: report.applied.clean3WayConflicted.length,
+  try {
+    const report = runSync(opts, process.cwd());
+    if (report.vendorBranch) {
+      console.log(JSON.stringify(report.vendorBranch, null, 2));
+    } else {
+      console.log(
+        JSON.stringify(
+          {
+            targetRef: report.targetRef,
+            dryRun: report.dryRun,
+            counts: report.counts,
+            appliedCounts: {
+              fastForwardApplied: report.applied.fastForwardApplied.length,
+              fastForwardSkipped: report.applied.fastForwardSkipped.length,
+              clean3WayApplied: report.applied.clean3WayApplied.length,
+              clean3WayConflicted: report.applied.clean3WayConflicted.length,
+            },
           },
-        },
-        null,
-        2
-      )
-    );
+          null,
+          2
+        )
+      );
+    }
+  } catch (err) {
+    console.error(`[sync-filtered-upstream] ERROR: ${err?.message || String(err)}`);
+    process.exitCode = 1;
   }
 }
 
