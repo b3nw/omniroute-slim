@@ -508,6 +508,28 @@
         "tests/unit/chatgpt-manual-callback.test.ts",
         "tests/unit/connection-local-usage.test.ts"
       ]
+    },
+    {
+      "id": "claude-oauth-usage-backoff-stale-quota",
+      "title": "Claude OAuth usage backoff and persisted stale quota snapshots",
+      "description": "The Claude OAuth usage poll honours retry-after on 429 (clamped to 30s-1h, 3-minute default), backs off 10 minutes on 403, and makes no outbound request while cooling down. 401/403/429 never fall through to the admin-only legacy settings/org endpoint (5xx still does), and a 401 stays worded as an auth error so the reactive re-mint runs. When a refresh fails, the previous provider-limits snapshot is persisted with _stale/_staleSince, so the stale badge survives page reloads and refresh-all. Claude cards show the upstream message instead of a fabricated 0%-left error row.",
+      "upstream": "absent",
+      "since": {},
+      "surfaces": [
+        "open-sse/services/claudeUsageCooldown",
+        "open-sse/services/usage/claude",
+        "src/lib/usage/providerLimits",
+        "src/lib/usage/providerLimitsCache",
+        "src/lib/db/providerLimits",
+        "route:/api/usage/provider-limits",
+        "ui:ProviderLimits",
+        "ui:ProviderQuotaWidget"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/claude-oauth-usage-429-backoff.test.ts",
+        "tests/unit/claude-oauth-usage-68-regression.test.ts"
+      ]
     }
   ]
 }

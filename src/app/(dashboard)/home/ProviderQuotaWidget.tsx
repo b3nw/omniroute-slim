@@ -106,7 +106,20 @@ function ConnectionQuotas({ connection, cache }: { connection: Connection; cache
 
   return (
     <div className="min-w-0">
-      {accountLabel && <p className="mb-1 text-[11px] text-text-muted truncate">{accountLabel}</p>}
+      {(accountLabel || cache?._stale) && (
+        <p className="mb-1 flex items-center gap-1 text-[11px] text-text-muted">
+          {accountLabel && <span className="min-w-0 truncate">{accountLabel}</span>}
+          {cache?._stale && (
+            <span
+              className="material-symbols-outlined shrink-0 text-[12px] leading-4 text-amber-500"
+              title={t("staleQuotaTooltip")}
+              data-testid="provider-quota-widget-stale"
+            >
+              schedule
+            </span>
+          )}
+        </p>
+      )}
       {quotas.length === 0 ? (
         <p className="py-1.5 text-xs italic text-text-muted">
           {cache?.message || t("noQuotaData")}

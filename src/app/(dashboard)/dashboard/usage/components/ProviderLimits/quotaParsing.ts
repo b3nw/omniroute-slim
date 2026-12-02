@@ -288,10 +288,9 @@ function buildClaudeExtraUsageQuota(extraUsage: any) {
 // five_hour/seven_day utilization windows at all — only a credit-billing
 // extraUsage block — so quotas can be {} while extraUsage still holds real,
 // actionable usage data. Fold it in instead of falling back to "No quota data".
+// #68: a message-only payload (429 cooldown, 403, 401) yields no rows so the card shows the
+// message, never a fabricated 0%-left "error" quota.
 function parseClaude(data: any) {
-  if (data?.message)
-    return [{ name: "error", used: 0, total: 0, resetAt: null, message: data.message }];
-
   const quotas = quotaEntries(data).map(([name, quota]) =>
     normalizeQuotaEntry(name, quota, { isPercentageOnly: true })
   );

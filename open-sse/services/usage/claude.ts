@@ -3,15 +3,21 @@
  *
  * Extracted from services/usage.ts (god-file decomposition): the Claude family — the API
  * config, the plan-label picker, the OAuth usage fetcher (getClaudeUsage) with its legacy
- * settings/org fallback (getClaudeUsageLegacy). Depends only on the sibling scalar/quota
- * leaves + Claude identity/cooldown helpers + safePercentage — no host coupling — so it
- * lives as a co-located provider leaf. usage.ts imports getClaudeUsage (dispatcher) +
- * getClaudePlanLabel (__testing). Behavior-preserving move.
+ * settings/org fallback (getClaudeUsageLegacy, 5xx only since #68). Depends only on the
+ * sibling scalar/quota leaves + Claude identity/cooldown helpers + safePercentage — no host
+ * coupling — so it lives as a co-located provider leaf. usage.ts imports getClaudeUsage
+ * (dispatcher) + getClaudePlanLabel (__testing). Behavior-preserving move.
  */
 
 import { safePercentage } from "@/shared/utils/formatting";
 import { getClaudeCodeVersion, fetchClaudeBootstrap } from "../../executors/claudeIdentity.ts";
-import { isClaudeOauthUsageCoolingDown, markClaudeOauthUsage429 } from "../claudeUsageCooldown.ts";
+import {
+  OAUTH_USAGE_429_COOLDOWN_MS,
+  getClaudeOauthUsageCooldown,
+  markClaudeOauthUsage403,
+  markClaudeOauthUsage429,
+  parseClaudeUsageRetryAfterMs,
+} from "../claudeUsageCooldown.ts";
 import { toRecord } from "./scalars.ts";
 import { type UsageQuota, parseResetTime } from "./quota.ts";
 
@@ -49,14 +55,23 @@ export async function getClaudeUsage(accessToken?: string) {
     return { message: "Claude connected. Access token not available.", bootstrap: null };
   }
 
+  // Skip every outbound call while this token is cooling down from a recent 429/403
+  // (chat with the same token still works — only the quota endpoint is throttled).
+  // The legacy settings/org endpoint needs admin-console permissions an OAuth token
+  // never has, so falling back to it would only add log noise (#68).
+  const cooldown = getClaudeOauthUsageCooldown(accessToken);
+  if (cooldown) {
+    return {
+      message:
+        cooldown.reason === "forbidden"
+          ? "Claude OAuth usage endpoint unavailable (HTTP 403, cooldown active)."
+          : "Claude OAuth usage endpoint rate-limited (cooldown active).",
+      bootstrap: null,
+    };
+  }
+
   // Refresh bootstrap in parallel; best-effort, failure non-fatal.
   const bootstrapPromise = fetchClaudeBootstrap(accessToken).catch(() => null);
-  // Skip OAuth usage call while this token is cooling down from a recent 429
-  // (chat with the same token still works — only the quota endpoint is throttled).
-  if (isClaudeOauthUsageCoolingDown(accessToken)) {
-    const legacy = await getClaudeUsageLegacy(accessToken);
-    return { ...legacy, bootstrap: await bootstrapPromise };
-  }
   try {
     // Real CLI uses axios here, not Stainless — UA is `claude-code/<version>`
     // (not `claude-cli/...`) and the shape is simpler than /v1/messages.
@@ -142,15 +157,44 @@ export async function getClaudeUsage(accessToken?: string) {
       };
     }
 
+    const status = oauthResponse.status;
+    await oauthResponse.body?.cancel().catch(() => {});
+
     // Cool down OAuth usage polling after a 429 (quota endpoint only — chat is unaffected).
-    if (oauthResponse.status === 429) {
-      markClaudeOauthUsage429(accessToken);
+    if (status === 429) {
+      const cooldownMs =
+        parseClaudeUsageRetryAfterMs(oauthResponse.headers.get("retry-after")) ??
+        OAUTH_USAGE_429_COOLDOWN_MS;
+      markClaudeOauthUsage429(accessToken, Date.now(), cooldownMs);
+      // No duration in the text: a number like "401" would read as an auth error downstream.
+      return {
+        message: "Claude OAuth usage endpoint rate-limited (HTTP 429).",
+        bootstrap: await bootstrapPromise,
+      };
+    }
+    if (status === 403) {
+      markClaudeOauthUsage403(accessToken);
+      return {
+        message: "Claude OAuth usage endpoint unavailable (HTTP 403).",
+        bootstrap: await bootstrapPromise,
+      };
+    }
+    // Worded as an auth error so providerLimits runs its reactive forced re-mint.
+    if (status === 401) {
+      return {
+        message: "Claude OAuth token unauthorized (401). Please re-authenticate.",
+        bootstrap: await bootstrapPromise,
+      };
+    }
+    if (status < 500) {
+      return {
+        message: `Claude OAuth usage endpoint returned HTTP ${status}.`,
+        bootstrap: await bootstrapPromise,
+      };
     }
 
-    // Fallback: OAuth endpoint returned non-OK, try legacy settings/org endpoint
-    console.warn(
-      `[Claude Usage] OAuth endpoint returned ${oauthResponse.status}, falling back to legacy`
-    );
+    // 5xx only: try the legacy settings/org endpoint (API-key / console org-admin tokens).
+    console.warn(`[Claude Usage] OAuth endpoint returned ${status}, falling back to legacy`);
     const legacy = await getClaudeUsageLegacy(accessToken);
     return { ...legacy, bootstrap: await bootstrapPromise };
   } catch (error) {

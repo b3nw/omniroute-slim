@@ -36,6 +36,7 @@ Code-feature presence across lineages. Runtime feature flags are tracked separat
 | **grok-cli-catalog-refresh**<br>Grok CLI catalog refresh | imported #18318 | · | · | · | ✅ present | `grok-cli-unadvertised-models-5134.test.ts`<br>`grok-cli-responses-compat.test.ts`<br>`grok-cli-reasoning-strip-6288.test.ts` |
 | **compatible-free-only-import**<br>Free-only model import on OpenAI/Anthropic-compatible nodes | imported #18320 | · | · | · | ✅ present | `free-models-import-compatible.test.ts`<br>`free-models-paid-veto-17028.test.ts`<br>`free-catalog-retired-offers-17028.test.ts`<br>`sync-models-free-only-empty-18320.test.ts` |
 | **chatgpt-siwc-provider**<br>Official Sign in with ChatGPT provider | imported #15201 | · | · | · | ✅ present | `chatgpt-siwc.test.ts`<br>`chatgpt-siwc-lifecycle-contract-15201.test.ts`<br>`chatgpt-siwc-r2-remediation-15201.test.ts`<br>`chatgpt-siwc-reauth-race-15201.test.ts`<br>`chatgpt-base-executor-reauth-race-15201.test.ts`<br>`chatgpt-account-routing.test.ts`<br>`chatgpt-manual-callback.test.ts`<br>`connection-local-usage.test.ts` |
+| **claude-oauth-usage-backoff-stale-quota**<br>Claude OAuth usage backoff and persisted stale quota snapshots | — | · | · | · | ✅ present | `claude-oauth-usage-429-backoff.test.ts`<br>`claude-oauth-usage-68-regression.test.ts` |
 
 ## Details
 
@@ -220,3 +221,10 @@ Adds the official "Sign in with ChatGPT" provider (chatgpt), separate from codex
 
 - Surfaces: `open-sse/executors/chatgpt`, `open-sse/services/tokenRefresh/providers/chatgpt`, `src/lib/oauth/chatgptProtocol`, `src/lib/providerModels/chatgptDiscovery`, `src/sse/services/chatgptInventory`, `route:/api/oauth/chatgpt/session`, `route:/api/usage/local-summary`, `ui:ChatGptOAuthModal`
 - Verify: `tests/unit/chatgpt-siwc.test.ts`, `tests/unit/chatgpt-siwc-lifecycle-contract-15201.test.ts`, `tests/unit/chatgpt-siwc-r2-remediation-15201.test.ts`, `tests/unit/chatgpt-siwc-reauth-race-15201.test.ts`, `tests/unit/chatgpt-base-executor-reauth-race-15201.test.ts`, `tests/unit/chatgpt-account-routing.test.ts`, `tests/unit/chatgpt-manual-callback.test.ts`, `tests/unit/connection-local-usage.test.ts`
+
+### claude-oauth-usage-backoff-stale-quota
+
+The Claude OAuth usage poll honours retry-after on 429 (clamped to 30s-1h, 3-minute default), backs off 10 minutes on 403, and makes no outbound request while cooling down. 401/403/429 never fall through to the admin-only legacy settings/org endpoint (5xx still does), and a 401 stays worded as an auth error so the reactive re-mint runs. When a refresh fails, the previous provider-limits snapshot is persisted with _stale/_staleSince, so the stale badge survives page reloads and refresh-all. Claude cards show the upstream message instead of a fabricated 0%-left error row.
+
+- Surfaces: `open-sse/services/claudeUsageCooldown`, `open-sse/services/usage/claude`, `src/lib/usage/providerLimits`, `src/lib/usage/providerLimitsCache`, `src/lib/db/providerLimits`, `route:/api/usage/provider-limits`, `ui:ProviderLimits`, `ui:ProviderQuotaWidget`
+- Verify: `tests/unit/claude-oauth-usage-429-backoff.test.ts`, `tests/unit/claude-oauth-usage-68-regression.test.ts`

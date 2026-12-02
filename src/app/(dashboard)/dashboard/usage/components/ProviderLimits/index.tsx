@@ -321,6 +321,8 @@ export default function ProviderLimits({
               : null,
           message: cached.message || null,
           raw: cached,
+          // Persisted stale marker (#68) keeps the badge across reloads and refresh-all.
+          stale: cached._stale ? { since: cached._staleSince, reason: cached._staleReason } : null,
         };
 
         if (cached.fetchedAt) {

@@ -27,7 +27,12 @@ import {
   hasOnlyInformationalQuotas,
   isInformationalCreditProvider,
 } from "@/shared/utils/informationalQuotaSources";
-import { mergeProviderLimitsCacheEntry, toProviderLimitsCacheEntry } from "./providerLimitsCache";
+import {
+  isProviderLimitsSnapshotNewer,
+  keepProviderLimitsSnapshot,
+  mergeProviderLimitsCacheEntry,
+  toProviderLimitsCacheEntry,
+} from "./providerLimitsCache";
 import { getExecutor } from "@omniroute/open-sse/executors/index.ts";
 import { getUsageForProvider } from "@omniroute/open-sse/services/usage.ts";
 import { cooldownUntilMs } from "@omniroute/open-sse/services/accountFallback.ts";
@@ -1075,6 +1080,8 @@ export async function fetchAndPersistProviderLimits(
   usage: JsonRecord;
   cache: ProviderLimitsCacheEntry;
 }> {
+  // Baseline before the fetch: an overlapping poll may store a newer snapshot meanwhile (#68).
+  const baseline = getProviderLimitsCache(connectionId);
   const { connection, usage } = await fetchLiveProviderLimitsWithOptions(connectionId, {
     forceRefresh: source === "manual",
     allowRotatingRefresh: opts.allowRotatingRefresh,
@@ -1084,22 +1091,25 @@ export async function fetchAndPersistProviderLimits(
   const cache = mergeProviderLimitsCacheEntry(connection.provider, newCache, previous);
 
   // Don't persist error-only entries (429 etc.) — would wipe prior good cache.
-  // Serve the prior entry instead; only successful fetches update the cache.
+  // Serve the prior entry instead, persisted with its stale marker so a page reload or
+  // refresh-all keeps the badge (#68); only successful fetches replace the snapshot.
   if (cache === previous && newCache.message) {
-    const staleUsage: JsonRecord = {
+    const kept = keepProviderLimitsSnapshot(previous, baseline, newCache.message);
+    if (kept !== previous) setProviderLimitsCache(connectionId, kept);
+    const keptUsage: JsonRecord = {
       ...usage,
-      quotas: previous.quotas,
-      plan: previous.plan ?? usage.plan ?? null,
-      ...(previous.model ? { model: previous.model } : {}),
-      ...(previous.modelQuotas ? { modelQuotas: previous.modelQuotas } : {}),
-      bankedResetCredits: previous.bankedResetCredits,
-      billing: previous.billing,
+      quotas: kept.quotas,
+      plan: kept.plan ?? usage.plan ?? null,
+      ...(kept.model ? { model: kept.model } : {}),
+      ...(kept.modelQuotas ? { modelQuotas: kept.modelQuotas } : {}),
+      bankedResetCredits: kept.bankedResetCredits,
+      billing: kept.billing,
       message: null,
-      _stale: true,
-      _staleSince: previous.fetchedAt,
-      _staleReason: newCache.message,
+      ...(kept._stale
+        ? { _stale: true, _staleSince: kept._staleSince, _staleReason: kept._staleReason }
+        : {}),
     };
-    return { connection, usage: staleUsage, cache: previous };
+    return { connection, usage: keptUsage, cache: kept };
   }
 
   const mergedUsage: JsonRecord = {
@@ -1139,37 +1149,39 @@ export async function syncAllProviderLimits(
   const cacheEntries: Array<{ connectionId: string; entry: ProviderLimitsCacheEntry }> = [];
   const caches: Record<string, ProviderLimitsCacheEntry> = {};
   const errors: Record<string, string> = {};
+  let succeeded = 0;
 
-  const recordResult = (
-    connectionId: string,
-    result: PromiseSettledResult<{ connectionId: string; cache: ProviderLimitsCacheEntry }>
-  ) => {
+  type SyncResult = { connectionId: string; cache: ProviderLimitsCacheEntry; unchanged: boolean };
+  const recordResult = (connectionId: string, result: PromiseSettledResult<SyncResult>) => {
     if (result.status === "fulfilled") {
-      const { cache } = result.value;
-      const previous = getProviderLimitsCache(connectionId);
-      if (cache === previous) {
-        caches[connectionId] = cache;
-        return;
-      }
-      cacheEntries.push({ connectionId, entry: cache });
+      const { cache, unchanged } = result.value;
+      succeeded += 1;
       caches[connectionId] = cache;
+      if (!unchanged) cacheEntries.push({ connectionId, entry: cache });
       return;
     }
     const reason = result.reason as { message?: string } | undefined;
     errors[connectionId] = reason?.message || "Failed to refresh provider limits";
   };
 
-  const fetchOne = async (connection: ProviderConnectionLike) => {
-    const existingCache = getProviderLimitsCache(connection.id);
+  const fetchOne = async (connection: ProviderConnectionLike): Promise<SyncResult> => {
+    const baseline = getProviderLimitsCache(connection.id);
     const forceRefresh =
-      source === "manual" ||
-      shouldRefreshProviderLimitsCache(connection, existingCache || undefined);
+      source === "manual" || shouldRefreshProviderLimitsCache(connection, baseline || undefined);
     const { usage } = await fetchLiveProviderLimitsWithOptions(connection.id, {
       forceRefresh,
     });
     const nextCache = toProviderLimitsCacheEntry(usage, source);
-    const cache = mergeProviderLimitsCacheEntry(connection.provider, nextCache, existingCache);
-    return { connectionId: connection.id, cache };
+    // Re-read after the fetch, as fetchAndPersistProviderLimits does: an overlapping poll may
+    // have stored a newer snapshot meanwhile (#68).
+    const latest = getProviderLimitsCache(connection.id);
+    const merged = mergeProviderLimitsCacheEntry(connection.provider, nextCache, latest);
+    // A kept previous snapshot is persisted with its stale marker (#68).
+    const cache =
+      latest && merged === latest && nextCache.message
+        ? keepProviderLimitsSnapshot(latest, baseline, nextCache.message)
+        : merged;
+    return { connectionId: connection.id, cache, unchanged: cache === latest };
   };
 
   // OAuth connections are processed STRICTLY SEQUENTIALLY (chunk size 1) with a
@@ -1183,7 +1195,7 @@ export async function syncAllProviderLimits(
 
   const recordChunk = (
     chunk: ProviderConnectionLike[],
-    results: PromiseSettledResult<{ connectionId: string; cache: ProviderLimitsCacheEntry }>[]
+    results: PromiseSettledResult<SyncResult>[]
   ) => {
     results.forEach((result, index) => {
       const connectionId = chunk[index]?.id;
@@ -1194,8 +1206,17 @@ export async function syncAllProviderLimits(
   await syncInChunksWithSpacing(otherConnections, concurrency, spacingMs, fetchOne, recordChunk);
   await syncInChunksWithSpacing(oauthConnections, 1, spacingMs, fetchOne, recordChunk);
 
-  if (cacheEntries.length > 0) {
-    setProviderLimitsCacheBatch(cacheEntries);
+  // Spaced OAuth chunks keep the sweep open long enough for an overlapping
+  // fetchAndPersistProviderLimits to store a newer snapshot after a result was recorded. Re-check
+  // right before the (synchronous) batch write so an older result never overwrites it (#68).
+  const writableEntries = cacheEntries.filter(({ connectionId, entry }) => {
+    const latest = getProviderLimitsCache(connectionId);
+    if (!latest || !isProviderLimitsSnapshotNewer(latest, entry)) return true;
+    caches[connectionId] = latest;
+    return false;
+  });
+  if (writableEntries.length > 0) {
+    setProviderLimitsCacheBatch(writableEntries);
   }
 
   if (source === "scheduled") {
@@ -1204,8 +1225,8 @@ export async function syncAllProviderLimits(
 
   return {
     total: connections.length,
-    succeeded: cacheEntries.length,
-    failed: connections.length - cacheEntries.length,
+    succeeded,
+    failed: connections.length - succeeded,
     caches,
     errors,
   };

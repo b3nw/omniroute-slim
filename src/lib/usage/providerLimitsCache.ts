@@ -43,6 +43,51 @@ export function toProviderLimitsCacheEntry(
   };
 }
 
+/**
+ * Mark a kept previous snapshot as stale so the marker survives page reloads and refresh-all
+ * (#68). `_staleSince` keeps the age of the data actually shown. Returns `previous` itself when
+ * it already carries the same marker, so callers can skip a redundant write.
+ */
+export function markProviderLimitsCacheEntryStale(
+  previous: ProviderLimitsCacheEntry,
+  reason: string | null | undefined
+): ProviderLimitsCacheEntry {
+  const staleReason = reason ?? null;
+  if (previous._stale && previous._staleReason === staleReason) return previous;
+  return {
+    ...previous,
+    _stale: true,
+    _staleSince: previous._staleSince || previous.fetchedAt,
+    _staleReason: staleReason,
+  };
+}
+
+/** True when `candidate` holds data fetched strictly after `reference` (or `reference` is absent). */
+export function isProviderLimitsSnapshotNewer(
+  candidate: ProviderLimitsCacheEntry | null | undefined,
+  reference: ProviderLimitsCacheEntry | null | undefined
+): boolean {
+  if (!candidate) return false;
+  if (!reference) return true;
+  return Date.parse(candidate.fetchedAt) > Date.parse(reference.fetchedAt);
+}
+
+/**
+ * Resolve the snapshot a failed poll keeps. `baseline` is the row read before the poll started,
+ * `latest` the row read after it returned. If an overlapping poll stored a newer snapshot in
+ * between, that success outranks this older poll's error: serve it untouched instead of marking
+ * it stale (#68). Otherwise `latest` is marked stale.
+ */
+export function keepProviderLimitsSnapshot(
+  latest: ProviderLimitsCacheEntry,
+  baseline: ProviderLimitsCacheEntry | null | undefined,
+  reason: string | null | undefined
+): ProviderLimitsCacheEntry {
+  return isProviderLimitsSnapshotNewer(latest, baseline)
+    ? latest
+    : markProviderLimitsCacheEntryStale(latest, reason);
+}
+
 export function mergeProviderLimitsCacheEntry(
   provider: string,
   next: ProviderLimitsCacheEntry,

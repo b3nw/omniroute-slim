@@ -32,6 +32,11 @@ export interface ProviderLimitsCacheEntry {
   source?: string | null;
   bankedResetCredits?: number;
   billing?: ProviderBillingStatus;
+  /** Set while the last refresh failed and this entry is the kept previous snapshot (#68). */
+  _stale?: true;
+  /** `fetchedAt` of the snapshot being served stale. */
+  _staleSince?: string;
+  _staleReason?: string | null;
 }
 
 const PROVIDER_LIMITS_CACHE_NAMESPACE = "providerLimitsCache";
@@ -87,6 +92,16 @@ function normalizeCacheEntry(value: unknown): ProviderLimitsCacheEntry | null {
     source: typeof record.source === "string" ? record.source : null,
     ...(Number.isFinite(bankedResetCredits) ? { bankedResetCredits } : {}),
     ...(billing ? { billing } : {}),
+    ...(record._stale === true
+      ? {
+          _stale: true as const,
+          _staleSince:
+            typeof record._staleSince === "string" && record._staleSince.trim()
+              ? record._staleSince
+              : fetchedAt,
+          _staleReason: typeof record._staleReason === "string" ? record._staleReason : null,
+        }
+      : {}),
   };
 }
 
