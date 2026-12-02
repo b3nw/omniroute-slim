@@ -638,6 +638,13 @@ if (existsSync(migrationsSrc)) {
   cpSync(migrationsSrc, migrationsDest, { recursive: true, force: true });
 }
 
+const slimMigrationsSrc = join(ROOT, "src", "lib", "db", "slim-migrations");
+if (existsSync(slimMigrationsSrc)) {
+  const slimMigrationsDest = join(DIST_DIR, "src", "lib", "db", "slim-migrations");
+  mkdirSync(join(DIST_DIR, "src", "lib", "db"), { recursive: true });
+  cpSync(slimMigrationsSrc, slimMigrationsDest, { recursive: true, force: true });
+}
+
 const runtimeAssetDirs = [
   {
     source: join(ROOT, "open-sse", "services", "compression", "engines", "rtk", "filters"),

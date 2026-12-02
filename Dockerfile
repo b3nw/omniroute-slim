@@ -78,8 +78,9 @@ COPY package*.json ./
 # the workspace and installs its *workspace-only* deps (e.g. safe-regex,
 # @toon-format/toon — declared in open-sse/package.json, not hoisted to root).
 # Without this, `npm ci` skips them and the application build fails with "Module not
-# found" (root cause of the v3.8.39 Docker build break). workspaces = ["open-sse"].
+# found" (root cause of the v3.8.39 Docker build break). workspaces = ["open-sse", "packages/ui-kit"].
 COPY open-sse/package.json ./open-sse/package.json
+COPY packages/ui-kit/package.json ./packages/ui-kit/package.json
 COPY scripts/build/postinstall.mjs ./scripts/build/postinstall.mjs
 COPY scripts/build/postinstallSupport.mjs ./scripts/build/postinstallSupport.mjs
 COPY scripts/build/native-binary-compat.mjs ./scripts/build/native-binary-compat.mjs
@@ -267,8 +268,9 @@ COPY --chown=node:node --from=builder /app/.build/next/standalone ./
 # Next.js tracing. bootstrap-env requires SQLite BEFORE the standalone server
 # starts, so guarantee the complete package independent of trace behaviour.
 COPY --chown=node:node --from=builder /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
-# migrations land at <standalone>/migrations via assembleStandalone; point the runtime at them.
+# migrations and slim-migrations land at <standalone>/{migrations,slim-migrations} via assembleStandalone; point the runtime at them.
 ENV OMNIROUTE_MIGRATIONS_DIR=/app/migrations
+ENV OMNIROUTE_SLIM_MIGRATIONS_DIR=/app/slim-migrations
 
 # Docker healthcheck script — not traced by Next.js standalone output, so copy
 # it explicitly. The HEALTHCHECK CMD references it as `node healthcheck.mjs`.

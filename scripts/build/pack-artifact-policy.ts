@@ -77,6 +77,7 @@ export const APP_STAGING_ALLOWED_PATH_PREFIXES: string[] = [
   "open-sse/services/compression/rules/",
   "public/",
   "src/lib/db/migrations/",
+  "src/lib/db/slim-migrations/",
   "src/mitm/",
 ];
 

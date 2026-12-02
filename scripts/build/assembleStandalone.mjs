@@ -115,6 +115,11 @@ const EXTRA_MODULE_ENTRIES = [
   { label: "split2", src: ["node_modules", "split2"], dest: ["node_modules", "split2"] },
   { label: "migrations", src: ["src", "lib", "db", "migrations"], dest: ["migrations"] },
   {
+    label: "slim-migrations",
+    src: ["src", "lib", "db", "slim-migrations"],
+    dest: ["slim-migrations"],
+  },
+  {
     label: "run-standalone script",
     src: ["scripts", "dev", "run-standalone.mjs"],
     dest: ["dev", "run-standalone.mjs"],
