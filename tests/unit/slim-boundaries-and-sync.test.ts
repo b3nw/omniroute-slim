@@ -659,7 +659,7 @@ describe("sync-filtered-upstream", () => {
             ]),
             tmp
           ),
-        /pointing outside repository/i
+        /traversing absolute or unsafe symlink/i
       );
       assert.throws(
         () =>
@@ -675,10 +675,61 @@ describe("sync-filtered-upstream", () => {
             ]),
             tmp
           ),
-        /pointing outside repository/i
+        /traversing absolute or unsafe symlink/i
       );
       assert.equal(fs.existsSync(path.join(tmp, "src/new-link")), false);
       assert.equal(fs.existsSync(path.join(tmp, "src/new-link-deep")), false);
+
+      // (a) Multi-hop symlink expansion before `..` collapse:
+      // src/jump -> ../../outside/deep, src/existing -> jump/../safe, incoming src/link -> existing
+      fs.symlinkSync("../../outside/deep", path.join(tmp, "src/jump"));
+      fs.symlinkSync("jump/../safe", path.join(tmp, "src/existing"));
+      // (b) Untrusted on-disk absolute symlink hop even if inside repo prefix:
+      fs.symlinkSync(path.join(tmp, "jump/../safe"), path.join(tmp, "src/existing-abs"));
+      git("add", "src/jump", "src/existing", "src/existing-abs");
+      git("commit", "-m", "add multi-hop and absolute symlinks");
+
+      git("checkout", "up-55");
+      fs.symlinkSync("existing", path.join(tmp, "src/link"));
+      fs.symlinkSync("existing-abs", path.join(tmp, "src/link-abs"));
+      git("add", "src/link", "src/link-abs");
+      git("commit", "-m", "add incoming symlinks to multi-hop and abs symlinks");
+
+      git("checkout", "main");
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/link",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /pointing outside repository/i
+      );
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/link-abs",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /traversing absolute or unsafe symlink/i
+      );
+      assert.equal(fs.existsSync(path.join(tmp, "src/link")), false);
+      assert.equal(fs.existsSync(path.join(tmp, "src/link-abs")), false);
       assert.equal(fs.readFileSync(outsideTarget, "utf8"), "DO_NOT_OVERWRITE");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });

@@ -590,7 +590,13 @@ export function validateGitSymlinkTarget(repoRoot, relPath, buf, plannedSymlinks
         throw new Error(`Refusing cyclic or overly deep symlink target for "${relPath}"`);
       }
       const plannedTarget = plannedSymlinks.get(curRel);
-      if (!plannedTarget || plannedTarget.startsWith("/") || path.isAbsolute(plannedTarget)) {
+      if (
+        !plannedTarget ||
+        plannedTarget.includes("\0") ||
+        plannedTarget.includes("\\") ||
+        plannedTarget.startsWith("/") ||
+        path.isAbsolute(plannedTarget)
+      ) {
         throw new Error(
           `Refusing symlink entry "${relPath}" traversing unsafe planned symlink "${curRel}"`
         );
@@ -617,20 +623,19 @@ export function validateGitSymlinkTarget(repoRoot, relPath, buf, plannedSymlinks
         throw new Error(`Refusing cyclic or overly deep symlink target for "${relPath}"`);
       }
       const onDiskTarget = fs.readlinkSync(absCur);
-      if (onDiskTarget.startsWith("/") || path.isAbsolute(onDiskTarget)) {
-        const resolvedAbs = path.normalize(onDiskTarget);
-        if (!isInsideRealRoot(realRoot, resolvedAbs)) {
-          throw new Error(
-            `Refusing symlink entry "${relPath}" pointing outside repository via "${curRel}"`
-          );
-        }
-        const relInside = path.relative(realRoot, resolvedAbs);
-        curSegments.length = 0;
-        if (relInside) pending.unshift(...relInside.split(path.sep));
-      } else {
-        curSegments.pop();
-        pending.unshift(...onDiskTarget.replace(/\\/g, "/").split("/"));
+      if (
+        !onDiskTarget ||
+        onDiskTarget.includes("\0") ||
+        onDiskTarget.includes("\\") ||
+        onDiskTarget.startsWith("/") ||
+        path.isAbsolute(onDiskTarget)
+      ) {
+        throw new Error(
+          `Refusing symlink entry "${relPath}" traversing absolute or unsafe symlink "${curRel}"`
+        );
       }
+      curSegments.pop();
+      pending.unshift(...onDiskTarget.split("/"));
       continue;
     }
 
