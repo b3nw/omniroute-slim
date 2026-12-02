@@ -1,0 +1,203 @@
+{
+  "sidebar": {
+    "themes": "Themes",
+    "presetColors": "Popular colors",
+    "themeCoral": "Coral",
+    "themeBlue": "Blue",
+    "themeRed": "Red",
+    "themeGreen": "Green",
+    "themeViolet": "Violet",
+    "themeOrange": "Orange",
+    "themeCyan": "Cyan",
+    "themeAccentDesc": "Theme Accent Desc",
+    "themeAccent": "Theme Accent",
+    "themeCreate": "Theme Create",
+    "themeCustom": "Theme Custom"
+  },
+  "themesPage": {
+    "title": "Themes",
+    "description": "Choose a preset theme or create your own with a single color",
+    "presetColors": "Popular colors",
+    "customTheme": "Custom theme",
+    "customThemeDesc": "Click create theme and pick one color",
+    "createTheme": "Create theme",
+    "activePreset": "Active theme"
+  },
+  "header": {
+    "themes": "Themes",
+    "themesDescription": "Choose a color theme for the whole dashboard panel"
+  },
+  "home": {
+    "recentRequestsProvider": "プロバイダー"
+  },
+  "providers": {
+    "defaultHiddenModels": "新しいモデルをデフォルトで非表示",
+    "defaultHiddenModelsTooltip": "このプロバイダーで新たに検出されたモデルを自動的に非表示にする",
+    "defaultHiddenModelsEnabled": "このプロバイダーの新しいモデルはデフォルトで非表示になります",
+    "defaultHiddenModelsDisabled": "このプロバイダーの新しいモデルはデフォルトで表示されます",
+    "defaultHiddenModelsError": "デフォルト非表示設定の更新に失敗しました",
+    "importModelFailed": "{modelId} のインポートに失敗しました",
+    "importFailedSkippedSummary": "{failedCount} 個のモデルのインポートに失敗しました ({skippedCount} 個をスキップ)",
+    "importFailedSummary": "{failedCount} 個のモデルのインポートに失敗しました",
+    "importSkippedSummary": "モデルはインポートされませんでした (サポートされていないエンドポイントのため {count} 個をスキップ)",
+    "codexExternalLinkModalDescription": "Codex アカウントを認証するユーザーとこの使い捨てリンクを共有してください。ブラウザでリンクを開いて OpenAI ログインを完了すると、ここに接続が登録されます。リンクの有効期限は24時間です。",
+    "allowedModelsHint": "カンマ区切りのワイルドカードパターン。空欄の場合はすべてのモデルを許可します。",
+    "allowedModelsLabel": "許可するモデル",
+    "allowedModelsPlaceholder": "例: gpt-6.1-sol, gpt-5*",
+    "geminiCliTierLabel": "サブスクリプション階層",
+    "geminiCliTierHint": "自動では loadCodeAssist で検出された階層を使用します（プロジェクト ID を保存すると再確認されます）。上書きするには階層を選択してください。",
+    "geminiCliTierAuto": "自動 / 検出済み",
+    "geminiCliTierFree": "無料枠",
+    "geminiCliTierPro": "Standard / Pro",
+    "geminiCliTierUltra": "Enterprise / Ultra",
+    "antigravityClientProfileApp": "Antigravity App",
+    "onboardingProviderDescriptions": {
+      "inferx": "APIキーとセッションCookieを使用してInferXに接続し、クレジット残高を監視します。",
+      "suno": "suno.aiからセッションクッキーを貼り付け（Clerk認証）"
+    },
+    "remoteAuthLinkButton": "認証リンクを生成",
+    "remoteAuthLinkModalTitle": "{providerName} 認証リンクを生成",
+    "remoteAuthLinkModalDescription": "この1回限りのリンクを {providerName} アカウントを認証する担当者に共有してください。各自のブラウザで開いてログインを完了すると、接続がここに登録されます。リンクは24時間で期限切れになります。",
+    "remoteAuthLinkGenerating": "リンクを生成しています...",
+    "remoteAuthLinkWaiting": "ブラウザでの認証を待っています。このウィンドウは自動的に更新されます。",
+    "remoteAuthLinkCreateFailed": "リンクの生成に失敗しました。",
+    "remoteAuthLinkNetworkError": "サーバーに接続できませんでした。",
+    "remoteAuthLinkConnected": "認証リンク経由で {providerName} アカウントが接続されました。",
+    "remoteAuthLinkExpired": "完了前にリンクの有効期限が切れました。"
+  },
+  "settings": {
+    "themeAccent": "テーマカラー",
+    "themeAccentDesc": "プリセットカラーを選ぶか、1色で独自のテーマを作成します",
+    "themeCreate": "テーマを作成",
+    "themeCustom": "カスタムテーマ",
+    "themeBlue": "青",
+    "themeRed": "赤",
+    "themeGreen": "緑",
+    "themeViolet": "紫",
+    "themeOrange": "オレンジ",
+    "themeCyan": "シアン",
+    "themeCoral": "コーラル",
+    "compressionSettingsCavemanOutputMode": "穴居人出力モード",
+    "compressionSettingsAutoClarityBypass": "自動明瞭度バイパス",
+    "clientVersionsTitle": "クライアントバージョンのフィンガープリント上書き",
+    "clientVersionsDesc": "製品ごとに OmniRoute がアップストリームに通知するクライアントバージョンを選択します。「オフ」の場合は組み込みの固定値またはホストの環境変数をそのまま使用します。",
+    "clientVersionsLoading": "クライアントバージョンを読み込み中…",
+    "clientVersionsModeLabel": "{product} のバージョンモード",
+    "clientVersionsModeOff": "オフ",
+    "clientVersionsModeManual": "手動",
+    "clientVersionsModeAutomatic": "自動",
+    "clientVersionsManualLabel": "{product} の手動バージョン",
+    "clientVersionsManualPlaceholder": "例: 2.1.299",
+    "clientVersionsApply": "適用",
+    "clientVersionsInvalidVersion": "英字、数字、ドット、ハイフン、アンダースコアを使用してください（最大 32 文字）。",
+    "clientVersionsDetected": "検出:",
+    "clientVersionsPending": "保留中",
+    "clientVersionsLastChecked": "最終確認 {time}",
+    "clientVersionsCheckNow": "今すぐ確認",
+    "clientVersionsCheckError": "前回の確認に失敗しました: {error}",
+    "clientVersionsSaveError": "クライアントバージョンの設定を保存できませんでした",
+    "clientVersionsSourceManual": "手動上書き",
+    "clientVersionsSourceAutomatic": "自動検出",
+    "clientVersionsSourceEnv": "{name} より",
+    "clientVersionsSourceDefault": "組み込みの既定値",
+    "clientVersionsLoadError": "クライアントバージョンの設定を読み込めませんでした。",
+    "clientVersionsRetry": "再試行",
+    "clientVersionsIdeVersion": "IDE {version}",
+    "clientVersionsCliVersion": "CLI {version}",
+    "clientVersionsManualCliLabel": "{product} CLI の手動バージョン",
+    "clientVersionsManualCliPlaceholder": "CLI 例: 1.0.2"
+  },
+  "compressionEngineConfig": {
+    "fields": {
+      "preserveSystemPrompt": {
+        "label": "システムプロンプトを保持"
+      }
+    }
+  },
+  "contextCaveman": {
+    "preview": {
+      "lite": "Respond concise. Preserve technical terms, code, errors, URLs, and identifiers.",
+      "full": "Respond terse and compact. Preserve all technical substance.",
+      "ultra": "Respond ultra terse with common technical abbreviations. Preserve exact symbols."
+    }
+  },
+  "usage": {
+    "statCritical": "重大",
+    "statAlert": "アラート",
+    "statHealthy": "正常"
+  },
+  "auth": {
+    "connectClaudeTitle": "Claude Code を接続",
+    "claudeConnectDescription": "この接続の設定を完了するために Claude アカウントを認可してください。",
+    "validatingRemoteLink": "リンクを検証中…",
+    "remoteLinkInvalidOrExpired": "このリンクは無効、使用済み、または期限切れです。",
+    "remoteLinkValidationError": "リンクを検証するためにサーバーへ接続できませんでした。",
+    "claudeRemoteInstructions": "1. 新しいタブで Claude ログインを開きアクセスを認可します。2. Anthropic に表示された CODE#STATE 文字列（または完全なコールバック URL）をコピーして以下に貼り付けてください。",
+    "openClaudeLogin": "Claude ログインを開く",
+    "claudePasteCodeLabel": "認可コードまたはコールバック URL",
+    "claudePasteCodePlaceholder": "CODE#STATE または https://platform.claude.com/oauth/code/callback?code=... を貼り付け",
+    "claudeSubmitCode": "接続を完了",
+    "claudeInvalidCallbackInput": "Anthropic から取得した完全な CODE#STATE 文字列またはコールバック URL を貼り付けてください。",
+    "claudeSaveConnectionError": "認証を完了できませんでした。貼り付けたコードを確認して再試行してください。",
+    "claudeConnected": "接続完了！",
+    "claudeConnectionRegistered": "Claude Code アカウントが登録されました。このタブを閉じて構いません。",
+    "unsupportedRemoteLinkTitle": "未対応の認証リンク",
+    "unsupportedRemoteLinkDescription": "この認証リンクは無効かサポートされていません。"
+  },
+  "cache": {
+    "cachedTokensPartial": "一部"
+  },
+  "oauthModal": {
+    "codeAssistPasteNotice": "アクセスを承認すると、Googleは<code>codeassist.google.com</code>に認証コードを表示します。コピーボタンでコピーし、下に貼り付けてください。OmniRouteへのリダイレクトは不要です。",
+    "codeAssistPastePlaceholder": "4/0A... (codeassist.google.comからの認証コード)"
+  },
+  "playground": {
+    "closeExportModal": "エクスポートモーダルを閉じる"
+  },
+  "requestLogger": {
+    "detail": {
+      "payload": {
+        "requestBody": "リクエスト本文",
+        "responseBody": "レスポンス本文",
+        "sizeLimitTitle": "コールログのサイズ上限",
+        "omitted": "ペイロードを省略しました — コールログのサイズ上限を超えました。",
+        "truncated": "ペイロードを切り詰めました — コールログのサイズ上限を超えました。{total} のうち {kept} を保持しています。",
+        "truncatedNoTotal": "ペイロードを切り詰めました — コールログのサイズ上限を超えました。先頭の {kept} を保持しています。"
+      }
+    },
+    "hideInternal": "内部リクエストを非表示",
+    "hideInternalTooltip": "内部リクエストを非表示にします（model-sync、connection-test、model-test、combo-test）",
+    "hideEmbeddings": "埋め込みを非表示",
+    "hideEmbeddingsTooltip": "埋め込みリクエストを非表示にします（/v1/embeddings）",
+    "hideCategories": "カテゴリ",
+    "hideCategoriesTitle": "リクエストカテゴリを非表示",
+    "hideCategoriesShowAll": "すべて表示",
+    "hideCategoriesResetDefaults": "デフォルトに戻す",
+    "categoryEmbeddings": "埋め込み",
+    "categoryRerank": "リランク",
+    "categorySearch": "検索",
+    "categoryImages": "画像",
+    "categoryVideos": "動画",
+    "categoryMusic": "音楽",
+    "categoryChat": "チャット",
+    "categoryResponses": "Responses",
+    "categoryMessages": "Messages",
+    "categoryCompletions": "テキスト補完",
+    "categoryClassify": "分類/セグメント"
+  },
+  "cliCode": {
+    "pageTitle": "CLIコード"
+  },
+  "usageLimits": {
+    "usdUsageQuotaDescription": "ローカルのUSD消費額が設定された5時間、日次、または週次のクォータに達すると、このキーを400 APIエラーでブロックします。",
+    "apiKeyUsdQuotaDescription": "有効にすると、@@om-usageは日次および週次のクォータと消費額をUSDで返します（設定されている場合は5時間クォータも含む）。週次は、利用可能な場合はキャッシュされたClaudeのリセットに従います。"
+  },
+  "kiroAuthModal": {
+    "apiKeyRegionDescription": "キーのAWSリージョン（デフォルト：us-east-1）"
+  },
+  "requestTimeline": {
+    "excludeTests": "テストプローブを非表示",
+    "excludeTestsTitle": "合成行（接続テスト、モデル同期など）を非表示にし、実際のプロバイダートラフィックのみを表示します。"
+  },
+  "featureFlagOmnirouteSuppressBuiltinModelsDescription": "Suppress all static fallback models from PROVIDER_MODELS in the /v1/models catalog, ensuring only models discovered from active connection sync, custom models, and active combos are listed."
+}

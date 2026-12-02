@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "upstream": {
-    "repo": "diegosouzapw/OmniRoute",
-    "tag": "v3.8.55",
-    "tagCommit": "1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e",
-    "tagDate": "2026-12-01"
+    "repo": "cheaper-inference/OmniRoute",
+    "tag": "v3.8.54",
+    "tagCommit": "73b23ce0511bbe648fc45393fe2db5462e9654c1",
+    "tagDate": "2026-11-17"
   },
   "forkPoint": {
     "sha": "d8cb41e7ff",
@@ -32,11 +32,19 @@
       "phase": "3.8.52-A",
       "commit": "9c73c222",
       "date": "2026-10-25"
+    },
+    {
+      "phase": "3.8.54-band-a",
+      "slimReleaseTag": "v3.8.55",
+      "commit": "9a830186",
+      "date": "2026-12-01"
     }
   ],
   "next": {
-    "tag": "v3.8.56",
-    "status": "planning",
-    "branch": "release/v3.8.56"
-  }
+    "tag": "v3.8.55",
+    "status": "in-progress",
+    "branch": "release/v3.8.55"
+  },
+  "vendorBranch": "vendor/upstream-slim",
+  "exclusionsManifest": "ops/slim-exclusions.json"
 }

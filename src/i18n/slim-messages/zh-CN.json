@@ -1,0 +1,203 @@
+{
+  "sidebar": {
+    "themes": "主题",
+    "presetColors": "热门配色",
+    "themeCoral": "珊瑚",
+    "themeBlue": "蓝色",
+    "themeRed": "红色",
+    "themeGreen": "绿色",
+    "themeViolet": "紫罗兰",
+    "themeOrange": "橙色",
+    "themeCyan": "青色",
+    "themeAccentDesc": "选择用于按钮、链接和高亮状态的强调色。",
+    "themeAccent": "主题强调色",
+    "themeCreate": "创建主题",
+    "themeCustom": "自定义主题"
+  },
+  "themesPage": {
+    "title": "主题",
+    "description": "选择预设主题，或仅用一种颜色创建自定义主题",
+    "presetColors": "热门配色",
+    "customTheme": "自定义主题",
+    "customThemeDesc": "点击创建主题，然后选择一种颜色",
+    "createTheme": "创建主题",
+    "activePreset": "当前主题"
+  },
+  "header": {
+    "themes": "主题",
+    "themesDescription": "为整个仪表板选择颜色主题"
+  },
+  "home": {
+    "recentRequestsProvider": "提供商"
+  },
+  "providers": {
+    "defaultHiddenModels": "默认隐藏新模型",
+    "defaultHiddenModelsTooltip": "自动将此提供商新发现的模型标记为隐藏",
+    "defaultHiddenModelsEnabled": "此提供商的新模型将默认隐藏",
+    "defaultHiddenModelsDisabled": "此提供商的新模型将默认可见",
+    "defaultHiddenModelsError": "更新默认隐藏设置失败",
+    "importModelFailed": "导入 {modelId} 失败",
+    "importFailedSkippedSummary": "{failedCount} 个模型导入失败（已跳过 {skippedCount} 个）",
+    "importFailedSummary": "{failedCount} 个模型导入失败",
+    "importSkippedSummary": "未导入任何模型（因端点不受支持，已跳过 {count} 个）",
+    "codexExternalLinkModalDescription": "将此一次性链接分享给将要验证 Codex 帐户的人。他们在自己的浏览器中打开它，完成 OpenAI 登录，连接就会在此处注册。该链接将在 24 小时后过期。",
+    "allowedModelsHint": "以逗号分隔的通配符模式。留空则允许所有 Model。",
+    "allowedModelsLabel": "允许的 Model",
+    "allowedModelsPlaceholder": "例如 gpt-6.1-sol, gpt-5*",
+    "geminiCliTierLabel": "订阅层级",
+    "geminiCliTierHint": "自动将保留通过 loadCodeAssist 检测到的层级（保存项目 ID 时会重新检查）。选择一个层级以覆盖它。",
+    "geminiCliTierAuto": "自动 / 已检测",
+    "geminiCliTierFree": "免费层级",
+    "geminiCliTierPro": "Standard / Pro",
+    "geminiCliTierUltra": "Enterprise / Ultra",
+    "antigravityClientProfileApp": "Antigravity App",
+    "onboardingProviderDescriptions": {
+      "inferx": "使用 API 密钥和会话 Cookie 连接 InferX，以监控额度余额。",
+      "suno": "粘贴来自 suno.ai 的 session cookie（Clerk 认证）"
+    },
+    "remoteAuthLinkButton": "生成认证链接",
+    "remoteAuthLinkModalTitle": "生成 {providerName} 认证链接",
+    "remoteAuthLinkModalDescription": "将此一次性链接分享给需要认证 {providerName} 账号的人员。对方在自己的浏览器中打开并完成登录后，连接将自动注册到此处。链接 24 小时后过期。",
+    "remoteAuthLinkGenerating": "正在生成链接...",
+    "remoteAuthLinkWaiting": "正在等待浏览器认证，此窗口会自动刷新。",
+    "remoteAuthLinkCreateFailed": "生成链接失败。",
+    "remoteAuthLinkNetworkError": "无法连接到服务器。",
+    "remoteAuthLinkConnected": "已通过认证链接连接 {providerName} 账号。",
+    "remoteAuthLinkExpired": "链接在完成前已过期。"
+  },
+  "settings": {
+    "themeAccent": "主题颜色",
+    "themeAccentDesc": "选择预设颜色，或使用单一颜色创建你自己的主题",
+    "themeCreate": "创建主题",
+    "themeCustom": "自定义主题",
+    "themeBlue": "蓝色",
+    "themeRed": "红色",
+    "themeGreen": "绿色",
+    "themeViolet": "紫色",
+    "themeOrange": "橙色",
+    "themeCyan": "青色",
+    "themeCoral": "珊瑚色",
+    "compressionSettingsCavemanOutputMode": "穴居人输出模式",
+    "compressionSettingsAutoClarityBypass": "自动清晰度旁路",
+    "clientVersionsTitle": "客户端版本指纹覆盖",
+    "clientVersionsDesc": "为每个产品选择 OmniRoute 向上游声明的客户端版本。关闭时沿用内置固定值或主机环境变量覆盖。",
+    "clientVersionsLoading": "正在加载客户端版本…",
+    "clientVersionsModeLabel": "{product} 版本模式",
+    "clientVersionsModeOff": "关闭",
+    "clientVersionsModeManual": "手动",
+    "clientVersionsModeAutomatic": "自动",
+    "clientVersionsManualLabel": "{product} 手动版本",
+    "clientVersionsManualPlaceholder": "例如 2.1.299",
+    "clientVersionsApply": "应用",
+    "clientVersionsInvalidVersion": "请使用字母、数字、点、短横线或下划线（最多 32 个字符）。",
+    "clientVersionsDetected": "检测到：",
+    "clientVersionsPending": "待定",
+    "clientVersionsLastChecked": "上次检查 {time}",
+    "clientVersionsCheckNow": "立即检查",
+    "clientVersionsCheckError": "上次检查失败：{error}",
+    "clientVersionsSaveError": "保存客户端版本设置失败",
+    "clientVersionsSourceManual": "手动覆盖",
+    "clientVersionsSourceAutomatic": "自动检测",
+    "clientVersionsSourceEnv": "来自 {name}",
+    "clientVersionsSourceDefault": "内置默认值",
+    "clientVersionsLoadError": "加载客户端版本设置失败。",
+    "clientVersionsRetry": "重试",
+    "clientVersionsIdeVersion": "IDE {version}",
+    "clientVersionsCliVersion": "CLI {version}",
+    "clientVersionsManualCliLabel": "{product} CLI 手动版本",
+    "clientVersionsManualCliPlaceholder": "CLI，例如 1.0.2"
+  },
+  "compressionEngineConfig": {
+    "fields": {
+      "preserveSystemPrompt": {
+        "label": "保留系统提示词"
+      }
+    }
+  },
+  "contextCaveman": {
+    "preview": {
+      "lite": "回复要简洁。保留技术术语、代码、错误、URL 和标识符。",
+      "full": "回复要简短紧凑。保留所有技术实质。",
+      "ultra": "用常见技术缩写进行极简回复。保留精确符号。"
+    }
+  },
+  "usage": {
+    "statCritical": "严重",
+    "statAlert": "警报",
+    "statHealthy": "健康"
+  },
+  "auth": {
+    "connectClaudeTitle": "连接 Claude Code",
+    "claudeConnectDescription": "授权您的 Claude 账号以完成此连接配置。",
+    "validatingRemoteLink": "正在验证链接…",
+    "remoteLinkInvalidOrExpired": "此链接无效、已被使用或已过期。",
+    "remoteLinkValidationError": "无法连接到服务器以验证此链接。",
+    "claudeRemoteInstructions": "1. 在新标签页中打开 Claude 登录页面并授权访问。2. 复制 Anthropic 显示的 CODE#STATE 字符串（或完整回调 URL）并粘贴到下方。",
+    "openClaudeLogin": "打开 Claude 登录",
+    "claudePasteCodeLabel": "授权码或回调 URL",
+    "claudePasteCodePlaceholder": "粘贴 CODE#STATE 或 https://platform.claude.com/oauth/code/callback?code=...",
+    "claudeSubmitCode": "完成连接",
+    "claudeInvalidCallbackInput": "请粘贴 Anthropic 提供的完整 CODE#STATE 字符串或回调 URL。",
+    "claudeSaveConnectionError": "无法完成认证，请检查粘贴的授权码后重试。",
+    "claudeConnected": "已连接！",
+    "claudeConnectionRegistered": "Claude Code 账号已注册，您可以关闭此标签页。",
+    "unsupportedRemoteLinkTitle": "不支持的认证链接",
+    "unsupportedRemoteLinkDescription": "此认证链接无效或不受支持。"
+  },
+  "cache": {
+    "cachedTokensPartial": "部分"
+  },
+  "oauthModal": {
+    "codeAssistPasteNotice": "批准访问后，Google 会在 <code>codeassist.google.com</code> 上显示授权码。点击复制按钮将其复制并粘贴到下方 — 无需重定向回 OmniRoute。",
+    "codeAssistPastePlaceholder": "4/0A... (来自 codeassist.google.com 的授权码)"
+  },
+  "playground": {
+    "closeExportModal": "关闭导出模态框"
+  },
+  "requestLogger": {
+    "detail": {
+      "payload": {
+        "requestBody": "请求正文",
+        "responseBody": "响应正文",
+        "sizeLimitTitle": "调用日志大小限制",
+        "omitted": "已省略负载 — 超出调用日志大小限制。",
+        "truncated": "已截断负载 — 超出调用日志大小限制。保留了 {total} 中的 {kept}。",
+        "truncatedNoTotal": "已截断负载 — 超出调用日志大小限制。保留了前 {kept}。"
+      }
+    },
+    "hideInternal": "隐藏内部请求",
+    "hideInternalTooltip": "隐藏内部请求（model-sync、connection-test、model-test、combo-test）",
+    "hideEmbeddings": "隐藏嵌入",
+    "hideEmbeddingsTooltip": "隐藏嵌入请求（/v1/embeddings）",
+    "hideCategories": "类别",
+    "hideCategoriesTitle": "隐藏请求类别",
+    "hideCategoriesShowAll": "全部显示",
+    "hideCategoriesResetDefaults": "恢复默认",
+    "categoryEmbeddings": "嵌入",
+    "categoryRerank": "重排序",
+    "categorySearch": "搜索",
+    "categoryImages": "图像",
+    "categoryVideos": "视频",
+    "categoryMusic": "音乐",
+    "categoryChat": "聊天",
+    "categoryResponses": "Responses",
+    "categoryMessages": "Messages",
+    "categoryCompletions": "文本补全",
+    "categoryClassify": "分类/分割"
+  },
+  "cliCode": {
+    "pageTitle": "CLI 代码的"
+  },
+  "usageLimits": {
+    "usdUsageQuotaDescription": "在此密钥的本地美元支出达到配置的 5 小时、每日或每周配额后，将阻止该密钥并返回 400 API 错误。",
+    "apiKeyUsdQuotaDescription": "启用后，@@om-usage 将返回以美元为单位的每日和每周配额与支出（配置了 5 小时配额时也会一并返回）。每周配额在可用时遵循缓存的 Claude 重置规则。"
+  },
+  "kiroAuthModal": {
+    "apiKeyRegionDescription": "密钥的 AWS 区域（默认：us-east-1）"
+  },
+  "requestTimeline": {
+    "excludeTests": "隐藏测试探测",
+    "excludeTestsTitle": "隐藏合成行（连接测试、模型同步及其他后端任务），仅显示真实的提供商流量。"
+  },
+  "featureFlagOmnirouteSuppressBuiltinModelsDescription": "Suppress all static fallback models from PROVIDER_MODELS in the /v1/models catalog, ensuring only models discovered from active connection sync, custom models, and active combos are listed."
+}

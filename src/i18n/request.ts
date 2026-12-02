@@ -3,6 +3,7 @@ import { cookies, headers } from "next/headers";
 import { DEFAULT_LOCALE, LOCALES, LOCALE_COOKIE } from "./config";
 import type { Locale } from "./config";
 import enMessages from "./messages/en.json" with { type: "json" };
+import enSlimMessages from "./slim-messages/en.json" with { type: "json" };
 
 /**
  * Sentinel prefix written by `scripts/i18n/sync-ui-keys.mjs` when backfilling a
@@ -46,6 +47,45 @@ export function deepMergeFallback(
     }
   }
   return target;
+}
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Non-mutating deep merge where `overlay` wins over `base` for all leaves.
+ * Guards against prototype pollution (`__proto__`, `constructor`, `prototype`).
+ */
+export function deepMergeOverlay(
+  base: Record<string, unknown>,
+  overlay: Record<string, unknown>
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  if (isPlainRecord(base)) {
+    for (const [key, baseValue] of Object.entries(base)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      result[key] = isPlainRecord(baseValue)
+        ? deepMergeOverlay(baseValue, {})
+        : structuredClone(baseValue);
+    }
+  }
+  if (!isPlainRecord(overlay)) return result;
+
+  for (const [key, overlayValue] of Object.entries(overlay)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    const baseValue = Object.prototype.hasOwnProperty.call(result, key) ? result[key] : undefined;
+    if (isPlainRecord(overlayValue) && isPlainRecord(baseValue)) {
+      result[key] = deepMergeOverlay(baseValue, overlayValue);
+    } else if (isPlainRecord(overlayValue)) {
+      result[key] = deepMergeOverlay({}, overlayValue);
+    } else {
+      result[key] = structuredClone(overlayValue);
+    }
+  }
+  return result;
 }
 
 function setNestedValue(target: Record<string, unknown>, dottedKey: string, value: unknown): void {
@@ -126,7 +166,9 @@ export function normalizeComplianceEventTypes(
  * page render and every server action. Hoisting it to module scope makes that
  * a one-time cost.
  */
-const NORMALIZED_EN_MESSAGES = normalizeComplianceEventTypes(enMessages as Record<string, unknown>);
+const NORMALIZED_EN_MESSAGES = normalizeComplianceEventTypes(
+  deepMergeOverlay(enMessages as Record<string, unknown>, enSlimMessages as Record<string, unknown>)
+);
 
 /**
  * Resolved (normalized + EN-merged) catalogs keyed by locale. Each catalog is
@@ -137,16 +179,27 @@ const messagesCache = new Map<string, Record<string, unknown>>([
   [DEFAULT_LOCALE, NORMALIZED_EN_MESSAGES],
 ]);
 
-async function loadMessages(locale: Locale): Promise<Record<string, unknown>> {
+export async function loadMessages(locale: Locale): Promise<Record<string, unknown>> {
   const cached = messagesCache.get(locale);
   if (cached) return cached;
 
-  // Clone before merging: `deepMergeFallback` mutates its target, and the
-  // imported JSON module object must stay pristine.
-  const imported = (await import(`./messages/${locale}.json`)).default;
-  const localeMessages = normalizeComplianceEventTypes(
-    structuredClone(imported) as Record<string, unknown>
-  );
+  // Clone/merge before `deepMergeFallback`: `deepMergeFallback` mutates its
+  // target, and imported JSON module objects must stay pristine.
+  const imported = (await import(`./messages/${locale}.json`)).default as Record<string, unknown>;
+  let slimImported: Record<string, unknown> | null = null;
+  try {
+    slimImported = (await import(`./slim-messages/${locale}.json`)).default as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    slimImported = null;
+  }
+
+  const overlaid = slimImported
+    ? deepMergeOverlay(imported, slimImported)
+    : (structuredClone(imported) as Record<string, unknown>);
+  const localeMessages = normalizeComplianceEventTypes(overlaid);
   const messages = deepMergeFallback(localeMessages, NORMALIZED_EN_MESSAGES);
   messagesCache.set(locale, messages);
   return messages;

@@ -1,0 +1,204 @@
+{
+  "sidebar": {
+    "themes": "Themes",
+    "presetColors": "Popular colors",
+    "themeCoral": "Coral",
+    "themeBlue": "Blue",
+    "themeRed": "Red",
+    "themeGreen": "Green",
+    "themeViolet": "Violet",
+    "themeOrange": "Orange",
+    "themeCyan": "Cyan",
+    "themeAccentDesc": "Theme Accent Desc",
+    "themeAccent": "Theme Accent",
+    "themeCreate": "Theme Create",
+    "themeCustom": "Theme Custom"
+  },
+  "themesPage": {
+    "title": "Themes",
+    "description": "Choose a preset theme or create your own with a single color",
+    "presetColors": "Popular colors",
+    "customTheme": "Custom theme",
+    "customThemeDesc": "Click create theme and pick one color",
+    "createTheme": "Create theme",
+    "activePreset": "Active theme"
+  },
+  "header": {
+    "themes": "Themes",
+    "themesDescription": "Choose a color theme for the whole dashboard panel"
+  },
+  "home": {
+    "recentRequestsProvider": "Provider"
+  },
+  "providers": {
+    "defaultHiddenModels": "Hide new models by default",
+    "defaultHiddenModelsTooltip": "Automatically mark newly discovered models as hidden for this provider",
+    "defaultHiddenModelsEnabled": "New models will be hidden by default for this provider",
+    "defaultHiddenModelsDisabled": "New models will be visible by default for this provider",
+    "defaultHiddenModelsError": "Failed to update default hidden setting",
+    "importModelFailed": "Failed to import {modelId}",
+    "importFailedSkippedSummary": "Failed to import {failedCount} model(s) ({skippedCount} skipped)",
+    "importFailedSummary": "Failed to import {failedCount} model(s)",
+    "importSkippedSummary": "No models imported ({count} skipped due to unsupported endpoints)",
+    "codexExternalLinkModalDescription": "Share this single-use link with the person who will authenticate the Codex account. They open it in their own browser, complete the OpenAI login, and the connection is registered here. The link expires in 24 hours.",
+    "allowedModelsHint": "Comma-separated wildcard patterns. Leave empty to allow all models.",
+    "allowedModelsLabel": "Allowed Models",
+    "allowedModelsPlaceholder": "e.g. gpt-6.1-sol, gpt-5*",
+    "geminiCliTierLabel": "Subscription tier",
+    "geminiCliTierHint": "Auto keeps the tier discovered via loadCodeAssist (re-checked when a Project ID is saved). Pick a tier to override it.",
+    "geminiCliTierAuto": "Auto / Discovered",
+    "geminiCliTierFree": "Free Tier",
+    "geminiCliTierPro": "Standard / Pro",
+    "geminiCliTierUltra": "Enterprise / Ultra",
+    "antigravityClientProfileApp": "Antigravity App",
+    "onboardingProviderDescriptions": {
+      "inferx": "Connect InferX with an API key and session cookie for credit monitoring.",
+      "suno": "Paste session cookie from suno.ai (Clerk auth)"
+    },
+    "remoteAuthLinkButton": "Generate Auth Link",
+    "remoteAuthLinkModalTitle": "Generate {providerName} Auth Link",
+    "remoteAuthLinkModalDescription": "Share this single-use link with the person who will authenticate the {providerName} account. They open it in their own browser, complete the login, and the connection is registered here. The link expires in 24 hours.",
+    "remoteAuthLinkGenerating": "Generating link...",
+    "remoteAuthLinkWaiting": "Waiting for browser authentication. This window refreshes automatically.",
+    "remoteAuthLinkCreateFailed": "Failed to generate the link.",
+    "remoteAuthLinkNetworkError": "Could not contact the server.",
+    "remoteAuthLinkConnected": "{providerName} account connected through the auth link.",
+    "remoteAuthLinkExpired": "The link expired before completion."
+  },
+  "settings": {
+    "themeAccent": "Theme color",
+    "themeAccentDesc": "Choose a preset color or create your own theme with one color",
+    "themeCreate": "Create theme",
+    "themeCustom": "Custom theme",
+    "themeBlue": "Blue",
+    "themeRed": "Red",
+    "themeGreen": "Green",
+    "themeViolet": "Violet",
+    "themeOrange": "Orange",
+    "themeCyan": "Cyan",
+    "themeCoral": "Coral",
+    "compressionSettingsCavemanOutputMode": "Caveman output mode",
+    "compressionSettingsAutoClarityBypass": "Auto clarity bypass",
+    "codexFastTierTierUltrafast": "Ultrafast (gpt-6-astra, gpt-6.1-sol)",
+    "clientVersionsTitle": "Client Version Fingerprint Overrides",
+    "clientVersionsDesc": "Choose which client version OmniRoute advertises to upstream for each product. Off keeps the built-in pin or host environment override.",
+    "clientVersionsLoading": "Loading client versions…",
+    "clientVersionsModeLabel": "{product} version mode",
+    "clientVersionsModeOff": "Off",
+    "clientVersionsModeManual": "Manual",
+    "clientVersionsModeAutomatic": "Automatic",
+    "clientVersionsManualLabel": "{product} manual version",
+    "clientVersionsManualPlaceholder": "e.g. 2.1.299",
+    "clientVersionsApply": "Apply",
+    "clientVersionsInvalidVersion": "Use letters, digits, dots, dashes or underscores (max 32 characters).",
+    "clientVersionsDetected": "Detected:",
+    "clientVersionsPending": "pending",
+    "clientVersionsLastChecked": "Last checked {time}",
+    "clientVersionsCheckNow": "Check Now",
+    "clientVersionsCheckError": "Last check failed: {error}",
+    "clientVersionsSaveError": "Failed to save client version setting",
+    "clientVersionsSourceManual": "manual override",
+    "clientVersionsSourceAutomatic": "auto-detected",
+    "clientVersionsSourceEnv": "from {name}",
+    "clientVersionsSourceDefault": "built-in default",
+    "clientVersionsLoadError": "Failed to load client version settings.",
+    "clientVersionsRetry": "Retry",
+    "clientVersionsIdeVersion": "IDE {version}",
+    "clientVersionsCliVersion": "CLI {version}",
+    "clientVersionsManualCliLabel": "{product} CLI manual version",
+    "clientVersionsManualCliPlaceholder": "CLI, e.g. 1.0.2"
+  },
+  "compressionEngineConfig": {
+    "fields": {
+      "preserveSystemPrompt": {
+        "label": "Preserve system prompt"
+      }
+    }
+  },
+  "contextCaveman": {
+    "preview": {
+      "lite": "Respond concise. Preserve technical terms, code, errors, URLs, and identifiers.",
+      "full": "Respond terse and compact. Preserve all technical substance.",
+      "ultra": "Respond ultra terse with common technical abbreviations. Preserve exact symbols."
+    }
+  },
+  "usage": {
+    "statCritical": "Critical",
+    "statAlert": "Alert",
+    "statHealthy": "Healthy"
+  },
+  "auth": {
+    "connectClaudeTitle": "Connect Claude Code",
+    "claudeConnectDescription": "Authorize your Claude account to finish setting up this connection.",
+    "validatingRemoteLink": "Validating link…",
+    "remoteLinkInvalidOrExpired": "This link is invalid, already used, or expired.",
+    "remoteLinkValidationError": "Could not reach the server to validate this link.",
+    "claudeRemoteInstructions": "1. Open Claude login in a new tab and authorize access. 2. Copy the CODE#STATE string (or full callback URL) shown by Anthropic and paste it below.",
+    "openClaudeLogin": "Open Claude Login",
+    "claudePasteCodeLabel": "Authorization code or callback URL",
+    "claudePasteCodePlaceholder": "Paste CODE#STATE or https://platform.claude.com/oauth/code/callback?code=...",
+    "claudeSubmitCode": "Complete Connection",
+    "claudeInvalidCallbackInput": "Please paste the full CODE#STATE string or callback URL from Anthropic.",
+    "claudeSaveConnectionError": "Could not complete authentication. Check the pasted code and try again.",
+    "claudeConnected": "Connected!",
+    "claudeConnectionRegistered": "The Claude Code account was registered. You can close this tab.",
+    "unsupportedRemoteLinkTitle": "Unsupported authentication link",
+    "unsupportedRemoteLinkDescription": "This authentication link is invalid or not supported."
+  },
+  "cache": {
+    "cachedTokensPartial": "Partial"
+  },
+  "oauthModal": {
+    "codeAssistPasteNotice": "After you approve access, Google shows an authorization code on <code>codeassist.google.com</code>. Copy it with the copy button and paste it below — no redirect back to OmniRoute is needed.",
+    "codeAssistPastePlaceholder": "4/0A... (authorization code from codeassist.google.com)"
+  },
+  "playground": {
+    "closeExportModal": "Close export modal"
+  },
+  "requestLogger": {
+    "detail": {
+      "payload": {
+        "requestBody": "Request Body",
+        "responseBody": "Response Body",
+        "sizeLimitTitle": "Call Log Size Limit",
+        "omitted": "Payload omitted — exceeded the call log size limit.",
+        "truncated": "Payload truncated — exceeded the call log size limit. Kept {kept} of {total}.",
+        "truncatedNoTotal": "Payload truncated — exceeded the call log size limit. Kept the first {kept}."
+      }
+    },
+    "hideInternal": "Hide internal",
+    "hideInternalTooltip": "Hide internal requests (model-sync, connection-test, model-test, combo-test)",
+    "hideEmbeddings": "Hide embeddings",
+    "hideEmbeddingsTooltip": "Hide embedding requests (/v1/embeddings)",
+    "hideCategories": "Categories",
+    "hideCategoriesTitle": "Hide request categories",
+    "hideCategoriesShowAll": "Show all",
+    "hideCategoriesResetDefaults": "Reset defaults",
+    "categoryEmbeddings": "Embeddings",
+    "categoryRerank": "Rerank",
+    "categorySearch": "Search",
+    "categoryImages": "Images",
+    "categoryVideos": "Videos",
+    "categoryMusic": "Music",
+    "categoryChat": "Chat",
+    "categoryResponses": "Responses",
+    "categoryMessages": "Messages",
+    "categoryCompletions": "Completions",
+    "categoryClassify": "Classify/Segment"
+  },
+  "cliCode": {
+    "pageTitle": "CLI Code's"
+  },
+  "usageLimits": {
+    "usdUsageQuotaDescription": "Blocks this key with a 400 API error after its local USD spend reaches the configured 5-hour, daily, or weekly quota.",
+    "apiKeyUsdQuotaDescription": "When enabled, @@om-usage returns daily and weekly quota and spend in USD (plus the 5-hour quota when configured). Weekly follows the cached Claude reset when available."
+  },
+  "kiroAuthModal": {
+    "apiKeyRegionDescription": "AWS region for the key (default: us-east-1)"
+  },
+  "requestTimeline": {
+    "excludeTests": "Hide test probes",
+    "excludeTestsTitle": "Hide synthetic rows (connection tests, model sync and other backend jobs) so only real provider traffic is shown."
+  },
+  "featureFlagOmnirouteSuppressBuiltinModelsDescription": "Suppress all static fallback models from PROVIDER_MODELS in the /v1/models catalog, ensuring only models discovered from active connection sync, custom models, and active combos are listed."
+}

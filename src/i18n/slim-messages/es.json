@@ -1,0 +1,203 @@
+{
+  "sidebar": {
+    "themes": "Temas",
+    "presetColors": "Colores populares",
+    "themeCoral": "Coral",
+    "themeBlue": "Azul",
+    "themeRed": "Rojo",
+    "themeGreen": "Verde",
+    "themeViolet": "Violeta",
+    "themeOrange": "Naranja",
+    "themeCyan": "cian",
+    "themeAccentDesc": "Theme Accent Desc",
+    "themeAccent": "Theme Accent",
+    "themeCreate": "Theme Create",
+    "themeCustom": "Theme Custom"
+  },
+  "themesPage": {
+    "title": "Temas",
+    "description": "Elige un tema preestablecido o crea el tuyo propio con un solo color",
+    "presetColors": "Colores populares",
+    "customTheme": "Tema personalizado",
+    "customThemeDesc": "Haga clic en crear tema y elija un color",
+    "createTheme": "Crear tema",
+    "activePreset": "Tema activo"
+  },
+  "header": {
+    "themes": "Temas",
+    "themesDescription": "Elija un tema de color para todo el panel del tablero"
+  },
+  "home": {
+    "recentRequestsProvider": "Proveedor"
+  },
+  "providers": {
+    "defaultHiddenModels": "Ocultar modelos nuevos por defecto",
+    "defaultHiddenModelsTooltip": "Marcar automáticamente como ocultos los modelos recién descubiertos de este proveedor",
+    "defaultHiddenModelsEnabled": "Los modelos nuevos de este proveedor se ocultarán por defecto",
+    "defaultHiddenModelsDisabled": "Los modelos nuevos de este proveedor serán visibles por defecto",
+    "defaultHiddenModelsError": "No se pudo actualizar la configuración de ocultación por defecto",
+    "importModelFailed": "No se pudo importar {modelId}",
+    "importFailedSkippedSummary": "No se pudieron importar {failedCount} modelo(s) ({skippedCount} omitido(s))",
+    "importFailedSummary": "No se pudieron importar {failedCount} modelo(s)",
+    "importSkippedSummary": "No se importó ningún modelo ({count} omitido(s) por endpoints no compatibles)",
+    "codexExternalLinkModalDescription": "Comparte este enlace de un solo uso con la persona que autenticará la cuenta de Codex. Lo abrirá en su propio navegador, completará el inicio de sesión de OpenAI y la conexión se registrará aquí. El enlace caduca en 24 horas.",
+    "allowedModelsHint": "Patrones comodín separados por comas. Déjalo vacío para permitir todos los modelos.",
+    "allowedModelsLabel": "Modelos permitidos",
+    "allowedModelsPlaceholder": "p. ej. gpt-6.1-sol, gpt-5*",
+    "geminiCliTierLabel": "Nivel de suscripción",
+    "geminiCliTierHint": "Auto mantiene el nivel detectado mediante loadCodeAssist (se vuelve a comprobar al guardar un ID de proyecto). Elige un nivel para sobrescribirlo.",
+    "geminiCliTierAuto": "Auto / Detectado",
+    "geminiCliTierFree": "Nivel gratuito",
+    "geminiCliTierPro": "Estándar / Pro",
+    "geminiCliTierUltra": "Enterprise / Ultra",
+    "antigravityClientProfileApp": "Antigravity App",
+    "onboardingProviderDescriptions": {
+      "inferx": "Conecta InferX con una clave de API y una cookie de sesión para supervisar los créditos.",
+      "suno": "Paste session cookie from suno.ai (Clerk auth)"
+    },
+    "remoteAuthLinkButton": "Generar enlace de autenticación",
+    "remoteAuthLinkModalTitle": "Generar enlace de autenticación de {providerName}",
+    "remoteAuthLinkModalDescription": "Comparte este enlace de un solo uso con la persona que autenticará la cuenta de {providerName}. Lo abrirá en su propio navegador, completará el inicio de sesión y la conexión se registrará aquí. El enlace caduca en 24 horas.",
+    "remoteAuthLinkGenerating": "Generando enlace...",
+    "remoteAuthLinkWaiting": "Esperando la autenticación en el navegador. Esta ventana se actualiza automáticamente.",
+    "remoteAuthLinkCreateFailed": "No se pudo generar el enlace.",
+    "remoteAuthLinkNetworkError": "No se pudo contactar con el servidor.",
+    "remoteAuthLinkConnected": "Cuenta de {providerName} conectada mediante el enlace de autenticación.",
+    "remoteAuthLinkExpired": "El enlace caducó antes de completarse."
+  },
+  "settings": {
+    "themeAccent": "Color del tema",
+    "themeAccentDesc": "Elige un color predefinido o crea tu propio tema con un solo color",
+    "themeCreate": "Crear tema",
+    "themeCustom": "Tema personalizado",
+    "themeBlue": "Azul",
+    "themeRed": "Rojo",
+    "themeGreen": "Verde",
+    "themeViolet": "Violeta",
+    "themeOrange": "Naranja",
+    "themeCyan": "Cian",
+    "themeCoral": "Coral",
+    "compressionSettingsCavemanOutputMode": "Modo de salida cavernícola",
+    "compressionSettingsAutoClarityBypass": "Bypass de claridad automática",
+    "clientVersionsTitle": "Anulaciones de huella de versión de cliente",
+    "clientVersionsDesc": "Elige qué versión de cliente anuncia OmniRoute al upstream para cada producto. «Desactivado» mantiene el valor integrado o la variable de entorno del host.",
+    "clientVersionsLoading": "Cargando versiones de cliente…",
+    "clientVersionsModeLabel": "Modo de versión de {product}",
+    "clientVersionsModeOff": "Desactivado",
+    "clientVersionsModeManual": "Manual",
+    "clientVersionsModeAutomatic": "Automático",
+    "clientVersionsManualLabel": "Versión manual de {product}",
+    "clientVersionsManualPlaceholder": "p. ej. 2.1.299",
+    "clientVersionsApply": "Aplicar",
+    "clientVersionsInvalidVersion": "Usa letras, dígitos, puntos, guiones o guiones bajos (máx. 32 caracteres).",
+    "clientVersionsDetected": "Detectado:",
+    "clientVersionsPending": "pendiente",
+    "clientVersionsLastChecked": "Última comprobación {time}",
+    "clientVersionsCheckNow": "Comprobar ahora",
+    "clientVersionsCheckError": "La última comprobación falló: {error}",
+    "clientVersionsSaveError": "No se pudo guardar la configuración de versión de cliente",
+    "clientVersionsSourceManual": "anulación manual",
+    "clientVersionsSourceAutomatic": "detectado automáticamente",
+    "clientVersionsSourceEnv": "desde {name}",
+    "clientVersionsSourceDefault": "valor integrado por defecto",
+    "clientVersionsLoadError": "No se pudieron cargar los ajustes de versión de cliente.",
+    "clientVersionsRetry": "Reintentar",
+    "clientVersionsIdeVersion": "IDE {version}",
+    "clientVersionsCliVersion": "CLI {version}",
+    "clientVersionsManualCliLabel": "Versión manual de CLI de {product}",
+    "clientVersionsManualCliPlaceholder": "CLI, p. ej. 1.0.2"
+  },
+  "compressionEngineConfig": {
+    "fields": {
+      "preserveSystemPrompt": {
+        "label": "Preserve system prompt"
+      }
+    }
+  },
+  "contextCaveman": {
+    "preview": {
+      "lite": "Respond concise. Preserve technical terms, code, errors, URLs, and identifiers.",
+      "full": "Respond terse and compact. Preserve all technical substance.",
+      "ultra": "Respond ultra terse with common technical abbreviations. Preserve exact symbols."
+    }
+  },
+  "usage": {
+    "statCritical": "Critical",
+    "statAlert": "Alert",
+    "statHealthy": "Healthy"
+  },
+  "auth": {
+    "connectClaudeTitle": "Conectar Claude Code",
+    "claudeConnectDescription": "Autoriza tu cuenta de Claude para terminar de configurar esta conexión.",
+    "validatingRemoteLink": "Validando enlace…",
+    "remoteLinkInvalidOrExpired": "Este enlace no es válido, ya se ha utilizado o ha caducado.",
+    "remoteLinkValidationError": "No se pudo contactar con el servidor para validar este enlace.",
+    "claudeRemoteInstructions": "1. Abre el inicio de sesión de Claude en una nueva pestaña y autoriza el acceso. 2. Copia la cadena CODE#STATE (o la URL de callback completa) mostrada por Anthropic y pégala a continuación.",
+    "openClaudeLogin": "Abrir inicio de sesión de Claude",
+    "claudePasteCodeLabel": "Código de autorización o URL de callback",
+    "claudePasteCodePlaceholder": "Pega CODE#STATE o https://platform.claude.com/oauth/code/callback?code=...",
+    "claudeSubmitCode": "Completar conexión",
+    "claudeInvalidCallbackInput": "Pega la cadena CODE#STATE completa o la URL de callback de Anthropic.",
+    "claudeSaveConnectionError": "No se pudo completar la autenticación. Comprueba el código pegado e inténtalo de nuevo.",
+    "claudeConnected": "¡Conectado!",
+    "claudeConnectionRegistered": "La cuenta de Claude Code se registró correctamente. Puedes cerrar esta pestaña.",
+    "unsupportedRemoteLinkTitle": "Enlace de autenticación no compatible",
+    "unsupportedRemoteLinkDescription": "Este enlace de autenticación no es válido o no es compatible."
+  },
+  "cache": {
+    "cachedTokensPartial": "Parcial"
+  },
+  "oauthModal": {
+    "codeAssistPasteNotice": "Después de aprobar el acceso, Google muestra un código de autorización en <code>codeassist.google.com</code>. Cópielo con el botón de copiar y péguelo a continuación; no es necesario redirigir a OmniRoute.",
+    "codeAssistPastePlaceholder": "4/0A... (código de autorización de codeassist.google.com)"
+  },
+  "playground": {
+    "closeExportModal": "Close export modal"
+  },
+  "requestLogger": {
+    "detail": {
+      "payload": {
+        "requestBody": "Cuerpo de la Solicitud",
+        "responseBody": "Cuerpo de la Respuesta",
+        "sizeLimitTitle": "Límite de Tamaño del Registro de Llamadas",
+        "omitted": "Payload omitido — se superó el límite de tamaño del registro de llamadas.",
+        "truncated": "Payload truncado — se superó el límite de tamaño del registro de llamadas. Se conservaron {kept} de {total}.",
+        "truncatedNoTotal": "Payload truncado — se superó el límite de tamaño del registro de llamadas. Se conservaron los primeros {kept}."
+      }
+    },
+    "hideInternal": "Ocultar internas",
+    "hideInternalTooltip": "Ocultar solicitudes internas (model-sync, connection-test, model-test, combo-test)",
+    "hideEmbeddings": "Ocultar embeddings",
+    "hideEmbeddingsTooltip": "Ocultar solicitudes de embeddings (/v1/embeddings)",
+    "hideCategories": "Categorías",
+    "hideCategoriesTitle": "Ocultar categorías de solicitudes",
+    "hideCategoriesShowAll": "Mostrar todo",
+    "hideCategoriesResetDefaults": "Restablecer valores predeterminados",
+    "categoryEmbeddings": "Embeddings",
+    "categoryRerank": "Reordenamiento",
+    "categorySearch": "Búsqueda",
+    "categoryImages": "Imágenes",
+    "categoryVideos": "Vídeos",
+    "categoryMusic": "Música",
+    "categoryChat": "Chat",
+    "categoryResponses": "Responses",
+    "categoryMessages": "Messages",
+    "categoryCompletions": "Completados",
+    "categoryClassify": "Clasificación/Segmentación"
+  },
+  "cliCode": {
+    "pageTitle": "CLI Code's"
+  },
+  "usageLimits": {
+    "usdUsageQuotaDescription": "Bloquea esta clave con un error de API 400 cuando su gasto local en USD alcanza la cuota configurada de 5 horas, diaria o semanal.",
+    "apiKeyUsdQuotaDescription": "Cuando está activado, @@om-usage devuelve la cuota y el gasto diario y semanal en USD (además de la cuota de 5 horas cuando está configurada). La semanal sigue el reinicio en caché de Claude cuando está disponible."
+  },
+  "kiroAuthModal": {
+    "apiKeyRegionDescription": "Región de AWS para la clave (predeterminado: us-east-1)"
+  },
+  "requestTimeline": {
+    "excludeTests": "Ocultar sondeos de prueba",
+    "excludeTestsTitle": "Oculta las filas sintéticas (pruebas de conexión, sincronización de modelos y otras tareas del backend) para mostrar solo el tráfico real del proveedor."
+  },
+  "featureFlagOmnirouteSuppressBuiltinModelsDescription": "Suppress all static fallback models from PROVIDER_MODELS in the /v1/models catalog, ensuring only models discovered from active connection sync, custom models, and active combos are listed."
+}

@@ -1,0 +1,203 @@
+{
+  "sidebar": {
+    "themes": "Themen",
+    "presetColors": "Beliebte Farben",
+    "themeCoral": "Koralle",
+    "themeBlue": "Blau",
+    "themeRed": "Rot",
+    "themeGreen": "Grün",
+    "themeViolet": "Violett",
+    "themeOrange": "Orange",
+    "themeCyan": "Cyan",
+    "themeAccentDesc": "Theme Accent Desc",
+    "themeAccent": "Theme Accent",
+    "themeCreate": "Theme Create",
+    "themeCustom": "Theme Custom"
+  },
+  "themesPage": {
+    "title": "Themen",
+    "description": "Wählen Sie ein voreingestelltes Thema oder erstellen Sie Ihr eigenes mit einer einzigen Farbe",
+    "presetColors": "Beliebte Farben",
+    "customTheme": "Benutzerdefiniertes Thema",
+    "customThemeDesc": "Klicken Sie auf „Thema erstellen“ und wählen Sie eine Farbe aus",
+    "createTheme": "Thema erstellen",
+    "activePreset": "Aktives Thema"
+  },
+  "header": {
+    "themes": "Themen",
+    "themesDescription": "Wählen Sie ein Farbthema für das gesamte Dashboard-Panel"
+  },
+  "home": {
+    "recentRequestsProvider": "Anbieter"
+  },
+  "providers": {
+    "defaultHiddenModels": "Neue Modelle standardmäßig ausblenden",
+    "defaultHiddenModelsTooltip": "Neu erkannte Modelle dieses Anbieters automatisch als ausgeblendet markieren",
+    "defaultHiddenModelsEnabled": "Neue Modelle werden für diesen Anbieter standardmäßig ausgeblendet",
+    "defaultHiddenModelsDisabled": "Neue Modelle werden für diesen Anbieter standardmäßig angezeigt",
+    "defaultHiddenModelsError": "Standard-Ausblendeeinstellung konnte nicht aktualisiert werden",
+    "importModelFailed": "{modelId} konnte nicht importiert werden",
+    "importFailedSkippedSummary": "{failedCount} Modell(e) konnten nicht importiert werden ({skippedCount} übersprungen)",
+    "importFailedSummary": "{failedCount} Modell(e) konnten nicht importiert werden",
+    "importSkippedSummary": "Keine Modelle importiert ({count} wegen nicht unterstützter Endpunkte übersprungen)",
+    "codexExternalLinkModalDescription": "Teilen Sie diesen Einmal-Link mit der Person, die das Codex-Konto authentifizieren soll. Diese öffnet ihn im eigenen Browser, schließt die OpenAI-Anmeldung ab und die Verbindung wird hier registriert. Der Link läuft in 24 Stunden ab.",
+    "allowedModelsHint": "Kommagetrennte Platzhalter-Muster. Leer lassen, um alle Modelle zu erlauben.",
+    "allowedModelsLabel": "Erlaubte Modelle",
+    "allowedModelsPlaceholder": "z. B. gpt-6.1-sol, gpt-5*",
+    "geminiCliTierLabel": "Abonnementstufe",
+    "geminiCliTierHint": "Auto behält die über loadCodeAssist ermittelte Stufe bei (wird beim Speichern einer Projekt-ID erneut geprüft). Wählen Sie eine Stufe, um sie zu überschreiben.",
+    "geminiCliTierAuto": "Auto / Ermittelt",
+    "geminiCliTierFree": "Kostenlose Stufe",
+    "geminiCliTierPro": "Standard / Pro",
+    "geminiCliTierUltra": "Enterprise / Ultra",
+    "antigravityClientProfileApp": "Antigravity App",
+    "onboardingProviderDescriptions": {
+      "inferx": "InferX mit einem API-Schlüssel und einem Sitzungs-Cookie für die Guthabenüberwachung verbinden.",
+      "suno": "Sitzungs-Cookie von suno.ai einfügen (Clerk-Authentifizierung)"
+    },
+    "remoteAuthLinkButton": "Auth-Link erstellen",
+    "remoteAuthLinkModalTitle": "{providerName}-Auth-Link erstellen",
+    "remoteAuthLinkModalDescription": "Teile diesen einmaligen Link mit der Person, die das {providerName}-Konto authentifiziert. Sie öffnet ihn im eigenen Browser, schließt die Anmeldung ab und die Verbindung wird hier registriert. Der Link läuft nach 24 Stunden ab.",
+    "remoteAuthLinkGenerating": "Link wird erstellt...",
+    "remoteAuthLinkWaiting": "Warte auf Browser-Authentifizierung. Dieses Fenster aktualisiert sich automatisch.",
+    "remoteAuthLinkCreateFailed": "Link konnte nicht erstellt werden.",
+    "remoteAuthLinkNetworkError": "Server konnte nicht erreicht werden.",
+    "remoteAuthLinkConnected": "{providerName}-Konto über den Auth-Link verbunden.",
+    "remoteAuthLinkExpired": "Der Link ist vor Abschluss abgelaufen."
+  },
+  "settings": {
+    "themeAccent": "Themenfarbe",
+    "themeAccentDesc": "Wähle eine voreingestellte Farbe oder erstelle dein eigenes Thema mit einer Farbe",
+    "themeCreate": "Thema erstellen",
+    "themeCustom": "Benutzerdefiniertes Thema",
+    "themeBlue": "Blau",
+    "themeRed": "Rot",
+    "themeGreen": "Grün",
+    "themeViolet": "Violett",
+    "themeOrange": "Orange",
+    "themeCyan": "Cyan",
+    "themeCoral": "Koralle",
+    "compressionSettingsCavemanOutputMode": "Caveman-Ausgabemodus",
+    "compressionSettingsAutoClarityBypass": "Umgehung der automatischen Klarheit",
+    "clientVersionsTitle": "Fingerabdruck-Overrides für Client-Versionen",
+    "clientVersionsDesc": "Legen Sie fest, welche Client-Version OmniRoute gegenüber dem Upstream für jedes Produkt meldet. „Aus“ behält den integrierten Pin oder die Host-Umgebungsvariable.",
+    "clientVersionsLoading": "Client-Versionen werden geladen…",
+    "clientVersionsModeLabel": "{product}-Versionsmodus",
+    "clientVersionsModeOff": "Aus",
+    "clientVersionsModeManual": "Manuell",
+    "clientVersionsModeAutomatic": "Automatisch",
+    "clientVersionsManualLabel": "Manuelle {product}-Version",
+    "clientVersionsManualPlaceholder": "z. B. 2.1.299",
+    "clientVersionsApply": "Anwenden",
+    "clientVersionsInvalidVersion": "Verwenden Sie Buchstaben, Ziffern, Punkte, Bindestriche oder Unterstriche (max. 32 Zeichen).",
+    "clientVersionsDetected": "Erkannt:",
+    "clientVersionsPending": "ausstehend",
+    "clientVersionsLastChecked": "Zuletzt geprüft {time}",
+    "clientVersionsCheckNow": "Jetzt prüfen",
+    "clientVersionsCheckError": "Letzte Prüfung fehlgeschlagen: {error}",
+    "clientVersionsSaveError": "Client-Versions-Einstellung konnte nicht gespeichert werden",
+    "clientVersionsSourceManual": "manuelle Überschreibung",
+    "clientVersionsSourceAutomatic": "automatisch erkannt",
+    "clientVersionsSourceEnv": "aus {name}",
+    "clientVersionsSourceDefault": "integrierter Standardwert",
+    "clientVersionsLoadError": "Client-Versions-Einstellungen konnten nicht geladen werden.",
+    "clientVersionsRetry": "Erneut versuchen",
+    "clientVersionsIdeVersion": "IDE {version}",
+    "clientVersionsCliVersion": "CLI {version}",
+    "clientVersionsManualCliLabel": "Manuelle {product}-CLI-Version",
+    "clientVersionsManualCliPlaceholder": "CLI, z. B. 1.0.2"
+  },
+  "compressionEngineConfig": {
+    "fields": {
+      "preserveSystemPrompt": {
+        "label": "System-Prompt beibehalten"
+      }
+    }
+  },
+  "contextCaveman": {
+    "preview": {
+      "lite": "Respond concise. Preserve technical terms, code, errors, URLs, and identifiers.",
+      "full": "Respond terse and compact. Preserve all technical substance.",
+      "ultra": "Respond ultra terse with common technical abbreviations. Preserve exact symbols."
+    }
+  },
+  "usage": {
+    "statCritical": "Kritisch",
+    "statAlert": "Alarm",
+    "statHealthy": "Gesund"
+  },
+  "auth": {
+    "connectClaudeTitle": "Claude Code verbinden",
+    "claudeConnectDescription": "Autorisiere dein Claude-Konto, um diese Verbindung fertigzustellen.",
+    "validatingRemoteLink": "Link wird überprüft…",
+    "remoteLinkInvalidOrExpired": "Dieser Link ist ungültig, wurde bereits verwendet oder ist abgelaufen.",
+    "remoteLinkValidationError": "Der Server konnte zur Überprüfung dieses Links nicht erreicht werden.",
+    "claudeRemoteInstructions": "1. Öffne die Claude-Anmeldung in einem neuen Tab und erteile den Zugriff. 2. Kopiere die von Anthropic angezeigte Zeichenfolge CODE#STATE (oder die vollständige Callback-URL) und füge sie unten ein.",
+    "openClaudeLogin": "Claude-Anmeldung öffnen",
+    "claudePasteCodeLabel": "Autorisierungscode oder Callback-URL",
+    "claudePasteCodePlaceholder": "CODE#STATE oder https://platform.claude.com/oauth/code/callback?code=... einfügen",
+    "claudeSubmitCode": "Verbindung abschließen",
+    "claudeInvalidCallbackInput": "Bitte füge die vollständige CODE#STATE-Zeichenfolge oder Callback-URL von Anthropic ein.",
+    "claudeSaveConnectionError": "Authentifizierung konnte nicht abgeschlossen werden. Überprüfe den eingefügten Code und versuche es erneut.",
+    "claudeConnected": "Verbunden!",
+    "claudeConnectionRegistered": "Das Claude Code-Konto wurde registriert. Du kannst diesen Tab schließen.",
+    "unsupportedRemoteLinkTitle": "Nicht unterstützter Authentifizierungslink",
+    "unsupportedRemoteLinkDescription": "Dieser Authentifizierungslink ist ungültig oder wird nicht unterstützt."
+  },
+  "cache": {
+    "cachedTokensPartial": "Teilweise"
+  },
+  "oauthModal": {
+    "codeAssistPasteNotice": "Nachdem Sie den Zugriff genehmigt haben, zeigt Google einen Autorisierungscode auf <code>codeassist.google.com</code> an. Kopieren Sie ihn mit der Kopierschaltfläche und fügen Sie ihn unten ein — eine Weiterleitung zurück zu OmniRoute ist nicht erforderlich.",
+    "codeAssistPastePlaceholder": "4/0A... (Autorisierungscode von codeassist.google.com)"
+  },
+  "playground": {
+    "closeExportModal": "Export-Modal schließen"
+  },
+  "requestLogger": {
+    "detail": {
+      "payload": {
+        "requestBody": "Anfrage-Body",
+        "responseBody": "Antwort-Body",
+        "sizeLimitTitle": "Größenlimit für Anrufprotokolle",
+        "omitted": "Payload ausgelassen — Größenlimit für Anrufprotokolle überschritten.",
+        "truncated": "Payload gekürzt — Größenlimit für Anrufprotokolle überschritten. {kept} von {total} behalten.",
+        "truncatedNoTotal": "Payload gekürzt — Größenlimit für Anrufprotokolle überschritten. Die ersten {kept} behalten."
+      }
+    },
+    "hideInternal": "Interne ausblenden",
+    "hideInternalTooltip": "Interne Anfragen ausblenden (model-sync, connection-test, model-test, combo-test)",
+    "hideEmbeddings": "Embeddings ausblenden",
+    "hideEmbeddingsTooltip": "Embedding-Anfragen ausblenden (/v1/embeddings)",
+    "hideCategories": "Kategorien",
+    "hideCategoriesTitle": "Anfragekategorien ausblenden",
+    "hideCategoriesShowAll": "Alle anzeigen",
+    "hideCategoriesResetDefaults": "Standard wiederherstellen",
+    "categoryEmbeddings": "Embeddings",
+    "categoryRerank": "Reranking",
+    "categorySearch": "Suche",
+    "categoryImages": "Bilder",
+    "categoryVideos": "Videos",
+    "categoryMusic": "Musik",
+    "categoryChat": "Chat",
+    "categoryResponses": "Responses",
+    "categoryMessages": "Messages",
+    "categoryCompletions": "Textvervollständigungen",
+    "categoryClassify": "Klassifizierung/Segmentierung"
+  },
+  "cliCode": {
+    "pageTitle": "CLI-Codes"
+  },
+  "usageLimits": {
+    "usdUsageQuotaDescription": "Blockiert diesen Schlüssel mit einem 400-API-Fehler, nachdem seine lokalen USD-Ausgaben das konfigurierte 5-Stunden-, tägliche oder wöchentliche Kontingent erreichen.",
+    "apiKeyUsdQuotaDescription": "Wenn aktiviert, gibt @@om-usage das tägliche und wöchentliche Kontingent sowie die entsprechenden Ausgaben in USD zurück (plus das 5-Stunden-Kontingent, sofern konfiguriert). Wöchentlich folgt dem zwischengespeicherten Claude-Reset, sofern verfügbar."
+  },
+  "kiroAuthModal": {
+    "apiKeyRegionDescription": "AWS-Region für den Schlüssel (Standard: us-east-1)"
+  },
+  "requestTimeline": {
+    "excludeTests": "Testprobes ausblenden",
+    "excludeTestsTitle": "Synthetische Zeilen (Verbindungstests, Modellsync und andere Backend-Aufgaben) ausblenden, damit nur echter Provider-Traffic angezeigt wird."
+  },
+  "featureFlagOmnirouteSuppressBuiltinModelsDescription": "Suppress all static fallback models from PROVIDER_MODELS in the /v1/models catalog, ensuring only models discovered from active connection sync, custom models, and active combos are listed."
+}
