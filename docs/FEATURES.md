@@ -38,6 +38,7 @@ Code-feature presence across lineages. Runtime feature flags are tracked separat
 | **chatgpt-siwc-provider**<br>Official Sign in with ChatGPT provider | imported #15201 | · | · | · | ✅ present | `chatgpt-siwc.test.ts`<br>`chatgpt-siwc-lifecycle-contract-15201.test.ts`<br>`chatgpt-siwc-r2-remediation-15201.test.ts`<br>`chatgpt-siwc-reauth-race-15201.test.ts`<br>`chatgpt-base-executor-reauth-race-15201.test.ts`<br>`chatgpt-account-routing.test.ts`<br>`chatgpt-manual-callback.test.ts`<br>`connection-local-usage.test.ts` |
 | **claude-oauth-usage-backoff-stale-quota**<br>Claude OAuth usage backoff and persisted stale quota snapshots | — | · | · | · | ✅ present | `claude-oauth-usage-429-backoff.test.ts`<br>`claude-oauth-usage-68-regression.test.ts` |
 | **claude-thinking-replay-genuine-signatures**<br>Claude thinking replay without fabricated signatures | imported #18036 | · | · | · | ✅ present | `claude-thinking-replay-71.test.ts`<br>`translator-claude-helper-thinking.test.ts`<br>`openai-to-claude-redacted-replay-5312.test.ts` |
+| **slim-filtered-upstream-sync**<br>Filtered upstream sync architecture | imported#3.8.55 | · | · | · | ✅ present | `slim-i18n-overlay.test.ts`<br>`slim-v3855-migration-upgrade.test.ts`<br>`slim-boundaries-and-sync.test.ts` |
 
 ## Details
 
@@ -236,3 +237,10 @@ Requests to signature-validating Claude upstreams (claude, anthropic, anthropic-
 
 - Surfaces: `open-sse/translator/request/openai-to-claude`, `open-sse/translator/helpers/claudeHelper`, `open-sse/translator/helpers/claudeThinkingReplay`, `open-sse/handlers/chatCore/passthroughHelpers`
 - Verify: `tests/unit/claude-thinking-replay-71.test.ts`, `tests/unit/translator-claude-helper-thinking.test.ts`, `tests/unit/openai-to-claude-redacted-replay-5312.test.ts`
+
+### slim-filtered-upstream-sync
+
+Filtered upstream synchronization anchored on vendor/upstream-slim and governed by ops/slim-exclusions.json, with Tier-1 i18n overlays (src/i18n/slim-messages/), SQLite slim migrations (src/lib/db/slim-migrations/), @omniroute/ui-kit, and clean Wave 1 provider registries.
+
+- Surfaces: `vendor/upstream-slim`, `ops/slim-exclusions.json`, `src/i18n/slim-messages`, `src/lib/db/slim-migrations`, `@omniroute/ui-kit`, `open-sse/config/providers/registry`
+- Verify: `tests/unit/slim-i18n-overlay.test.ts`, `tests/unit/db/slim-v3855-migration-upgrade.test.ts`, `tests/unit/slim-boundaries-and-sync.test.ts`

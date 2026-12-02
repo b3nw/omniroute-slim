@@ -549,6 +549,27 @@
         "tests/unit/translator-claude-helper-thinking.test.ts",
         "tests/unit/openai-to-claude-redacted-replay-5312.test.ts"
       ]
+    },
+    {
+      "id": "slim-filtered-upstream-sync",
+      "title": "Filtered upstream sync architecture",
+      "description": "Filtered upstream synchronization anchored on vendor/upstream-slim and governed by ops/slim-exclusions.json, with Tier-1 i18n overlays (src/i18n/slim-messages/), SQLite slim migrations (src/lib/db/slim-migrations/), @omniroute/ui-kit, and clean Wave 1 provider registries.",
+      "upstream": "imported#3.8.55",
+      "since": {},
+      "surfaces": [
+        "vendor/upstream-slim",
+        "ops/slim-exclusions.json",
+        "src/i18n/slim-messages",
+        "src/lib/db/slim-migrations",
+        "@omniroute/ui-kit",
+        "open-sse/config/providers/registry"
+      ],
+      "flags": [],
+      "verify": [
+        "tests/unit/slim-i18n-overlay.test.ts",
+        "tests/unit/db/slim-v3855-migration-upgrade.test.ts",
+        "tests/unit/slim-boundaries-and-sync.test.ts"
+      ]
     }
   ]
 }

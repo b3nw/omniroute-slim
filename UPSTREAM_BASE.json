@@ -38,6 +38,12 @@
       "slimReleaseTag": "v3.8.55",
       "commit": "9a830186",
       "date": "2026-12-01"
+    },
+    {
+      "phase": "3.8.55-wave1",
+      "vendorTargetCommit": "f22964438087a00498570555739aa00d544c26b6",
+      "date": "2026-12-02",
+      "note": "Tier-1 i18n, migrations 171-241 + 202611*, @omniroute/ui-kit, and clean provider registries"
     }
   ],
   "next": {
@@ -46,5 +52,7 @@
     "branch": "release/v3.8.55"
   },
   "vendorBranch": "vendor/upstream-slim",
+  "vendorBaseCommit": "a83fc4961d481aab85a3a61469d731bfbd729556",
+  "vendorTargetCommit": "f22964438087a00498570555739aa00d544c26b6",
   "exclusionsManifest": "ops/slim-exclusions.json"
 }
