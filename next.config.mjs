@@ -225,6 +225,7 @@ const nextConfig = {
       "lobehub/icons",
       "@lobehub/icons",
       "lucide-react",
+      "@omniroute/ui-kit",
       "date-fns",
       "lodash",
       "lodash-es",
@@ -238,6 +239,8 @@ const nextConfig = {
     // runtime and are NOT always auto-traced by webpack/turbopack.
     "/*": [
       "./src/lib/db/migrations/**/*",
+      "./src/lib/db/slim-migrations/**/*",
+      "./src/i18n/slim-messages/**/*",
       "./open-sse/services/compression/engines/rtk/filters/**/*.json",
       "./open-sse/services/compression/rules/**/*.json",
       "./open-sse/lib/deepseek-pow-hash.js",
@@ -307,7 +310,13 @@ const nextConfig = {
     "util",
     "process",
   ],
-  transpilePackages: ["@omniroute/open-sse", "@lobehub/icons", "fumadocs-ui", "fumadocs-core"],
+  transpilePackages: [
+    "@omniroute/open-sse",
+    "@omniroute/ui-kit",
+    "@lobehub/icons",
+    "fumadocs-ui",
+    "fumadocs-core",
+  ],
   allowedDevOrigins: process.env.OMNIROUTE_DEV_ORIGINS
     ? process.env.OMNIROUTE_DEV_ORIGINS.split(",")
     : ["localhost", "127.0.0.1"],

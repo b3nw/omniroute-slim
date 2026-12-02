@@ -218,6 +218,8 @@ const eslintConfig = [
       "app.__qa_backup/**",
       // CLI package copy directory
       "clipr/**",
+      // Vendored UI kit workspace (linted upstream)
+      "packages/ui-kit/**",
     ],
   },
 ];

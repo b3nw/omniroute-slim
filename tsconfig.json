@@ -21,7 +21,9 @@
       "@/extensions/*": ["./src/extensions/*"],
       "@omniroute/open-sse": ["./open-sse"],
       "@omniroute/open-sse/*": ["./open-sse/*"],
-      "@omniroute/open-sse/extensions/*": ["./open-sse/extensions/*"]
+      "@omniroute/open-sse/extensions/*": ["./open-sse/extensions/*"],
+      "@omniroute/ui-kit": ["./packages/ui-kit/src"],
+      "@omniroute/ui-kit/*": ["./packages/ui-kit/src/*"]
     },
     "plugins": [
       {

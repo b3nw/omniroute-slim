@@ -1,9 +1,17 @@
 {
   "_comment": "Allowlist anti-slopsquatting (check-deps.mjs). Toda dep nova exige adicao EXPLICITA aqui apos verificar que e legitima.",
   "_justifications": {
+    "@radix-ui/react-dialog": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
+    "@radix-ui/react-dropdown-menu": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
+    "@radix-ui/react-hover-card": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
+    "@radix-ui/react-popover": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
+    "@radix-ui/react-select": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
+    "@radix-ui/react-slot": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
+    "@radix-ui/react-tooltip": "Radix primitive required by packages/ui-kit. KEA-7886 — CI UI Kit runtime dependency.",
     "@testing-library/dom": "Peer dep obrigatoria de @testing-library/react v16 (adicionada no PR #11224); Refs #9985.",
     "@testing-library/user-event": "Utilitario oficial do ecossistema testing-library para testes de UI (adicionada no PR #11224); Refs #9985.",
-    "eslint-plugin-react-hooks": "React Hooks lint rules (set-state-in-effect, immutability, refs, purity) pinned at 7.0.1 by the release/v3.8.51 cycle; the 224 findings it raised are tracked in #11924. Refs #11924."
+    "eslint-plugin-react-hooks": "React Hooks lint rules (set-state-in-effect, immutability, refs, purity) pinned at 7.0.1 by the release/v3.8.51 cycle; the 224 findings it raised are tracked in #11924. Refs #11924.",
+    "react-day-picker": "DayPicker 10.0.1 required by packages/ui-kit's calendar. KEA-7886 — CI UI Kit runtime dependency."
   },
   "allowed": [
     "@atjsh/llmlingua-2",
@@ -18,6 +26,13 @@
     "@monaco-editor/react",
     "@opencode-ai/plugin",
     "@playwright/test",
+    "@radix-ui/react-dialog",
+    "@radix-ui/react-dropdown-menu",
+    "@radix-ui/react-hover-card",
+    "@radix-ui/react-popover",
+    "@radix-ui/react-select",
+    "@radix-ui/react-slot",
+    "@radix-ui/react-tooltip",
     "@size-limit/file",
     "@stryker-mutator/core",
     "@stryker-mutator/tap-runner",
@@ -106,6 +121,7 @@
     "prettier",
     "promptfoo",
     "react",
+    "react-day-picker",
     "react-dom",
     "react-is",
     "react-markdown",
