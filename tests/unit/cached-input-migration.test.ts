@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-const MIGRATION = "177_daily_cached_input.sql";
+const MIGRATION = "231_daily_cached_input.sql";
 const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cached-input-migration-"));
 fs.copyFileSync(
   fileURLToPath(new URL(`../../src/lib/db/migrations/${MIGRATION}`, import.meta.url)),
@@ -39,7 +39,7 @@ test("cached-input migration keeps legacy archives unknown and replays safely", 
       total_cache_read_tokens: null,
     });
     db.prepare("UPDATE daily_usage_summary SET total_cache_read_tokens = 60").run();
-    db.prepare("DELETE FROM _omniroute_migrations WHERE version='177'").run();
+    db.prepare("DELETE FROM _omniroute_migrations WHERE version='231'").run();
     runMigrations(db as unknown as Migratable);
     assert.equal(
       (
@@ -50,8 +50,8 @@ test("cached-input migration keeps legacy archives unknown and replays safely", 
       60
     );
     assert.deepEqual(
-      db.prepare("SELECT version, name FROM _omniroute_migrations WHERE version='177'").get(),
-      { version: "177", name: "daily_cached_input" }
+      db.prepare("SELECT version, name FROM _omniroute_migrations WHERE version='231'").get(),
+      { version: "231", name: "daily_cached_input" }
     );
   } finally {
     db.close();

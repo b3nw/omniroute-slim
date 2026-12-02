@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-const MIGRATION = "173_call_logs_cache_write_tiers.sql";
+const MIGRATION = "230_call_logs_cache_write_tiers.sql";
 const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cache-write-migration-"));
 fs.copyFileSync(
   fileURLToPath(new URL(`../../../src/lib/db/migrations/${MIGRATION}`, import.meta.url)),
@@ -46,7 +46,7 @@ for (const partial of [false, true]) {
       db.prepare(
         "UPDATE call_logs SET tokens_cache_creation_5m=30, tokens_cache_creation_1h=70, cache_creation_tier_status='reported' WHERE id='legacy'"
       ).run();
-      db.prepare("DELETE FROM _omniroute_migrations WHERE version='173'").run();
+      db.prepare("DELETE FROM _omniroute_migrations WHERE version='230'").run();
       runMigrations(db as unknown as Migratable);
       assert.equal(
         (db.prepare("SELECT tokens_cache_creation_1h AS n FROM call_logs").get() as { n: number })

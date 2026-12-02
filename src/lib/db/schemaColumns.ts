@@ -12,22 +12,34 @@ import type { SqliteAdapter } from "./adapters/types";
 
 type SqliteDatabase = SqliteAdapter;
 
+const PROVIDER_CONNECTION_HEALED_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["auth_type", "TEXT"],
+  ["name", "TEXT"],
+  ["email", "TEXT"],
+  ["display_name", "TEXT"],
+  ["provider_specific_data", "TEXT"],
+  ["rate_limit_protection", "INTEGER DEFAULT 0"],
+  ["last_used_at", "TEXT"],
+  ["default_model", "TEXT"], // legacy-schema hole; later data migrations read it
+  ["last_ping_at", "TEXT"], // added by 123_quota_auto_ping; back-filled here for divergent lineages
+  ["last_pinged_reset_key", "TEXT"], // added by 123_quota_auto_ping; back-filled here for divergent lineages
+  // 001 columns a pre-001 legacy table can lack; the Codex fence triggers (228) read them on
+  // every provider_connections UPDATE, so a missing one would fail every write.
+  ["access_token", "TEXT"],
+  ["project_id", "TEXT"],
+  ["test_status", "TEXT"],
+  ["last_error", "TEXT"],
+  ["last_error_at", "TEXT"],
+  ["rate_limited_until", "TEXT"],
+];
+
 export function ensureProviderConnectionsColumns(db: SqliteDatabase) {
   try {
     const columns = db.prepare("PRAGMA table_info(provider_connections)").all() as Array<{
       name?: string;
     }>;
     const columnNames = new Set(columns.map((column) => String(column.name ?? "")));
-    for (const [column, type] of [
-      ["auth_type", "TEXT"],
-      ["name", "TEXT"],
-      ["email", "TEXT"],
-      ["display_name", "TEXT"],
-      ["provider_specific_data", "TEXT"],
-      ["rate_limit_protection", "INTEGER DEFAULT 0"],
-      ["last_used_at", "TEXT"],
-      ["default_model", "TEXT"], // legacy-schema hole; later data migrations read it
-    ]) {
+    for (const [column, type] of PROVIDER_CONNECTION_HEALED_COLUMNS) {
       if (!columnNames.has(column)) {
         db.exec(`ALTER TABLE provider_connections ADD COLUMN ${column} ${type}`);
         console.log(`[DB] Added provider_connections.${column} column`);
@@ -89,12 +101,59 @@ export function ensureProviderConnectionsColumns(db: SqliteDatabase) {
   }
 }
 
+// Each index on the left is a leftmost prefix of the index on the right (or has exactly the same
+// columns), so it only adds write cost. Old migrations (001, 007, 025, 047, 048) still create
+// them; this runs after migrations on every boot and drops them. The wider index must exist
+// first, so no lookup is left without an index. The summary tables' UNIQUE indexes (048) back the
+// rollup's ON CONFLICT and stay.
+const PREFIX_DUPLICATE_INDEXES = [
+  ["idx_uh_provider", "idx_uh_provider_model_timestamp"],
+  ["idx_uh_timestamp", "idx_uh_dedup"],
+  ["idx_call_logs_request_type", "idx_cl_request_provider"],
+  ["idx_daily_usage_provider_model_date", "idx_daily_usage_unique"],
+  ["idx_daily_usage_provider_model_date_composite", "idx_daily_usage_unique"],
+  ["idx_hourly_usage_provider_model_date", "idx_hourly_usage_unique"],
+  ["idx_hourly_usage_provider_model_date_composite", "idx_hourly_usage_unique"],
+] as const;
+
+export function dropPrefixDuplicateIndexes(db: SqliteDatabase) {
+  try {
+    for (const [redundant, covering] of PREFIX_DUPLICATE_INDEXES) {
+      const hasCovering = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?")
+        .get(covering);
+      if (hasCovering) db.exec(`DROP INDEX IF EXISTS ${redundant}`);
+    }
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[DB] Failed to drop prefix-duplicate indexes:", message);
+  }
+}
+
 export function ensureUsageHistoryAccountIndex(db: SqliteDatabase) {
   try {
     db.exec("CREATE INDEX IF NOT EXISTS idx_uh_account_key ON usage_history(account_key)");
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn("[DB] Failed to verify usage_history account index:", message);
+  }
+}
+
+// Cloud initialization uses the inline schema without versioned migrations.
+// Reconcile stored-cost columns here as well as in the disk migration path.
+const USAGE_HISTORY_BILLING_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["provider_cost_usd", "REAL CHECK(provider_cost_usd >= 0)"],
+  ["calculated_cost_usd", "REAL CHECK(calculated_cost_usd >= 0)"],
+  ["billing_unit", "TEXT"],
+  ["billing_quantity", "REAL CHECK(billing_quantity >= 0)"],
+  ["billing_unit_price_usd", "REAL CHECK(billing_unit_price_usd >= 0)"],
+];
+
+function ensureUsageHistoryBillingColumns(db: SqliteDatabase, columnNames: Set<string>) {
+  for (const [column, type] of USAGE_HISTORY_BILLING_COLUMNS) {
+    if (!columnNames.has(column)) {
+      db.exec(`ALTER TABLE usage_history ADD COLUMN ${column} ${type}`);
+    }
   }
 }
 
@@ -109,6 +168,7 @@ export function ensureUsageHistoryColumns(db: SqliteDatabase) {
       db.exec("ALTER TABLE usage_history ADD COLUMN success INTEGER DEFAULT 1");
       console.log("[DB] Added usage_history.success column");
     }
+    ensureUsageHistoryBillingColumns(db, columnNames);
     if (!columnNames.has("latency_ms")) {
       db.exec("ALTER TABLE usage_history ADD COLUMN latency_ms INTEGER DEFAULT 0");
       console.log("[DB] Added usage_history.latency_ms column");
@@ -142,6 +202,14 @@ export function ensureUsageHistoryColumns(db: SqliteDatabase) {
     if (!columnNames.has("account_label_priority")) {
       db.exec("ALTER TABLE usage_history ADD COLUMN account_label_priority INTEGER DEFAULT 0");
       console.log("[DB] Added usage_history.account_label_priority column");
+    }
+    if (!columnNames.has("billing_team_id")) {
+      db.exec("ALTER TABLE usage_history ADD COLUMN billing_team_id TEXT");
+      console.log("[DB] Added usage_history.billing_team_id column");
+    }
+    if (!columnNames.has("team_rollup_processed_at")) {
+      db.exec("ALTER TABLE usage_history ADD COLUMN team_rollup_processed_at TEXT");
+      console.log("[DB] Added usage_history.team_rollup_processed_at column");
     }
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_uh_provider_model_timestamp ON usage_history(provider, model, timestamp)"
@@ -248,13 +316,42 @@ export function ensureCallLogsColumns(db: SqliteDatabase) {
       db.exec("ALTER TABLE call_logs ADD COLUMN request_summary TEXT DEFAULT NULL");
       console.log("[DB] Added call_logs.request_summary column");
     }
+    // added by 173_call_logs_video_content_removed; back-filled here because
+    // resolvePreviousResponseState SELECTs it on every continuation lookup — a
+    // lineage that skipped the migration would throw "no such column" there
+    // rather than fail closed. Same hole #12470 closed for provider_connections.
+    if (!columnNames.has("video_content_removed")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN video_content_removed INTEGER NOT NULL DEFAULT 0");
+      console.log("[DB] Added call_logs.video_content_removed column");
+    }
+    // added by 195_call_logs_ttft_ms; reconciled here too because the dashboard
+    // logs query SELECTs cl.* and mapSummaryRow reads ttft_ms on every row — a
+    // lineage that skipped the migration must still expose the column.
+    if (!columnNames.has("ttft_ms")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN ttft_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.ttft_ms column");
+    }
     if (!columnNames.has("correlation_id")) {
       db.exec("ALTER TABLE call_logs ADD COLUMN correlation_id TEXT DEFAULT NULL");
       console.log("[DB] Added call_logs.correlation_id column");
     }
-    if (!columnNames.has("ttft_ms")) {
-      db.exec("ALTER TABLE call_logs ADD COLUMN ttft_ms INTEGER DEFAULT NULL");
-      console.log("[DB] Added call_logs.ttft_ms column");
+    if (!columnNames.has("added_wait_ms")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN added_wait_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.added_wait_ms column");
+    }
+    // The call-log INSERT names this column on every write (migration 224).
+    if (!columnNames.has("queue_wait_ms")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN queue_wait_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.queue_wait_ms column");
+    }
+    // The call-log INSERT names this column on every write (provider-reported charge).
+    if (!columnNames.has("buyer_cost_micro")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN buyer_cost_micro INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.buyer_cost_micro column");
+    }
+    if (!columnNames.has("added_wait_cause")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN added_wait_cause TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.added_wait_cause column");
     }
     if (!columnNames.has("model_pinned")) {
       db.exec("ALTER TABLE call_logs ADD COLUMN model_pinned INTEGER DEFAULT 0");
@@ -264,16 +361,66 @@ export function ensureCallLogsColumns(db: SqliteDatabase) {
       db.exec("ALTER TABLE call_logs ADD COLUMN session_tag TEXT DEFAULT NULL");
       console.log("[DB] Added call_logs.session_tag column");
     }
+    // added by 214_call_logs_client_session_id; back-filled here because the call-log
+    // INSERT names it on every write.
+    if (!columnNames.has("client_session_id")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN client_session_id TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.client_session_id column");
+    }
+    // added by 188_call_logs_reasoning_encrypted; back-filled here for
+    // lineages that skipped the migration file — the call-log write path
+    // references these columns on every insert.
+    if (!columnNames.has("reasoning_duration_ms")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN reasoning_duration_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.reasoning_duration_ms column");
+    }
+    if (!columnNames.has("reasoning_effort_requested")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN reasoning_effort_requested TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.reasoning_effort_requested column");
+    }
+    if (!columnNames.has("reasoning_effort_upstream")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN reasoning_effort_upstream TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.reasoning_effort_upstream column");
+    }
+    if (!columnNames.has("reasoning_encrypted")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN reasoning_encrypted INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.reasoning_encrypted column");
+    }
+    // added by 190_call_logs_content_provenance; back-filled here for
+    // lineages that skipped the migration file — the call-log write path
+    // references these columns on every insert.
+    if (!columnNames.has("has_content")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN has_content INTEGER DEFAULT NULL");
+      console.log("[DB] Added call_logs.has_content column");
+    }
+    if (!columnNames.has("usage_provenance")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN usage_provenance TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.usage_provenance column");
+    }
+    // added by 191_call_logs_resilience_actions; back-filled here for
+    // lineages that skipped the migration file — the call-log write path
+    // references this column on every insert (guarded by hasCallLogsColumn,
+    // but the heal keeps old databases queryable without the guard).
+    if (!columnNames.has("resilience_actions")) {
+      db.exec("ALTER TABLE call_logs ADD COLUMN resilience_actions TEXT DEFAULT NULL");
+      console.log("[DB] Added call_logs.resilience_actions column");
+    }
 
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_call_logs_requested_model ON call_logs(requested_model)"
     );
-    db.exec("CREATE INDEX IF NOT EXISTS idx_call_logs_request_type ON call_logs(request_type)");
+    // #12832's provider-stats index. It lives here rather than in SCHEMA_SQL because
+    // SCHEMA_SQL runs before this healing pass: on a legacy call_logs table that
+    // predates `request_type` the CREATE INDEX aborts the whole schema exec.
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_cl_request_provider ON call_logs(request_type, provider)"
+    );
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_cl_combo_target ON call_logs(combo_name, combo_execution_key, timestamp)"
     );
     db.exec("CREATE INDEX IF NOT EXISTS idx_cl_correlation_id ON call_logs(correlation_id)");
     db.exec("CREATE INDEX IF NOT EXISTS idx_cl_session_tag ON call_logs(session_tag)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_cl_client_session_id ON call_logs(client_session_id)");
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn("[DB] Failed to verify call_logs schema:", message);
@@ -289,6 +436,46 @@ export function ensureProxyLogsColumns(db: SqliteDatabase) {
     if (!columnNames.has("egress_ip")) {
       db.exec("ALTER TABLE proxy_logs ADD COLUMN egress_ip TEXT");
       console.log("[DB] Added proxy_logs.egress_ip column");
+    }
+    if (!columnNames.has("egress_ip_v4")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN egress_ip_v4 TEXT");
+      console.log("[DB] Added proxy_logs.egress_ip_v4 column");
+    }
+    if (!columnNames.has("egress_ip_v6")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN egress_ip_v6 TEXT");
+      console.log("[DB] Added proxy_logs.egress_ip_v6 column");
+    }
+    if (!columnNames.has("upstream_status")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN upstream_status INTEGER");
+      console.log("[DB] Added proxy_logs.upstream_status column");
+    }
+    if (!columnNames.has("proxy_name")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN proxy_name TEXT");
+      console.log("[DB] Added proxy_logs.proxy_name column");
+    }
+    if (!columnNames.has("rotation_account")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN rotation_account TEXT");
+      console.log("[DB] Added proxy_logs.rotation_account column");
+    }
+    if (!columnNames.has("correlation_id")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN correlation_id TEXT");
+      console.log("[DB] Added proxy_logs.correlation_id column");
+    }
+    if (!columnNames.has("attempt_number")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN attempt_number INTEGER");
+      console.log("[DB] Added proxy_logs.attempt_number column");
+    }
+    if (!columnNames.has("attempt_issue")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN attempt_issue TEXT");
+      console.log("[DB] Added proxy_logs.attempt_issue column");
+    }
+    if (!columnNames.has("headers_ms")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN headers_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added proxy_logs.headers_ms column");
+    }
+    if (!columnNames.has("first_chunk_ms")) {
+      db.exec("ALTER TABLE proxy_logs ADD COLUMN first_chunk_ms INTEGER DEFAULT NULL");
+      console.log("[DB] Added proxy_logs.first_chunk_ms column");
     }
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);

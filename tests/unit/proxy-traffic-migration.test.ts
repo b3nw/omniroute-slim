@@ -8,7 +8,7 @@ import Database from "better-sqlite3";
 
 // #16455 (Slim): upstream ships this table as 232 with draft-slot reconciliation; Slim never
 // published those drafts, so it is the next contiguous migration with no renames.
-const MIGRATION = "178_proxy_payload_traffic.sql";
+const MIGRATION = "232_proxy_payload_traffic.sql";
 const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-traffic-migration-"));
 fs.copyFileSync(
   fileURLToPath(new URL(`../../src/lib/db/migrations/${MIGRATION}`, import.meta.url)),
@@ -31,9 +31,9 @@ test("proxy payload traffic migration creates the additive counter table once", 
     runMigrations(db as unknown as Migratable);
     runMigrations(db as unknown as Migratable);
     const applied = db
-      .prepare("SELECT version, name FROM _omniroute_migrations WHERE version = '178'")
+      .prepare("SELECT version, name FROM _omniroute_migrations WHERE version = '232'")
       .all();
-    assert.deepEqual(applied, [{ version: "178", name: "proxy_payload_traffic" }]);
+    assert.deepEqual(applied, [{ version: "232", name: "proxy_payload_traffic" }]);
     const columns = (
       db.prepare("PRAGMA table_info(proxy_payload_traffic)").all() as Array<{ name: string }>
     ).map((column) => column.name);

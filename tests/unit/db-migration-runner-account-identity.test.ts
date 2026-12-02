@@ -28,6 +28,8 @@ function withMockedMigrationFs(files, fn) {
   const originalExistsSync = fs.existsSync;
   const originalReaddirSync = fs.readdirSync;
   const originalReadFileSync = fs.readFileSync;
+  const originalDisableSlim = process.env.OMNIROUTE_DISABLE_SLIM_MIGRATIONS;
+  process.env.OMNIROUTE_DISABLE_SLIM_MIGRATIONS = "1";
 
   const isMigrationDir = (target) =>
     String(target).replaceAll("\\", "/").endsWith("/src/lib/db/migrations") ||
@@ -69,6 +71,8 @@ function withMockedMigrationFs(files, fn) {
     fs.existsSync = originalExistsSync;
     fs.readdirSync = originalReaddirSync;
     fs.readFileSync = originalReadFileSync;
+    if (originalDisableSlim === undefined) delete process.env.OMNIROUTE_DISABLE_SLIM_MIGRATIONS;
+    else process.env.OMNIROUTE_DISABLE_SLIM_MIGRATIONS = originalDisableSlim;
   }
 }
 
