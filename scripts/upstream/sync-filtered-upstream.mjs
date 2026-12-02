@@ -538,14 +538,21 @@ export function assertSafeTargetPath(repoRoot, relPath) {
   return absTarget;
 }
 
+function isInsideRealRoot(realRoot, candidatePath) {
+  return candidatePath === realRoot || candidatePath.startsWith(`${realRoot}${path.sep}`);
+}
+
 /**
  * Validates that a Git symlink blob (`mode === "120000"`) resolves strictly
- * inside `repoRoot` and does not escape via absolute paths or `..` traversal.
+ * inside `repoRoot`, walking every target segment and following on-disk and
+ * planned symlinks up to a bounded hop count.
+ * @param {string} repoRoot
  * @param {string} relPath
  * @param {Buffer} buf
+ * @param {Map<string, string>} [plannedSymlinks]
  * @returns {string}
  */
-export function validateGitSymlinkTarget(relPath, buf) {
+export function validateGitSymlinkTarget(repoRoot, relPath, buf, plannedSymlinks = new Map()) {
   const linkTarget = buf.toString("utf8").replace(/\r?\n$/, "");
   if (!linkTarget || linkTarget.includes("\0") || linkTarget.includes("\\")) {
     throw new Error(`Refusing unsafe symlink target for "${relPath}"`);
@@ -553,21 +560,88 @@ export function validateGitSymlinkTarget(relPath, buf) {
   if (linkTarget.startsWith("/") || path.isAbsolute(linkTarget)) {
     throw new Error(`Refusing absolute symlink target "${linkTarget}" for "${relPath}"`);
   }
+
+  const realRoot = fs.realpathSync(repoRoot);
   const parentDir = path.posix.dirname(normalizeRepoPath(relPath));
-  const resolved = path.posix.normalize(
-    parentDir === "." ? linkTarget : path.posix.join(parentDir, linkTarget)
-  );
-  if (
-    !resolved ||
-    resolved === "." ||
-    resolved === ".." ||
-    resolved.startsWith("../") ||
-    path.posix.isAbsolute(resolved)
-  ) {
-    throw new Error(
-      `Refusing symlink entry "${relPath}" pointing outside repository: "${linkTarget}"`
-    );
+  const curSegments = parentDir === "." ? [] : parentDir.split("/");
+  const pending = linkTarget.split("/");
+  let hops = 0;
+  const maxHops = 40;
+
+  while (pending.length > 0) {
+    const seg = pending.shift();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (curSegments.length === 0) {
+        throw new Error(
+          `Refusing symlink entry "${relPath}" pointing outside repository: "${linkTarget}"`
+        );
+      }
+      curSegments.pop();
+      continue;
+    }
+
+    curSegments.push(seg);
+    const curRel = curSegments.join("/");
+
+    if (plannedSymlinks.has(curRel)) {
+      hops += 1;
+      if (hops > maxHops) {
+        throw new Error(`Refusing cyclic or overly deep symlink target for "${relPath}"`);
+      }
+      const plannedTarget = plannedSymlinks.get(curRel);
+      if (!plannedTarget || plannedTarget.startsWith("/") || path.isAbsolute(plannedTarget)) {
+        throw new Error(
+          `Refusing symlink entry "${relPath}" traversing unsafe planned symlink "${curRel}"`
+        );
+      }
+      curSegments.pop();
+      pending.unshift(...plannedTarget.split("/"));
+      continue;
+    }
+
+    const absCur = path.join(realRoot, ...curSegments);
+    let stat;
+    try {
+      stat = fs.lstatSync(absCur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        continue;
+      }
+      throw err;
+    }
+
+    if (stat.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxHops) {
+        throw new Error(`Refusing cyclic or overly deep symlink target for "${relPath}"`);
+      }
+      const onDiskTarget = fs.readlinkSync(absCur);
+      if (onDiskTarget.startsWith("/") || path.isAbsolute(onDiskTarget)) {
+        const resolvedAbs = path.normalize(onDiskTarget);
+        if (!isInsideRealRoot(realRoot, resolvedAbs)) {
+          throw new Error(
+            `Refusing symlink entry "${relPath}" pointing outside repository via "${curRel}"`
+          );
+        }
+        const relInside = path.relative(realRoot, resolvedAbs);
+        curSegments.length = 0;
+        if (relInside) pending.unshift(...relInside.split(path.sep));
+      } else {
+        curSegments.pop();
+        pending.unshift(...onDiskTarget.replace(/\\/g, "/").split("/"));
+      }
+      continue;
+    }
+
+    const realCur = fs.realpathSync(absCur);
+    if (!isInsideRealRoot(realRoot, realCur)) {
+      throw new Error(
+        `Refusing symlink entry "${relPath}" resolving outside repository at "${curRel}"`
+      );
+    }
   }
+
   return linkTarget;
 }
 
@@ -637,10 +711,10 @@ export function findDirtyTargetConflicts(repoRoot, candidatePaths, headMap) {
   return conflicts;
 }
 
-function writeWorkingTreeFile(repoRoot, filePath, buf, mode) {
+function writeWorkingTreeFile(repoRoot, filePath, buf, mode, plannedSymlinks = new Map()) {
   const absPath = assertSafeTargetPath(repoRoot, filePath);
   if (mode === "120000") {
-    const linkTarget = validateGitSymlinkTarget(filePath, buf);
+    const linkTarget = validateGitSymlinkTarget(repoRoot, filePath, buf, plannedSymlinks);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     try {
       const st = fs.lstatSync(absPath);
@@ -968,17 +1042,27 @@ export function runSync(opts, repoRoot = process.cwd()) {
       );
     }
 
+    const plannedSymlinks = new Map();
+    for (const write of plannedWrites) {
+      if (write.mode === "120000") {
+        plannedSymlinks.set(
+          normalizeRepoPath(write.path),
+          write.buf.toString("utf8").replace(/\r?\n$/, "")
+        );
+      }
+    }
+
     for (const write of plannedWrites) {
       assertSafeTargetPath(repoRoot, write.path);
       if (write.mode === "120000") {
-        validateGitSymlinkTarget(write.path, write.buf);
+        validateGitSymlinkTarget(repoRoot, write.path, write.buf, plannedSymlinks);
       } else if (write.mode !== "100644" && write.mode !== "100755") {
         throw new Error(`Refusing unsupported git tree mode "${write.mode}" for "${write.path}"`);
       }
     }
 
     for (const write of plannedWrites) {
-      writeWorkingTreeFile(repoRoot, write.path, write.buf, write.mode);
+      writeWorkingTreeFile(repoRoot, write.path, write.buf, write.mode, plannedSymlinks);
     }
   }
 

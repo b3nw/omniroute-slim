@@ -537,15 +537,15 @@ describe("sync-filtered-upstream", () => {
       assert.throws(() => assertSafeTargetPath(tmp, "../escape.ts"), /unsafe relative path/i);
       assert.throws(() => assertSafeTargetPath(tmp, "/etc/passwd"), /absolute target path/i);
       assert.throws(
-        () => validateGitSymlinkTarget("src/link", Buffer.from("../../outside\n")),
+        () => validateGitSymlinkTarget(tmp, "src/link", Buffer.from("../../outside\n")),
         /pointing outside repository/i
       );
       assert.throws(
-        () => validateGitSymlinkTarget("src/link", Buffer.from("/etc/passwd\n")),
+        () => validateGitSymlinkTarget(tmp, "src/link", Buffer.from("/etc/passwd\n")),
         /absolute symlink target/i
       );
       assert.equal(
-        validateGitSymlinkTarget("src/sub/link", Buffer.from("../target.ts\n")),
+        validateGitSymlinkTarget(tmp, "src/sub/link", Buffer.from("../target.ts\n")),
         "../target.ts"
       );
 
@@ -632,6 +632,53 @@ describe("sync-filtered-upstream", () => {
           ),
         /pointing outside repository/i
       );
+
+      // Test lexically-relative 120000 symlink traversing an on-disk symlink (src/alias -> outsideDir)
+      fs.symlinkSync(outsideDir, path.join(tmp, "src/alias"));
+      git("add", "src/alias");
+      git("commit", "-m", "add on-disk alias symlink");
+
+      git("checkout", "up-55");
+      fs.symlinkSync("alias/secret", path.join(tmp, "src/new-link"));
+      fs.symlinkSync("alias/sub/file", path.join(tmp, "src/new-link-deep"));
+      git("add", "src/new-link", "src/new-link-deep");
+      git("commit", "-m", "add alias-traversing 120000 symlinks");
+
+      git("checkout", "main");
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/new-link",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /pointing outside repository/i
+      );
+      assert.throws(
+        () =>
+          runSync(
+            parseCliArgs([
+              "--target",
+              "up-55",
+              "--ancestor-refs",
+              "anc-50",
+              "--paths",
+              "src/new-link-deep",
+              "--apply-fast-forward",
+            ]),
+            tmp
+          ),
+        /pointing outside repository/i
+      );
+      assert.equal(fs.existsSync(path.join(tmp, "src/new-link")), false);
+      assert.equal(fs.existsSync(path.join(tmp, "src/new-link-deep")), false);
       assert.equal(fs.readFileSync(outsideTarget, "utf8"), "DO_NOT_OVERWRITE");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
