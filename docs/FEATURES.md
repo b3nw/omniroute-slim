@@ -37,6 +37,7 @@ Code-feature presence across lineages. Runtime feature flags are tracked separat
 | **compatible-free-only-import**<br>Free-only model import on OpenAI/Anthropic-compatible nodes | imported #18320 | · | · | · | ✅ present | `free-models-import-compatible.test.ts`<br>`free-models-paid-veto-17028.test.ts`<br>`free-catalog-retired-offers-17028.test.ts`<br>`sync-models-free-only-empty-18320.test.ts` |
 | **chatgpt-siwc-provider**<br>Official Sign in with ChatGPT provider | imported #15201 | · | · | · | ✅ present | `chatgpt-siwc.test.ts`<br>`chatgpt-siwc-lifecycle-contract-15201.test.ts`<br>`chatgpt-siwc-r2-remediation-15201.test.ts`<br>`chatgpt-siwc-reauth-race-15201.test.ts`<br>`chatgpt-base-executor-reauth-race-15201.test.ts`<br>`chatgpt-account-routing.test.ts`<br>`chatgpt-manual-callback.test.ts`<br>`connection-local-usage.test.ts` |
 | **claude-oauth-usage-backoff-stale-quota**<br>Claude OAuth usage backoff and persisted stale quota snapshots | — | · | · | · | ✅ present | `claude-oauth-usage-429-backoff.test.ts`<br>`claude-oauth-usage-68-regression.test.ts` |
+| **claude-thinking-replay-genuine-signatures**<br>Claude thinking replay without fabricated signatures | imported #18036 | · | · | · | ✅ present | `claude-thinking-replay-71.test.ts`<br>`translator-claude-helper-thinking.test.ts`<br>`openai-to-claude-redacted-replay-5312.test.ts` |
 
 ## Details
 
@@ -228,3 +229,10 @@ The Claude OAuth usage poll honours retry-after on 429 (clamped to 30s-1h, 3-min
 
 - Surfaces: `open-sse/services/claudeUsageCooldown`, `open-sse/services/usage/claude`, `src/lib/usage/providerLimits`, `src/lib/usage/providerLimitsCache`, `src/lib/db/providerLimits`, `route:/api/usage/provider-limits`, `ui:ProviderLimits`, `ui:ProviderQuotaWidget`
 - Verify: `tests/unit/claude-oauth-usage-429-backoff.test.ts`, `tests/unit/claude-oauth-usage-68-regression.test.ts`
+
+### claude-thinking-replay-genuine-signatures
+
+Requests to signature-validating Claude upstreams (claude, anthropic, anthropic-compatible-*, Claude-format models) never carry the foreign-session DEFAULT_THINKING_CLAUDE_SIGNATURE placeholder. Genuine signed thinking and redacted_thinking blocks are kept verbatim on every turn; unsigned blocks and the placeholder are dropped. OpenAI reasoning_content is not replayed to Anthropic. Adaptive thinking gets nothing injected, and manual thinking is switched off when the final tool_use turn has no genuine thinking. Non-Anthropic Claude-shape upstreams keep plain-text thinking replay, and the Anthropic API-key provider shares the one-shot thinking-signature recovery.
+
+- Surfaces: `open-sse/translator/request/openai-to-claude`, `open-sse/translator/helpers/claudeHelper`, `open-sse/translator/helpers/claudeThinkingReplay`, `open-sse/handlers/chatCore/passthroughHelpers`
+- Verify: `tests/unit/claude-thinking-replay-71.test.ts`, `tests/unit/translator-claude-helper-thinking.test.ts`, `tests/unit/openai-to-claude-redacted-replay-5312.test.ts`

@@ -8,7 +8,7 @@
  * but `supportsRedactedThinking` used to be decided by provider name alone, so those models
  * received plain `thinking` blocks without a signature and got a 400.
  *
- * prepareClaudeRequest now takes a `model` param and also enables redacted_thinking when
+ * prepareClaudeRequest now takes a `model` param and also applies the Anthropic rules when
  * getModelTargetFormat(provider, model) === "claude". These tests pin both branches plus
  * the backward-compatible no-model call.
  */
@@ -20,9 +20,9 @@ const { DEFAULT_THINKING_CLAUDE_SIGNATURE } = await import(
   "../../open-sse/config/defaultThinkingSignature.ts"
 );
 
-// Assistant turn with only a tool_use → prepareClaudeRequest injects a thinking block before
-// it. Anthropic-format upstreams get redacted_thinking{data}; everyone else gets plain
-// thinking{text}. Mirrors the shape in translator-claude-helper-thinking.test.ts.
+// Assistant turn with only a tool_use. Anthropic-format upstreams get nothing injected
+// (#71); everyone else gets a plain thinking{text} precursor. Mirrors the shape in
+// translator-claude-helper-thinking.test.ts.
 function bodyWithToolUseNeedingThinking() {
   return {
     thinking: { type: "enabled", budget_tokens: 4096 },
@@ -40,7 +40,7 @@ function bodyWithToolUseNeedingThinking() {
   };
 }
 
-test("opencode-go + claude-format model (minimax-m3) → redacted_thinking with synthetic data", () => {
+test("opencode-go + claude-format model (minimax-m3) → Anthropic rules: no unsigned or synthetic block", () => {
   const result = prepareClaudeRequest(
     bodyWithToolUseNeedingThinking() as any,
     "opencode-go",
@@ -48,9 +48,15 @@ test("opencode-go + claude-format model (minimax-m3) → redacted_thinking with 
     "minimax-m3"
   );
   const content = (result as any).messages[1].content;
-  assert.equal(content[0].type, "redacted_thinking", "claude-targetFormat model needs redacted_thinking");
-  assert.equal(content[0].data, DEFAULT_THINKING_CLAUDE_SIGNATURE);
-  assert.equal(content[0].thinking, undefined);
+  // #71: the synthetic redacted_thinking blob was foreign-session reasoning. A
+  // signature-validating upstream gets nothing injected; manual thinking is switched off.
+  assert.deepEqual(
+    content.map((b: { type: string }) => b.type),
+    ["tool_use"],
+    "claude-targetFormat model must not receive plain or synthetic thinking"
+  );
+  assert.equal(JSON.stringify(result).includes(DEFAULT_THINKING_CLAUDE_SIGNATURE), false);
+  assert.equal((result as any).thinking, undefined);
 });
 
 test("opencode-go + OpenAI-format model (glm-5.1) → plain thinking (no redaction)", () => {

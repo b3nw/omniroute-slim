@@ -15,10 +15,9 @@
  * verbatim (Anthropic 400s on modified latest-turn blocks), so the fabricated
  * signature reaches the upstream unchanged.
  *
- * Fix: treat a missing signature the same as an empty one — drop the block. Older
- * turns and tool_use precursors are already handled by prepareClaudeRequest
- * (redacted_thinking rewrite / precursor injection), which never fabricates a
- * `thinking` signature.
+ * Fix: treat a missing signature the same as an empty one — drop the block. Since #71
+ * nothing is injected in its place: manual thinking is switched off when the final
+ * tool_use turn is left without genuine thinking.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -120,19 +119,15 @@ test("#12105: unsigned thinking block on the latest assistant turn with tool_use
     "no `thinking`-typed block may survive on the latest assistant turn"
   );
 
-  // Anthropic's schema still needs a thinking-ish precursor before tool_use when
-  // thinking is enabled; prepareClaudeRequest supplies the signature-less
-  // redacted_thinking placeholder (accepted without signature validation).
+  // #71: no precursor is fabricated (the old redacted_thinking placeholder was
+  // foreign-session reasoning). Manual thinking is switched off instead, because the
+  // final tool_use turn has no genuine thinking to open with.
   assert.equal(
-    assistant.content[0].type,
-    "redacted_thinking",
-    "precursor must be redacted_thinking"
-  );
-  assert.equal(
-    assistant.content[0].signature,
+    assistant.content.find((b) => b && b.type === "redacted_thinking"),
     undefined,
-    "redacted_thinking must carry no signature"
+    "no redacted_thinking placeholder may be injected"
   );
+  assert.equal(outbound.thinking, undefined, "manual thinking disabled for this request");
   assert.ok(
     assistant.content.some((b) => b.type === "tool_use"),
     "tool_use block must be preserved"

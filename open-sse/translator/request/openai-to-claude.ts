@@ -13,7 +13,11 @@ import {
   messagesContainGuidance,
 } from "../helpers/geminiV1betaHints.ts";
 import { flattenToolHistory } from "../../utils/flattenToolHistory.ts";
-import { DEFAULT_THINKING_CLAUDE_SIGNATURE } from "../../config/defaultThinkingSignature.ts";
+import {
+  disableManualThinkingWithoutFinalThinking,
+  hasReplayableThinkingSignature,
+  validatesClaudeThinkingSignatures,
+} from "../helpers/claudeThinkingReplay.ts";
 import {
   getDefaultThinkingBudget,
   isAdaptiveThinkingOnly,
@@ -157,6 +161,11 @@ export function openaiToClaudeRequest(model, rawBody, stream, credentials = null
   const disableToolPrefix = body?._disableToolPrefix === true;
   const routedProvider = credentials?._provider;
   const isKimiCoding = routedProvider === "kimi-coding" || routedProvider === "kimi-coding-apikey";
+  // A known non-Anthropic Claude-shape upstream (zai, glm, minimax, …) cannot verify
+  // signatures and takes plain reasoning text instead. Unknown routes are treated as
+  // Anthropic, which never accepts unsigned or fabricated thinking.
+  const replayPlainReasoning =
+    !!routedProvider && !isKimiCoding && !validatesClaudeThinkingSignatures(routedProvider, model);
 
   // Tool name mapping for Claude OAuth (capitalizedName → originalName)
   const toolNameMap = new Map();
@@ -209,8 +218,8 @@ export function openaiToClaudeRequest(model, rawBody, stream, credentials = null
   // Thinking configuration
   // NOTE: computed BEFORE message-block conversion (below) so that
   // `getContentBlocksFromMessage` knows whether the outbound request actually has
-  // extended thinking enabled — required to correctly gate the `redacted_thinking`
-  // replay-placeholder injection (#5945). This block has no dependency on
+  // extended thinking enabled — required to correctly gate the `reasoning_content`
+  // thinking replay (#5945). This block has no dependency on
   // `result.messages`/`toolNameMap`, so moving it earlier is safe.
   if (isKimiCoding) {
     applyKimiCodingThinking(result, body);
@@ -317,9 +326,9 @@ export function openaiToClaudeRequest(model, rawBody, stream, credentials = null
     delete result.temperature;
   }
 
-  // Whether the OUTBOUND request actually has extended thinking enabled. Anthropic's
-  // schema only requires a precursor thinking/redacted_thinking block before a tool_use
-  // block when thinking mode is active for THIS request — never unconditionally (#5945).
+  // Whether the OUTBOUND request actually has extended thinking enabled. A precursor
+  // thinking block before a tool_use block is only ever needed when thinking mode is
+  // active for THIS request — never unconditionally (#5945).
   const thinkingEnabledForRequest = Boolean(result.thinking) && result.thinking.type !== "disabled";
 
   // Messages
@@ -361,7 +370,8 @@ export function openaiToClaudeRequest(model, rawBody, stream, credentials = null
         toolNameMap,
         disableToolPrefix,
         thinkingEnabledForRequest,
-        isKimiCoding
+        isKimiCoding,
+        replayPlainReasoning
       );
       const hasToolUse = blocks.some((b) => b.type === "tool_use");
       const hasToolResult = blocks.some((b) => b.type === "tool_result");
@@ -407,6 +417,12 @@ export function openaiToClaudeRequest(model, rawBody, stream, credentials = null
     });
 
     result.messages = enforceToolResultAdjacency(result.messages);
+
+    // #71: history without genuine thinking on the final tool turn cannot satisfy manual
+    // thinking on a signature-validating upstream; turn it off rather than fabricate.
+    if (!isKimiCoding && !replayPlainReasoning) {
+      disableManualThinkingWithoutFinalThinking(result);
+    }
 
     // Add cache_control to last assistant message
     for (let i = result.messages.length - 1; i >= 0; i--) {
@@ -570,7 +586,8 @@ function getContentBlocksFromMessage(
   toolNameMap = new Map(),
   disableToolPrefix = false,
   thinkingEnabledForRequest = false,
-  isKimiCoding = false
+  isKimiCoding = false,
+  replayPlainReasoning = false
 ) {
   const blocks = [];
 
@@ -652,20 +669,10 @@ function getContentBlocksFromMessage(
           // Fix: strip thinking blocks that carry no signature at all. `signature: ""` is the
           // shape codex/gpt-5.x emit; a MISSING field is what the response translator produces
           // from cross-provider `reasoning_content` (#12105). Neither can be replayed to
-          // Anthropic, and fabricating DEFAULT_THINKING_CLAUDE_SIGNATURE is worse than dropping:
-          // prepareClaudeRequest treats any non-empty signature on the latest assistant turn as
-          // genuine and forwards the block verbatim, so the fake signature 400s upstream. This
-          // mirrors the stricter "non-empty string" check already used in claudeHelper.ts.
-          if (part.type === "thinking" && !part.signature) {
-            continue; // drop — no replayable signature (empty or absent)
-          }
-          if (part.type === "redacted_thinking" && part.data === "") {
-            continue; // drop — same: empty data from non-Anthropic provider
-          }
-          blocks.push({
-            ...part,
-            signature: part.signature || DEFAULT_THINKING_CLAUDE_SIGNATURE,
-          });
+          // Anthropic. #71: the DEFAULT_THINKING_CLAUDE_SIGNATURE placeholder is foreign-session
+          // reasoning and is dropped the same way; genuine blocks are forwarded verbatim.
+          if (!hasReplayableThinkingSignature(part)) continue;
+          blocks.push({ ...part });
         } else if (part.type === "tool_use") {
           // Tool name already has prefix from tool declarations, keep as-is
           // CRITICAL: Skip tool_use blocks with empty name (causes Claude 400 error)
@@ -705,26 +712,13 @@ function getContentBlocksFromMessage(
       }
     }
 
-    // Add reasoning_content as a replay placeholder (OpenAI extended thinking format) —
-    // ONLY when Anthropic's schema actually requires a precursor thinking block: the
-    // outbound request has extended thinking enabled AND this assistant turn contains a
-    // tool_use block (Anthropic rejects a tool_use turn without a preceding
-    // thinking/redacted_thinking block when thinking is active). #5312 RC-D:
-    // reasoning_content carries NO real Claude signature. Emitting a `thinking` block
-    // with the fabricated DEFAULT signature makes Anthropic reject the replay with 400
-    // "Invalid signature in thinking block" — and claudeHelper's latest-assistant guard
-    // (prepareClaudeRequest) preserves it verbatim, so the fake signature leaks
-    // upstream. Emit a signature-less redacted_thinking block instead (the same shape
-    // prepareClaudeRequest produces for Anthropic-native replay, gated the same way at
-    // claudeHelper.ts `thinkingEnabled && !hasThinking && hasToolUse`); Anthropic
-    // accepts it without signature validation and non-Anthropic Claude-shape upstreams
-    // re-hydrate the real text downstream from reasoningCache.
-    // #5945: injecting this unconditionally — for ANY assistant turn carrying
-    // reasoning_content, regardless of tool_use or thinking state — fabricates a content
-    // block the client never sent. Some upstream clients (reported: Claude Sonnet 5 via
-    // the "Pi" harness) detect the extra block and refuse the turn as prompt injection.
-    // Drop reasoning_content silently when it is not required by the schema, mirroring
-    // how other echo-only fields are dropped (see OPENAI_INCOMPATIBLE_ECHO_FIELDS).
+    // reasoning_content carries NO Claude signature, so it can never become a block an
+    // Anthropic upstream verifies (#5312 RC-D). #71: the old redacted_thinking replay
+    // placeholder was foreign-session reasoning and is gone; for Anthropic the field is
+    // dropped and openaiToClaudeRequest switches manual thinking off if the final tool
+    // turn is left without genuine thinking. Non-Anthropic Claude-shape upstreams take
+    // the real text as a plain thinking block before tool_use — only when thinking is
+    // on for this request and the turn calls a tool (#5945: never fabricate otherwise).
     const hasThinkingBlock = blocks.some(
       (b) => b.type === "thinking" || b.type === "redacted_thinking"
     );
@@ -732,15 +726,14 @@ function getContentBlocksFromMessage(
     if (isKimiCoding && typeof msg.reasoning_content === "string" && !hasThinkingBlock) {
       blocks.unshift({ type: "thinking", thinking: msg.reasoning_content });
     } else if (
-      msg.reasoning_content &&
+      replayPlainReasoning &&
+      typeof msg.reasoning_content === "string" &&
+      msg.reasoning_content.trim() &&
       thinkingEnabledForRequest &&
       hasToolUseBlock &&
       !hasThinkingBlock
     ) {
-      blocks.unshift({
-        type: "redacted_thinking",
-        data: DEFAULT_THINKING_CLAUDE_SIGNATURE,
-      });
+      blocks.unshift({ type: "thinking", thinking: msg.reasoning_content });
     }
   }
 

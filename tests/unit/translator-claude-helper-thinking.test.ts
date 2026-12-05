@@ -46,22 +46,19 @@ function multiTurnBodyWithThinkingBlock(thinkingText: string, toolUseId = "call_
 
 // ──────────────── Anthropic-native (claude, anthropic-compatible-*) ────────────────
 
-test("claude provider — empty content, injects redacted_thinking{data} before tool_use", () => {
+test("claude provider — tool turn without thinking: nothing injected, manual thinking disabled (#71)", () => {
   const body = multiTurnBodyWithoutThinkingBlock();
   const result = prepareClaudeRequest(body as any, "claude");
   const content = (result as any).messages[1].content;
-  assert.equal(content.length, 2);
-  assert.equal(content[0].type, "redacted_thinking");
-  assert.equal(content[0].data, DEFAULT_THINKING_CLAUDE_SIGNATURE);
-  assert.equal(content[0].thinking, undefined);
-  assert.equal(content[0].signature, undefined);
-  assert.equal(content[1].type, "tool_use");
+  assert.equal(content.length, 1, "no foreign-session redacted_thinking placeholder");
+  assert.equal(content[0].type, "tool_use");
+  assert.equal((result as any).thinking, undefined);
+  assert.equal(JSON.stringify(result).includes(DEFAULT_THINKING_CLAUDE_SIGNATURE), false);
 });
 
-test("claude provider — existing thinking block converted to redacted_thinking{data} on older messages", () => {
-  // Uses a two-assistant-turn body: the first assistant (with thinking) is an
-  // older turn; the second (latest) assistant's thinking must stay verbatim.
-  // This verifies that older assistant thinking blocks ARE rewritten.
+test("claude provider — signed thinking kept verbatim on older messages too (#71)", () => {
+  // Uses a two-assistant-turn body: both assistants carry signed thinking. Older
+  // turns used to be rewritten to the placeholder blob; they now stay verbatim.
   const body: any = {
     thinking: { type: "enabled", budget_tokens: 4096 },
     messages: [
@@ -85,18 +82,16 @@ test("claude provider — existing thinking block converted to redacted_thinking
     ],
   };
   prepareClaudeRequest(body, "claude");
-  // Older assistant: thinking rewritten to redacted_thinking
+  // Older assistant: genuine signed thinking untouched
   const olderContent = body.messages[1].content;
   assert.equal(olderContent.length, 2, "no double-inject");
-  assert.equal(olderContent[0].type, "redacted_thinking");
-  assert.equal(olderContent[0].data, DEFAULT_THINKING_CLAUDE_SIGNATURE);
-  assert.equal(
-    olderContent[0].thinking,
-    undefined,
-    "plain text stripped (Anthropic does not trust replay text)"
-  );
-  assert.equal(olderContent[0].signature, undefined);
+  assert.deepEqual(olderContent[0], {
+    type: "thinking",
+    thinking: "real thinking text",
+    signature: "client-stored-sig",
+  });
   assert.equal(olderContent[1].type, "tool_use");
+  assert.equal(body.thinking.type, "enabled", "signed final tool turn keeps manual thinking");
   // Latest assistant: thinking preserved verbatim
   const latestContent = body.messages[3].content;
   assert.equal(latestContent[0].type, "thinking");
@@ -104,12 +99,12 @@ test("claude provider — existing thinking block converted to redacted_thinking
   assert.equal(latestContent[0].signature, "latest-sig");
 });
 
-test("anthropic-compatible-* provider — same as claude (redacted_thinking)", () => {
+test("anthropic-compatible-* provider — same as claude (no injection, manual thinking off)", () => {
   const body = multiTurnBodyWithoutThinkingBlock();
   const result = prepareClaudeRequest(body as any, "anthropic-compatible-abc123");
   const content = (result as any).messages[1].content;
-  assert.equal(content[0].type, "redacted_thinking");
-  assert.equal(content[0].data, DEFAULT_THINKING_CLAUDE_SIGNATURE);
+  assert.deepEqual(content.map((b: { type: string }) => b.type), ["tool_use"]);
+  assert.equal((result as any).thinking, undefined);
 });
 
 // ──────────────── Non-Anthropic Claude-shape (kimi-coding, glmt, zai, …) ────────────────
@@ -245,7 +240,7 @@ test("thinking enabled + no tool_use — no precursor inject (single-turn text)"
 
 // ──────────────── Latest-assistant preservation (Anthropic & non-Anthropic) ────────────────
 
-test("preserves verbatim thinking on the LATEST assistant message; rewrites only older ones", () => {
+test("preserves verbatim signed thinking on the LATEST and older assistant messages (#71)", () => {
   const body: any = {
     thinking: { type: "enabled", budget_tokens: 4096 },
     model: "claude-opus-4-7",
@@ -274,13 +269,12 @@ test("preserves verbatim thinking on the LATEST assistant message; rewrites only
   const olderAssistant = body.messages[0];
   const latestAssistant = body.messages[2];
 
-  // Older assistant thinking: rewritten to redacted_thinking { data }
-  assert.equal(olderAssistant.content[0].type, "redacted_thinking");
-  assert.ok(
-    typeof olderAssistant.content[0].data === "string" && olderAssistant.content[0].data.length > 0
-  );
-  assert.equal(olderAssistant.content[0].thinking, undefined);
-  assert.equal(olderAssistant.content[0].signature, undefined);
+  // Older assistant thinking: untouched as well (no foreign-session placeholder rewrite)
+  assert.deepEqual(olderAssistant.content[0], {
+    type: "thinking",
+    thinking: "older thought",
+    signature: "sig-OLD",
+  });
 
   // Latest assistant thinking: untouched (type, text, signature all preserved)
   assert.equal(latestAssistant.content[0].type, "thinking");

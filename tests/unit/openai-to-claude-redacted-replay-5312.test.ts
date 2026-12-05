@@ -32,6 +32,10 @@
  * These two fixes are not in tension: #5312 legitimately fixed a real Anthropic 400
  * for the case the redacted_thinking block IS required; #5945 narrows the trigger to
  * exactly that case instead of firing for every reasoning_content-bearing message.
+ *
+ * #71: the redacted_thinking placeholder itself carried foreign-session reasoning
+ * (DEFAULT_THINKING_CLAUDE_SIGNATURE) and is gone. For that case manual thinking is now
+ * switched off instead of fabricating a precursor.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -109,7 +113,7 @@ test("#5945: reasoning_content + tool_use, but thinking NOT enabled on the outbo
   );
 });
 
-test("#5312: reasoning_content + tool_use + thinking ENABLED still gets a signature-less redacted_thinking precursor (the legitimate #5312 400-fix case)", () => {
+test("#5312/#71: reasoning_content + tool_use + thinking ENABLED fabricates no precursor and turns manual thinking off", () => {
   const result = openaiToClaudeRequest(
     "claude-opus-4-8",
     {
@@ -141,15 +145,15 @@ test("#5312: reasoning_content + tool_use + thinking ENABLED still gets a signat
   );
   assert.equal(fake, undefined, "must NOT emit a `thinking` block with the fabricated signature");
 
-  // It becomes a redacted_thinking placeholder (Anthropic accepts without sig check),
-  // and it must precede the tool_use block.
-  assert.equal(assistant.content[0].type, "redacted_thinking", "must be the precursor block");
-  assert.equal(assistant.content[0].data, DEFAULT_THINKING_CLAUDE_SIGNATURE);
+  // #71: the redacted_thinking placeholder was foreign-session reasoning. Nothing is
+  // injected; manual thinking is disabled because the final tool turn has none.
   assert.equal(
-    assistant.content[0].signature,
+    assistant.content.find((b) => b && b.type === "redacted_thinking"),
     undefined,
-    "redacted_thinking must not carry a signature"
+    "must NOT inject the foreign-session redacted_thinking placeholder"
   );
+  assert.equal(JSON.stringify(result).includes(DEFAULT_THINKING_CLAUDE_SIGNATURE), false);
+  assert.equal(result.thinking, undefined, "manual thinking switched off for this request");
   assert.ok(
     assistant.content.some((b) => b.type === "tool_use"),
     "tool_use block must still be present"

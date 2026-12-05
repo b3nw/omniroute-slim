@@ -23,5 +23,7 @@ test("#6953: latest-assistant thinking block with EMPTY signature must not be fo
   prepareClaudeRequest(body, "claude");
   const tb = body.messages[1].content[0];
   assert.notEqual(tb.signature, "", "empty/foreign thinking signature must not be forwarded verbatim");
-  if (tb.type === "redacted_thinking") assert.equal(tb.data, DEFAULT_THINKING_CLAUDE_SIGNATURE);
+  // #71: the unsigned block is dropped, never rewritten to the foreign-session placeholder.
+  assert.deepEqual(body.messages[1].content.map((b: { type: string }) => b.type), ["text"]);
+  assert.equal(JSON.stringify(body).includes(DEFAULT_THINKING_CLAUDE_SIGNATURE), false);
 });

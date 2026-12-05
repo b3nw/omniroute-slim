@@ -2,6 +2,7 @@ import { FORMATS } from "../../translator/formats.ts";
 import { isVerifiedNativeCodexRequest } from "../../config/codexIdentity.ts";
 import { isClaudeCodeCompatibleProvider } from "../../services/claudeCodeCompatible.ts";
 import { isResponsesEndpointPath } from "../../utils/responsesEndpoint.ts";
+import { isAnthropicSignatureProvider } from "../../translator/helpers/claudeThinkingReplay.ts";
 import { getHeaderValueCaseInsensitive } from "./headers.ts";
 
 export { isResponsesEndpointPath };
@@ -145,10 +146,9 @@ export function isAnthropicThinkingSignatureError({
   status,
   message,
 }: ThinkingSignatureError): boolean {
-  const isAnthropicTarget =
-    provider === "claude" ||
-    (typeof provider === "string" && provider.startsWith("anthropic-compatible-"));
-  if (!isAnthropicTarget || status !== 400 || typeof message !== "string") return false;
+  if (!isAnthropicSignatureProvider(provider) || status !== 400 || typeof message !== "string") {
+    return false;
+  }
 
   return /invalid\s+[`'\"]?signature[`'\"]?\s+in\s+[`'\"]?thinking[`'\"]?\s+block/i.test(message);
 }
