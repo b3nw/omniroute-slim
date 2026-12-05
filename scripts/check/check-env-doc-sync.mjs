@@ -84,6 +84,8 @@ const IGNORE_FROM_CODE = new Set([
   // OMNIROUTE_USE_TURBOPACK (scripts/dev/run-next.mjs), which IS documented.
   "TURBOPACK",
   "NODE_TEST_CONTEXT",
+  "NODE_V8_COVERAGE",
+  "OMNIROUTE_CI_SYNC_TSX_CACHE",
   "VITEST",
   // Instruction snippet shown to users (Traffic Inspector HttpProxySnippetCard) — not OmniRoute config.
   "NODE_TLS_REJECT_UNAUTHORIZED",
