@@ -1,0 +1,1 @@
+- **fix(api):** include Anthropic `/v1/messages` in `ROUTE_LIMITS` with the `MAX_BODY_BYTES_LLM_API` floor (50 MB), so Anthropic Messages clients are not rejected with `413 Payload Too Large` at 10 MB; port of [cheaper-inference/OmniRoute#19276](https://github.com/cheaper-inference/OmniRoute/pull/19276) ([#62](https://github.com/b3nw/omniroute-slim/pull/62))
