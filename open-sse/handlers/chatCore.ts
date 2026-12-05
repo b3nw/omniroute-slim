@@ -31,6 +31,7 @@ import { maybeConvertJsonBodyToSse } from "./chatCore/jsonBodyToSse.ts";
 import { assembleStreamingResponseHeaders } from "./chatCore/streamingResponseHeaders.ts";
 import { assembleStreamingPipeline } from "./chatCore/streamingPipeline.ts";
 import { sanitizeChatRequestBody } from "./chatCore/sanitization.ts";
+import { fitRequestImages } from "../utils/imageNormalize.ts";
 import {
   applyReasoningInputPolicy,
   resolveIncompatibleReasoningAction,
@@ -1283,6 +1284,7 @@ async function handleChatCoreInner(
   }
 
   body = sanitizeChatRequestBody(body, sourceFormat, targetFormat);
+  body = await fitRequestImages(body);
 
   // Translate request (pass reqLogger for intermediate logging)
   // ── Proactive Context Compression (Phase 4) ──
