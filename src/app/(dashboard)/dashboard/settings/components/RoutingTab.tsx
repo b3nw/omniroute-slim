@@ -13,6 +13,7 @@ import {
 import { AI_PROVIDERS } from "@/shared/constants/providers";
 import { compareTr } from "@/shared/utils/turkishText";
 import { HERMES } from "./systemTransformsHermesDefaults";
+import { AMP } from "./systemTransformsAmpDefaults";
 
 // Provider keys (mirror of open-sse/services/systemTransforms.ts).
 const PROVIDER_CLAUDE = "claude";
@@ -100,6 +101,7 @@ const DEFAULT_SYSTEM_TRANSFORMS_CLIENT = {
             ...DEFAULT_PARAGRAPH_REMOVAL_ANCHORS,
             ...OPENWEBUI_PARAGRAPH_ANCHORS,
             ...PI_PARAGRAPH_ANCHORS,
+            ...AMP.anchors,
             ...HERMES.anchors,
           ],
         },
@@ -107,11 +109,16 @@ const DEFAULT_SYSTEM_TRANSFORMS_CLIENT = {
           kind: "drop_paragraph_if_starts_with",
           prefixes: [...DEFAULT_IDENTITY_PREFIXES, "You are Open WebUI", ...HERMES.prefixes],
         },
-        ...DEFAULT_TEXT_REPLACEMENTS.map((r) => ({
+        ...[...DEFAULT_TEXT_REPLACEMENTS, ...AMP.replacements].map((r) => ({
           kind: "replace_text" as const,
           match: r.match,
           replacement: r.replacement,
           allOccurrences: true,
+        })),
+        ...AMP.regexReplacements.map((r) => ({
+          kind: "replace_regex" as const,
+          pattern: r.pattern,
+          replacement: r.replacement,
         })),
         {
           kind: "obfuscate_words",
@@ -185,6 +192,7 @@ const DEFAULT_SYSTEM_TRANSFORMS_CLIENT = {
             ...DEFAULT_PARAGRAPH_REMOVAL_ANCHORS,
             ...OPENWEBUI_PARAGRAPH_ANCHORS,
             ...PI_PARAGRAPH_ANCHORS,
+            ...AMP.anchors,
             ...HERMES.anchors,
           ],
         },
@@ -192,11 +200,16 @@ const DEFAULT_SYSTEM_TRANSFORMS_CLIENT = {
           kind: "drop_paragraph_if_starts_with",
           prefixes: [...DEFAULT_IDENTITY_PREFIXES, "You are Open WebUI", ...HERMES.prefixes],
         },
-        ...DEFAULT_TEXT_REPLACEMENTS.map((r) => ({
+        ...[...DEFAULT_TEXT_REPLACEMENTS, ...AMP.replacements].map((r) => ({
           kind: "replace_text" as const,
           match: r.match,
           replacement: r.replacement,
           allOccurrences: true,
+        })),
+        ...AMP.regexReplacements.map((r) => ({
+          kind: "replace_regex" as const,
+          pattern: r.pattern,
+          replacement: r.replacement,
         })),
         {
           kind: "prepend_system_block",

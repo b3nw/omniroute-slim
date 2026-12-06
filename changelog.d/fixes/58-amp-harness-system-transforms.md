@@ -1,0 +1,1 @@
+- **fix(system-transforms):** the native `claude` and `gemini-cli` default pipelines now drop Amp harness documentation/plumbing paragraphs and rewrite the `You are Amp, an autonomous coding agent` identity, so requests from the Amp harness stop carrying third-party-agent fingerprints upstream — thanks @Avg8888
