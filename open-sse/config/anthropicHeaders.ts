@@ -104,6 +104,10 @@ export const FORWARDABLE_CLIENT_BETAS = Object.freeze([
   // without these betas upstream 400s "fallbacks: Extra inputs are not permitted".
   "server-side-fallback-2026-06-01",
   "server-side-fallback-2026-07-01",
+  // Fable 5.1 betas (@ai-sdk/anthropic sends both automatically): without them
+  // upstream rejects `thinking.block_binding` / `thinking.display` with 400.
+  "thinking-binding-controls-2026-08-01",
+  "thinking-display-updates-2026-08-18",
 ]);
 
 /**
