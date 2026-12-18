@@ -1,0 +1,1 @@
+- **feat(sse):** fit inline request images to 2000×2000 px and under 4.5 MB of base64 before translation, using the Pi coding agent's strategy; images that already fit pass through unchanged, results are cached by content hash, and `OMNIROUTE_IMAGE_FIT=off` disables it ([#61](https://github.com/b3nw/omniroute-slim/pull/61))
