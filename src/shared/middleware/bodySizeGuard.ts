@@ -72,6 +72,7 @@ const ROUTE_LIMITS: BodySizeRule[] = [
   { prefix: "/api/db-backups/import", limit: MAX_BODY_BYTES_IMPORT },
   { prefix: "/api/v1/chat/completions", limit: MAX_BODY_BYTES_LLM_API },
   { prefix: "/api/v1/responses", limit: MAX_BODY_BYTES_LLM_API },
+  { prefix: "/api/v1/messages", limit: MAX_BODY_BYTES_LLM_API },
   // Native Gemini generateContent carries images/PDFs as base64 `inlineData`.
   { prefix: "/api/v1beta/models", limit: MAX_BODY_BYTES_LLM_API },
   { prefix: "/api/v1/images", limit: MAX_BODY_BYTES_MEDIA },
