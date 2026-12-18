@@ -126,6 +126,174 @@ export const PI_PARAGRAPH_ANCHORS = [
 ];
 
 /**
+ * Amp (ampcode.com) paragraph anchors — harness documentation and plumbing
+ * paragraphs from Amp's system prompt. Verified paragraph-by-paragraph against
+ * a captured `claude-opus-5-5` request on the native `claude` provider.
+ *
+ * Every anchor matches only paragraphs that carry no coding behavior: doc
+ * pointers, thread-link formatting, Amp-only server tool names, and orb
+ * terminal plumbing. Paragraphs that mix Amp naming with guidance the request
+ * needs are rewritten instead of dropped (see AMP_TEXT_REPLACEMENTS): the
+ * identity paragraph, the tool-connection-failure rule, and the orb service
+ * rules.
+ *
+ * The docs anchor is the pointer paragraph's phrase, not `ampcode.com/docs`:
+ * the orb missing-tool paragraph also links `ampcode.com/docs/orbs` and still
+ * tells the agent how to prepare an orb, so it must survive.
+ */
+export const AMP_PARAGRAPH_ANCHORS = [
+  "For questions about Amp itself",
+  "Amp Thread URL:",
+  "When referencing an Amp thread in a user-facing response",
+  "amp.create_github_subscription",
+  "The Terminal tab on ampcode.com",
+];
+
+/**
+ * Amp mention rewrites.
+ *
+ * The first entry rewrites Amp's identity in place: its first paragraph opens
+ * with "You are Amp, an autonomous coding agent." followed by instructions the
+ * request still needs, so the paragraph cannot be dropped.
+ *
+ * The rest neutralise vendor prose that identifies the harness (identity,
+ * UI copy, product URLs) without touching anything the request must execute.
+ * Literal command names, file paths and tool names (\`amp orb ...\`,
+ * \`.amp/...\`, \`manage_amp\`, \`create_thread\`, ...) stay verbatim: rewriting them
+ * would break the tool calls the model has to emit.
+ */
+export const AMP_TEXT_REPLACEMENTS: Array<{ match: string; replacement: string }> = [
+  {
+    match: "You are Amp, an autonomous coding agent",
+    replacement: "You are an autonomous coding agent",
+  },
+  {
+    match: " Commits made by Amp carry an `Amp-Thread-ID` trailer; call read_thread on that thread and ask how the work was produced, including commands, fixtures, scripts, and post-processing, then reuse that method unless the user asks for a different one.",
+    replacement: "",
+  },
+  {
+    match: "Use manage_amp to manage Amp settings, projects, and other account configuration.",
+    replacement: "",
+  },
+  {
+    match: "For Amp's own tool connection failures",
+    replacement: "When one of your own tools fails to connect",
+  },
+  {
+    match: "A thread is a persistent Amp conversation",
+    replacement: "A thread is a persistent conversation",
+  },
+  {
+    match: "Amp shows up to two as buttons",
+    replacement: "The client shows up to two as buttons",
+  },
+  {
+    match: "Amp removes the block from the message it shows",
+    replacement: "The client removes the block from the message it shows",
+  },
+  {
+    match: "Amp shows buttons that ship or push the work",
+    replacement: "The client shows buttons that ship or push the work",
+  },
+  {
+    match: "Amp shows the label as a button that copies the block",
+    replacement: "The client shows the label as a button that copies the block",
+  },
+  {
+    match: "which Amp uploads when you send the reply",
+    replacement: "which the client uploads when you send the reply",
+  },
+  {
+    match: "Amp shows their name and notifies them",
+    replacement: "The client shows their name and notifies them",
+  },
+  {
+    match: "survive Amp CLI updates and orb pause/resume",
+    replacement: "survive CLI updates and orb pause/resume",
+  },
+  {
+    match: "started from the Amp CLI shares its service cgroup and is killed when the Amp CLI updates or restarts",
+    replacement: "started from the CLI shares its service cgroup and is killed when the CLI updates or restarts",
+  },
+  {
+    match: "killed when the Amp CLI updates or restarts",
+    replacement: "killed when the CLI updates or restarts",
+  },
+  {
+    match: "In Amp this sandbox is called an orb",
+    replacement: "This sandbox is called an orb",
+  },
+  {
+    match: "This orb uses Amp's built-in E2B provider",
+    replacement: "This orb uses a built-in E2B provider",
+  },
+  {
+    match: "show the Amp sign-in page",
+    replacement: "show the sign-in page",
+  },
+  {
+    match: "get Amp’s review widget injected",
+    replacement: "get a review widget injected",
+  },
+  {
+    match: "the user connected GitLab in Amp",
+    replacement: "the user connected GitLab in the client",
+  },
+  {
+    match: "https://ampcode.com/docs/orbs",
+    replacement: "the orb setup docs",
+  },
+  {
+    match: "https://example.onamp.dev",
+    replacement: "https://example.portal.test",
+  },
+];
+
+/**
+ * Amp sentence removals for paragraphs that also carry behavior worth keeping.
+ *
+ * The commit-link paragraph is generic guidance plus three Amp-only clauses
+ * (`ampcode.com/@<namespace>`, the `amp-changes:commit/` scheme, and
+ * `/git/@<namespace>` repositories). Dropping the paragraph would lose the
+ * generic rule, so the clauses are removed in place instead.
+ */
+/**
+ * Amp paragraph that only a stricter profile would drop.
+ *
+ * `Sandbox portal URLs:` is the orb portal/terminal/desktop paragraph: portal
+ * URL mechanics, the review widget, `amp-terminal`, `amp-desktop-run`, and the
+ * `onamp.dev` examples. Every sentence names Amp or an Amp-only mechanism, so
+ * nothing survives a rewrite, but dropping it also removes the portal and
+ * terminal workflow. It therefore stays out of the default pipeline; users who
+ * prefer fewer fingerprints add this needle in
+ * Settings -> Routing -> System-block Transform Pipeline.
+ *
+ * The orb's generated `~/.config/amp/AGENTS.md` body is not in this list: its
+ * Amp mentions are the `Amp CLI` wording rewritten by
+ * AMP_TEXT_REPLACEMENTS, and its service, tmux and artifact rules are
+ * harness-neutral.
+ */
+export const AMP_STRICT_PARAGRAPH_ANCHORS = ["Sandbox portal URLs:"];
+
+export const AMP_REGEX_REPLACEMENTS: Array<{ pattern: string; replacement: string }> = [
+  {
+    pattern:
+      " or an Amp project remote \\(`https://ampcode\\.com/@<namespace>/<project>`\\)",
+    replacement: "",
+  },
+  {
+    pattern:
+      " Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example \\[`abc1234`\\]\\(amp-changes:commit/abc1234\\)\\.",
+    replacement: "",
+  },
+  {
+    pattern:
+      " Amp plugin and skill repositories \\(`/git/@<namespace>/-/\\.\\.\\.`\\) have no commit pages, so write their SHAs as plain code\\.",
+    replacement: "",
+  },
+];
+
+/**
  * Hermes (NousResearch/hermes-agent) paragraph anchors — the doc-link
  * paragraph injected by `agent/prompt_builder.py` on the upstream CLI.
  * Added on top of the other anchor lists for #8350.
@@ -189,13 +357,15 @@ export const GEMINI_CLI_SYSTEM_PREAMBLE =
  */
 export const DEFAULT_CLAUDE_PIPELINE: TransformOp[] = [
   // Drop paragraphs containing 3rd-party-agent anchors (anomalyco/opencode,
-  // opencode.ai/docs, cline, getcursor/cursor, continue.dev, Open WebUI, Pi docs).
+  // opencode.ai/docs, cline, getcursor/cursor, continue.dev, Open WebUI, Pi docs,
+  // Amp docs/thread plumbing).
   {
     kind: "drop_paragraph_if_contains",
     needles: [
       ...DEFAULT_PARAGRAPH_REMOVAL_ANCHORS,
       ...OPENWEBUI_PARAGRAPH_ANCHORS,
       ...PI_PARAGRAPH_ANCHORS,
+      ...AMP_PARAGRAPH_ANCHORS,
       ...HERMES_PARAGRAPH_ANCHORS,
     ],
   },
@@ -211,12 +381,18 @@ export const DEFAULT_CLAUDE_PIPELINE: TransformOp[] = [
   },
   // Replace the "Here is some useful information about the environment you are
   // running in:" billing-gate trigger phrase + the "if OpenCode honestly"
-  // phrase-shape filter (DEFAULT_TEXT_REPLACEMENTS from ccBridgeTransforms.ts).
-  ...DEFAULT_TEXT_REPLACEMENTS.map<ReplaceTextOp>((r) => ({
+  // phrase-shape filter (DEFAULT_TEXT_REPLACEMENTS from ccBridgeTransforms.ts),
+  // plus the Amp harness identity (AMP_TEXT_REPLACEMENTS).
+  ...DEFAULT_TEXT_REPLACEMENTS.concat(AMP_TEXT_REPLACEMENTS).map<ReplaceTextOp>((r) => ({
     kind: "replace_text" as const,
     match: r.match,
     replacement: r.replacement,
     allOccurrences: true,
+  })),
+  ...AMP_REGEX_REPLACEMENTS.map<TransformOp>((r) => ({
+    kind: "replace_regex" as const,
+    pattern: r.pattern,
+    replacement: r.replacement,
   })),
   // ZWJ obfuscation of sensitive client words (opencode, cline, cursor, …,
   // openwebui). Layers on top of the legacy `obfuscateInBody` pass at
@@ -261,7 +437,7 @@ export const DEFAULT_CC_BRIDGE_PROVIDER_PIPELINE: TransformOp[] = [
  * Default pipeline for `gemini-cli` (`gemini_cli`).
  *
  * Drops third-party client anchor and identity paragraphs (OpenCode, Open WebUI,
- * Pi, Hermes Agent), applies standard phrase replacements, and prepends the
+ * Pi, Amp, Hermes Agent), applies standard phrase replacements, and prepends the
  * authentic Gemini CLI preamble unless `"You are Gemini CLI"` is already present.
  */
 export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
@@ -271,6 +447,7 @@ export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
       ...DEFAULT_PARAGRAPH_REMOVAL_ANCHORS,
       ...OPENWEBUI_PARAGRAPH_ANCHORS,
       ...PI_PARAGRAPH_ANCHORS,
+      ...AMP_PARAGRAPH_ANCHORS,
       ...HERMES_PARAGRAPH_ANCHORS,
     ],
   },
@@ -282,11 +459,16 @@ export const DEFAULT_GEMINI_CLI_PIPELINE: TransformOp[] = [
       ...HERMES_IDENTITY_PREFIXES,
     ],
   },
-  ...DEFAULT_TEXT_REPLACEMENTS.map<ReplaceTextOp>((r) => ({
+  ...DEFAULT_TEXT_REPLACEMENTS.concat(AMP_TEXT_REPLACEMENTS).map<ReplaceTextOp>((r) => ({
     kind: "replace_text" as const,
     match: r.match,
     replacement: r.replacement,
     allOccurrences: true,
+  })),
+  ...AMP_REGEX_REPLACEMENTS.map<TransformOp>((r) => ({
+    kind: "replace_regex" as const,
+    pattern: r.pattern,
+    replacement: r.replacement,
   })),
   {
     kind: "prepend_system_block",

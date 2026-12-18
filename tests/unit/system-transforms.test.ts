@@ -15,6 +15,10 @@ const {
   OPENWEBUI_PARAGRAPH_ANCHORS,
   OPENWEBUI_IDENTITY_PREFIXES,
   PI_PARAGRAPH_ANCHORS,
+  AMP_PARAGRAPH_ANCHORS,
+  AMP_TEXT_REPLACEMENTS,
+  AMP_REGEX_REPLACEMENTS,
+  AMP_STRICT_PARAGRAPH_ANCHORS,
   PROVIDER_CLAUDE,
   PROVIDER_CC_BRIDGE,
   PROVIDER_GEMINI_CLI,
@@ -73,6 +77,123 @@ test("defaults: OpenWebUI anchors include canonical URLs", () => {
 
 test("defaults: Pi anchors include package documentation paths", () => {
   assert.ok(PI_PARAGRAPH_ANCHORS.includes("@earendil-works/pi-coding-agent"));
+});
+
+test("defaults: Amp anchors reach the claude and gemini-cli pipelines", () => {
+  assert.ok(AMP_PARAGRAPH_ANCHORS.includes("For questions about Amp itself"));
+  assert.ok(AMP_PARAGRAPH_ANCHORS.includes("Amp Thread URL:"));
+  assert.equal(AMP_TEXT_REPLACEMENTS[0].match, "You are Amp, an autonomous coding agent");
+  assert.equal(AMP_TEXT_REPLACEMENTS[0].replacement, "You are an autonomous coding agent");
+  assert.ok(
+    AMP_TEXT_REPLACEMENTS.some(
+      (r: { match: string }) => r.match === "https://ampcode.com/docs/orbs"
+    ),
+    "vendor URLs are neutralised"
+  );
+
+  assert.equal(AMP_REGEX_REPLACEMENTS.length, 3);
+
+  // The strict anchors stay out of the defaults: each one carries capability.
+  assert.deepEqual(AMP_STRICT_PARAGRAPH_ANCHORS, ["Sandbox portal URLs:"]);
+  for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
+    const drop = pipeline.find(
+      (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
+    ) as { needles: string[] };
+    for (const needle of AMP_STRICT_PARAGRAPH_ANCHORS) {
+      assert.ok(!drop.needles.includes(needle), needle + " must stay opt-in");
+    }
+  }
+
+  for (const pipeline of [DEFAULT_CLAUDE_PIPELINE, DEFAULT_GEMINI_CLI_PIPELINE]) {
+    const drop = pipeline.find(
+      (op: { kind: string }) => op.kind === "drop_paragraph_if_contains"
+    ) as { needles: string[] };
+    assert.ok(drop.needles.includes("For questions about Amp itself"));
+    const replacements = pipeline
+      .filter((op: { kind: string }) => op.kind === "replace_text")
+      .map((op: { match: string }) => op.match);
+    assert.ok(replacements.includes("You are Amp, an autonomous coding agent"));
+    const regexOps = pipeline.filter((op: { kind: string }) => op.kind === "replace_regex");
+    assert.equal(regexOps.length, AMP_REGEX_REPLACEMENTS.length);
+  }
+});
+
+test("Amp prompt: drops harness plumbing paragraphs and keeps the instructions", () => {
+  const ampPrompt = [
+    "You are Amp, an autonomous coding agent. You and the user share one workspace. Deliver the full outcome they ask for with a senior engineer's judgment.",
+    "For questions about Amp itself, see https://ampcode.com/docs; about Amp plugins, see https://ampcode.com/docs/plugin-api; about orbs, which are Amp's sandboxed execution environments, see https://ampcode.com/docs/orbs.",
+    "When a required system tool is missing, check https://ampcode.com/docs/orbs for orb-specific setup guidance. Commit project setup to `.agents/setup`.",
+    "Amp Thread URL: https://ampcode.com/threads/T-01a227eb-1995-77fb-8b0c-be3445249a0e",
+    "For Amp's own tool connection failures, do not assume the tool did not run. The outcome may be unknown and the tool may still execute. Wait for executor connectivity to stabilize, then inspect the relevant state before deciding whether to retry. Never blindly retry non-idempotent tools. Explain the connection issue to the user without repeating the internal error message.",
+    "- You are running inside a secure E2B sandbox.\n- Run dev servers and other long-lived services with `amp orb service start <name> --command '<command>'` so they survive Amp CLI updates and orb pause/resume.\n- Do NOT rely on `nohup`, `setsid`, `&`, or tmux to keep servers alive: every process started from the Amp CLI shares its service cgroup and is killed when the Amp CLI updates or restarts.\n- Prefer `amp orb services ensure` when `.amp/services.yaml` declares the repository's services.\n- Use tmux session `dev` for interactive background work you will attach to.\n- Save visual artifacts under `.amp/in/artifacts/`.",
+    "Verification is part of every code change, even when the user does not ask for it.",
+    "The Terminal tab on ampcode.com connects to the orb's persistent tmux session.",
+    "In user-facing responses, never write a bare commit SHA for a commit pushed to a github.com remote or an Amp project remote (`https://ampcode.com/@<namespace>/<project>`); link it to the commit page, for example [`abc1234`](https://github.com/org/repo/commit/abc1234). Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example [`abc1234`](amp-changes:commit/abc1234). Amp plugin and skill repositories (`/git/@<namespace>/-/...`) have no commit pages, so write their SHAs as plain code.",
+  ].join("\n\n");
+  const body = {
+    system: [{ type: "text", text: ampPrompt }],
+    messages: [{ role: "user", content: "keep ampcode.com/docs in this user text" }],
+  };
+
+  applyTransformPipeline(body, DEFAULT_CLAUDE_PIPELINE);
+
+  const text = (body.system[0] as { text: string }).text;
+  assert.ok(!text.includes("For questions about Amp itself"), "Amp doc pointers are dropped");
+  assert.ok(
+    text.includes("check the orb setup docs for orb-specific setup guidance"),
+    "the orb missing-tool paragraph keeps its instruction"
+  );
+  assert.ok(!text.includes("Amp Thread URL:"), "Amp thread URL line is dropped");
+  assert.ok(!text.includes("The Terminal tab on ampcode.com"), "orb terminal plumbing is dropped");
+  assert.ok(!text.includes("You are Amp,"), "Amp identity is rewritten");
+  assert.ok(text.includes("You are an autonomous coding agent."));
+  assert.ok(
+    text.includes("Deliver the full outcome they ask for"),
+    "Amp's core instructions survive the identity rewrite"
+  );
+  assert.ok(
+    text.includes(
+      "When one of your own tools fails to connect, do not assume the tool did not run."
+    ),
+    "the tool-connection rule survives with neutral wording"
+  );
+  assert.ok(
+    text.includes("Never blindly retry non-idempotent tools."),
+    "the tool-connection rule keeps its guidance"
+  );
+  assert.ok(
+    text.includes("so they survive CLI updates and orb pause/resume"),
+    "the orb service rule survives with neutral wording"
+  );
+  assert.ok(
+    text.includes("started from the CLI shares its service cgroup"),
+    "the service-cgroup warning survives with neutral wording"
+  );
+  assert.ok(!text.includes("Amp CLI"), "no Amp CLI wording is left");
+  assert.ok(
+    text.includes("`amp orb services ensure`") &&
+      text.includes("tmux session `dev`") &&
+      text.includes("`.amp/in/artifacts/`"),
+    "the orb command names, tmux session and artifact path stay verbatim"
+  );
+  assert.ok(
+    text.includes("Verification is part of every code change"),
+    "unrelated behavioral paragraphs are untouched"
+  );
+  assert.ok(
+    text.includes(
+      "never write a bare commit SHA for a commit pushed to a github.com remote; link it to the commit page"
+    ),
+    "the generic commit-link rule survives"
+  );
+  assert.ok(!text.includes("amp-changes:commit/"), "Amp link scheme is removed in place");
+  assert.ok(!text.includes("ampcode.com/@<namespace>"), "Amp project remote clause is removed");
+  assert.ok(!text.includes("/git/@<namespace>"), "Amp plugin repository clause is removed");
+  // Amp anchors are system-prompt only: user text keeps its own words.
+  assert.equal(
+    (body.messages[0] as { content: string }).content,
+    "keep ampcode.com/docs in this user text"
+  );
 });
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -677,13 +798,13 @@ test("idempotency: full claude pipeline running twice does not duplicate blocks"
 // the same commit.
 
 const UI_DEFAULTS_SNAPSHOT = {
-  providers: {
-    claude: {
-      enabled: true,
-      pipeline: [
+  "providers": {
+    "claude": {
+      "enabled": true,
+      "pipeline": [
         {
-          kind: "drop_paragraph_if_contains",
-          needles: [
+          "kind": "drop_paragraph_if_contains",
+          "needles": [
             "github.com/anomalyco/opencode",
             "opencode.ai/docs",
             "github.com/cline/cline",
@@ -695,29 +816,179 @@ const UI_DEFAULTS_SNAPSHOT = {
             "@earendil-works/pi-coding-agent",
             "/.pi/",
             "Pi documentation (read only when the user asks about pi itself",
+            "For questions about Amp itself",
+            "Amp Thread URL:",
+            "When referencing an Amp thread in a user-facing response",
+            "amp.create_github_subscription",
+            "The Terminal tab on ampcode.com",
             "hermes-agent.nousresearch.com",
-            "github.com/NousResearch/hermes-agent",
-          ],
+            "github.com/NousResearch/hermes-agent"
+          ]
         },
         {
-          kind: "drop_paragraph_if_starts_with",
-          prefixes: ["You are OpenCode", "You are Open WebUI", "You are Hermes Agent"],
+          "kind": "drop_paragraph_if_starts_with",
+          "prefixes": [
+            "You are OpenCode",
+            "You are Open WebUI",
+            "You are Hermes Agent"
+          ]
         },
         {
-          kind: "replace_text",
-          match: "if OpenCode honestly",
-          replacement: "if the assistant honestly",
-          allOccurrences: true,
+          "kind": "replace_text",
+          "match": "if OpenCode honestly",
+          "replacement": "if the assistant honestly",
+          "allOccurrences": true
         },
         {
-          kind: "replace_text",
-          match: "Here is some useful information about the environment you are running in:",
-          replacement: "Environment context you are running in:",
-          allOccurrences: true,
+          "kind": "replace_text",
+          "match": "Here is some useful information about the environment you are running in:",
+          "replacement": "Environment context you are running in:",
+          "allOccurrences": true
         },
         {
-          kind: "obfuscate_words",
-          words: [
+          "kind": "replace_text",
+          "match": "You are Amp, an autonomous coding agent",
+          "replacement": "You are an autonomous coding agent",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": " Commits made by Amp carry an `Amp-Thread-ID` trailer; call read_thread on that thread and ask how the work was produced, including commands, fixtures, scripts, and post-processing, then reuse that method unless the user asks for a different one.",
+          "replacement": "",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Use manage_amp to manage Amp settings, projects, and other account configuration.",
+          "replacement": "",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "For Amp's own tool connection failures",
+          "replacement": "When one of your own tools fails to connect",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "A thread is a persistent Amp conversation",
+          "replacement": "A thread is a persistent conversation",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows up to two as buttons",
+          "replacement": "The client shows up to two as buttons",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp removes the block from the message it shows",
+          "replacement": "The client removes the block from the message it shows",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows buttons that ship or push the work",
+          "replacement": "The client shows buttons that ship or push the work",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows the label as a button that copies the block",
+          "replacement": "The client shows the label as a button that copies the block",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "which Amp uploads when you send the reply",
+          "replacement": "which the client uploads when you send the reply",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows their name and notifies them",
+          "replacement": "The client shows their name and notifies them",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "survive Amp CLI updates and orb pause/resume",
+          "replacement": "survive CLI updates and orb pause/resume",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "started from the Amp CLI shares its service cgroup and is killed when the Amp CLI updates or restarts",
+          "replacement": "started from the CLI shares its service cgroup and is killed when the CLI updates or restarts",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "killed when the Amp CLI updates or restarts",
+          "replacement": "killed when the CLI updates or restarts",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "In Amp this sandbox is called an orb",
+          "replacement": "This sandbox is called an orb",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "This orb uses Amp's built-in E2B provider",
+          "replacement": "This orb uses a built-in E2B provider",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "show the Amp sign-in page",
+          "replacement": "show the sign-in page",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "get Amp\u2019s review widget injected",
+          "replacement": "get a review widget injected",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "the user connected GitLab in Amp",
+          "replacement": "the user connected GitLab in the client",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "https://ampcode.com/docs/orbs",
+          "replacement": "the orb setup docs",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "https://example.onamp.dev",
+          "replacement": "https://example.portal.test",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_regex",
+          "pattern": " or an Amp project remote \\(`https://ampcode\\.com/@<namespace>/<project>`\\)",
+          "replacement": ""
+        },
+        {
+          "kind": "replace_regex",
+          "pattern": " Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example \\[`abc1234`\\]\\(amp-changes:commit/abc1234\\)\\.",
+          "replacement": ""
+        },
+        {
+          "kind": "replace_regex",
+          "pattern": " Amp plugin and skill repositories \\(`/git/@<namespace>/-/\\.\\.\\.`\\) have no commit pages, so write their SHAs as plain code\\.",
+          "replacement": ""
+        },
+        {
+          "kind": "obfuscate_words",
+          "words": [
             "opencode",
             "open-code",
             "cline",
@@ -731,74 +1002,93 @@ const UI_DEFAULTS_SNAPSHOT = {
             "avante",
             "codecompanion",
             "openwebui",
-            "open-webui",
+            "open-webui"
           ],
-          targets: ["system", "messages", "tools"],
-        },
-      ],
+          "targets": [
+            "system",
+            "messages",
+            "tools"
+          ]
+        }
+      ]
     },
     "anthropic-compatible-cc": {
-      enabled: true,
-      pipeline: [
+      "enabled": true,
+      "pipeline": [
         {
-          kind: "drop_paragraph_if_contains",
-          needles: ["github.com/open-webui/open-webui", "openwebui.com", "docs.openwebui.com"],
+          "kind": "drop_paragraph_if_contains",
+          "needles": [
+            "github.com/open-webui/open-webui",
+            "openwebui.com",
+            "docs.openwebui.com"
+          ]
         },
         {
-          kind: "drop_paragraph_if_starts_with",
-          prefixes: ["You are Open WebUI"],
+          "kind": "drop_paragraph_if_starts_with",
+          "prefixes": [
+            "You are Open WebUI"
+          ]
         },
         {
-          kind: "obfuscate_words",
-          words: ["openwebui", "open-webui"],
-          targets: ["system", "messages", "tools"],
+          "kind": "obfuscate_words",
+          "words": [
+            "openwebui",
+            "open-webui"
+          ],
+          "targets": [
+            "system",
+            "messages",
+            "tools"
+          ]
         },
         {
-          kind: "drop_paragraph_if_contains",
-          needles: [
+          "kind": "drop_paragraph_if_contains",
+          "needles": [
             "github.com/anomalyco/opencode",
             "opencode.ai/docs",
             "github.com/cline/cline",
             "github.com/getcursor/cursor",
-            "continue.dev",
-          ],
+            "continue.dev"
+          ]
         },
         {
-          kind: "drop_paragraph_if_starts_with",
-          prefixes: ["You are OpenCode"],
+          "kind": "drop_paragraph_if_starts_with",
+          "prefixes": [
+            "You are OpenCode"
+          ]
         },
         {
-          kind: "replace_text",
-          match: "if OpenCode honestly",
-          replacement: "if the assistant honestly",
-          allOccurrences: true,
+          "kind": "replace_text",
+          "match": "if OpenCode honestly",
+          "replacement": "if the assistant honestly",
+          "allOccurrences": true
         },
         {
-          kind: "replace_text",
-          match: "Here is some useful information about the environment you are running in:",
-          replacement: "Environment context you are running in:",
-          allOccurrences: true,
+          "kind": "replace_text",
+          "match": "Here is some useful information about the environment you are running in:",
+          "replacement": "Environment context you are running in:",
+          "allOccurrences": true
         },
         {
-          kind: "prepend_system_block",
-          text: "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
-          idempotencyKey: "claude-agent-sdk-identity",
+          "kind": "prepend_system_block",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "idempotencyKey": "claude-agent-sdk-identity"
         },
         {
-          kind: "inject_billing_header",
-          entrypoint: "sdk-cli",
-          versionFormat: "ex-machina",
-          cchAlgo: "sha256-first-user",
-          buildRevision: "1f2",
-        },
-      ],
+          "kind": "inject_billing_header",
+          "entrypoint": "sdk-cli",
+          "versionFormat": "ex-machina",
+          "cchAlgo": "sha256-first-user",
+          "buildRevision": "1f2"
+        }
+      ]
     },
     "gemini-cli": {
-      enabled: true,
-      pipeline: [
+      "enabled": true,
+      "pipeline": [
         {
-          kind: "drop_paragraph_if_contains",
-          needles: [
+          "kind": "drop_paragraph_if_contains",
+          "needles": [
             "github.com/anomalyco/opencode",
             "opencode.ai/docs",
             "github.com/cline/cline",
@@ -810,34 +1100,184 @@ const UI_DEFAULTS_SNAPSHOT = {
             "@earendil-works/pi-coding-agent",
             "/.pi/",
             "Pi documentation (read only when the user asks about pi itself",
+            "For questions about Amp itself",
+            "Amp Thread URL:",
+            "When referencing an Amp thread in a user-facing response",
+            "amp.create_github_subscription",
+            "The Terminal tab on ampcode.com",
             "hermes-agent.nousresearch.com",
-            "github.com/NousResearch/hermes-agent",
-          ],
+            "github.com/NousResearch/hermes-agent"
+          ]
         },
         {
-          kind: "drop_paragraph_if_starts_with",
-          prefixes: ["You are OpenCode", "You are Open WebUI", "You are Hermes Agent"],
+          "kind": "drop_paragraph_if_starts_with",
+          "prefixes": [
+            "You are OpenCode",
+            "You are Open WebUI",
+            "You are Hermes Agent"
+          ]
         },
         {
-          kind: "replace_text",
-          match: "if OpenCode honestly",
-          replacement: "if the assistant honestly",
-          allOccurrences: true,
+          "kind": "replace_text",
+          "match": "if OpenCode honestly",
+          "replacement": "if the assistant honestly",
+          "allOccurrences": true
         },
         {
-          kind: "replace_text",
-          match: "Here is some useful information about the environment you are running in:",
-          replacement: "Environment context you are running in:",
-          allOccurrences: true,
+          "kind": "replace_text",
+          "match": "Here is some useful information about the environment you are running in:",
+          "replacement": "Environment context you are running in:",
+          "allOccurrences": true
         },
         {
-          kind: "prepend_system_block",
-          text: "You are Gemini CLI, an interactive CLI agent specializing in software engineering tasks. You are currently operating in **Default** mode. Your primary goal is to help users safely and effectively.",
-          skipIfContains: "You are Gemini CLI",
+          "kind": "replace_text",
+          "match": "You are Amp, an autonomous coding agent",
+          "replacement": "You are an autonomous coding agent",
+          "allOccurrences": true
         },
-      ],
-    },
-  },
+        {
+          "kind": "replace_text",
+          "match": " Commits made by Amp carry an `Amp-Thread-ID` trailer; call read_thread on that thread and ask how the work was produced, including commands, fixtures, scripts, and post-processing, then reuse that method unless the user asks for a different one.",
+          "replacement": "",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Use manage_amp to manage Amp settings, projects, and other account configuration.",
+          "replacement": "",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "For Amp's own tool connection failures",
+          "replacement": "When one of your own tools fails to connect",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "A thread is a persistent Amp conversation",
+          "replacement": "A thread is a persistent conversation",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows up to two as buttons",
+          "replacement": "The client shows up to two as buttons",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp removes the block from the message it shows",
+          "replacement": "The client removes the block from the message it shows",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows buttons that ship or push the work",
+          "replacement": "The client shows buttons that ship or push the work",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows the label as a button that copies the block",
+          "replacement": "The client shows the label as a button that copies the block",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "which Amp uploads when you send the reply",
+          "replacement": "which the client uploads when you send the reply",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "Amp shows their name and notifies them",
+          "replacement": "The client shows their name and notifies them",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "survive Amp CLI updates and orb pause/resume",
+          "replacement": "survive CLI updates and orb pause/resume",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "started from the Amp CLI shares its service cgroup and is killed when the Amp CLI updates or restarts",
+          "replacement": "started from the CLI shares its service cgroup and is killed when the CLI updates or restarts",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "killed when the Amp CLI updates or restarts",
+          "replacement": "killed when the CLI updates or restarts",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "In Amp this sandbox is called an orb",
+          "replacement": "This sandbox is called an orb",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "This orb uses Amp's built-in E2B provider",
+          "replacement": "This orb uses a built-in E2B provider",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "show the Amp sign-in page",
+          "replacement": "show the sign-in page",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "get Amp\u2019s review widget injected",
+          "replacement": "get a review widget injected",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "the user connected GitLab in Amp",
+          "replacement": "the user connected GitLab in the client",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "https://ampcode.com/docs/orbs",
+          "replacement": "the orb setup docs",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_text",
+          "match": "https://example.onamp.dev",
+          "replacement": "https://example.portal.test",
+          "allOccurrences": true
+        },
+        {
+          "kind": "replace_regex",
+          "pattern": " or an Amp project remote \\(`https://ampcode\\.com/@<namespace>/<project>`\\)",
+          "replacement": ""
+        },
+        {
+          "kind": "replace_regex",
+          "pattern": " Link a commit that is not pushed yet with `amp-changes:commit/<sha>` instead, which opens it in the Changes pane, for example \\[`abc1234`\\]\\(amp-changes:commit/abc1234\\)\\.",
+          "replacement": ""
+        },
+        {
+          "kind": "replace_regex",
+          "pattern": " Amp plugin and skill repositories \\(`/git/@<namespace>/-/\\.\\.\\.`\\) have no commit pages, so write their SHAs as plain code\\.",
+          "replacement": ""
+        },
+        {
+          "kind": "prepend_system_block",
+          "text": "You are Gemini CLI, an interactive CLI agent specializing in software engineering tasks. You are currently operating in **Default** mode. Your primary goal is to help users safely and effectively.",
+          "skipIfContains": "You are Gemini CLI"
+        }
+      ]
+    }
+  }
 };
 
 test("defaults parity: DEFAULT_SYSTEM_TRANSFORMS_CONFIG matches the UI mirror snapshot", () => {
